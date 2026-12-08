@@ -1660,4 +1660,104 @@ test('26. Serverless api/index cold-start fast CAPTCHA issues valid signed cap1 
   }
 });
 
+test('26. Step 2 OTP status message & Step 4 first-time TOTP otpauth://totp/ URI (issuer: MUN COMPUTER), QR code, verification, and recovery code flow', async () => {
+  await withServer(async (baseUrl, store) => {
+    const credRes = await requestJson(baseUrl, 'POST', '/api/auth/login-credentials', {
+      userId: 'MC2627110002',
+      password: 'Manager@2026!',
+    });
+    assert.equal(credRes.status, 200);
+    const cap = issueTestCaptcha(store);
+
+    const step2Res = await requestJson(baseUrl, 'POST', '/api/auth/verify-captcha', {
+      challengeId: credRes.body.data.challengeId,
+      captchaId: cap.id,
+      captchaAnswer: cap.answer,
+    });
+    assert.equal(step2Res.status, 200);
+    assert.equal(step2Res.body.message, 'OTP sent to your registered mobile number');
+    assert.ok(step2Res.body.data.sandboxOtpPreview);
+
+    const step3Res = await requestJson(baseUrl, 'POST', '/api/auth/verify-sms-otp', {
+      challengeId: step2Res.body.data.challengeId,
+      otp: step2Res.body.data.sandboxOtpPreview,
+    });
+    assert.equal(step3Res.status, 200);
+    assert.equal(step3Res.body.data.nextStep, 'TOTP');
+    assert.equal(step3Res.body.data.requiresSetup, true);
+    assert.equal(step3Res.body.data.totpVerified, false);
+    assert.equal(step3Res.body.data.issuer, 'MUN COMPUTER');
+    assert.ok(
+      typeof step3Res.body.data.otpauthUri === 'string' &&
+        step3Res.body.data.otpauthUri.startsWith('otpauth://totp/'),
+      'Expected valid otpauth://totp/ URI on first-time TOTP registration'
+    );
+    assert.ok(
+      step3Res.body.data.otpauthUri.includes('issuer=MUN%20COMPUTER'),
+      'Expected issuer=MUN%20COMPUTER in otpauth URI'
+    );
+    assert.ok(
+      typeof step3Res.body.data.qrCodeDataUrl === 'string' &&
+        step3Res.body.data.qrCodeDataUrl.startsWith('data:image/png;base64,'),
+      'Expected scannable PNG QR code data URL'
+    );
+    assert.ok(
+      typeof step3Res.body.data.manualSecret === 'string' &&
+        step3Res.body.data.manualSecret.length >= 16,
+      'Expected optional manual setup key'
+    );
+
+    const parsedTotp = OTPAuth.URI.parse(step3Res.body.data.otpauthUri) as OTPAuth.TOTP;
+    assert.equal(parsedTotp.issuer, 'MUN COMPUTER');
+    const code = parsedTotp.generate();
+
+    const step4Res = await requestJson(baseUrl, 'POST', '/api/auth/verify-totp', {
+      challengeId: step3Res.body.data.challengeId,
+      code,
+    });
+    assert.equal(step4Res.status, 200);
+    assert.equal(step4Res.body.data.user.totpEnabled, true);
+    assert.ok(Array.isArray(step4Res.body.data.recoveryCodes) && step4Res.body.data.recoveryCodes.length === 8);
+
+    // Subsequent login must mark TOTP as already verified (requiresSetup === false) and allow single-use recovery code
+    const credRes2 = await requestJson(baseUrl, 'POST', '/api/auth/login-credentials', {
+      userId: 'MC2627110002',
+      password: 'Manager@2026!',
+    });
+    assert.equal(credRes2.status, 200);
+    const cap2 = issueTestCaptcha(store);
+    const step2Res2 = await requestJson(baseUrl, 'POST', '/api/auth/verify-captcha', {
+      challengeId: credRes2.body.data.challengeId,
+      captchaId: cap2.id,
+      captchaAnswer: cap2.answer,
+    });
+    assert.equal(step2Res2.status, 200);
+    assert.equal(step2Res2.body.message, 'OTP sent to your registered mobile number');
+
+    const step3Res2 = await requestJson(baseUrl, 'POST', '/api/auth/verify-sms-otp', {
+      challengeId: step2Res2.body.data.challengeId,
+      otp: step2Res2.body.data.sandboxOtpPreview,
+    });
+    assert.equal(step3Res2.status, 200);
+    assert.equal(step3Res2.body.data.requiresSetup, false);
+    assert.equal(step3Res2.body.data.totpVerified, true);
+    assert.equal(step3Res2.body.data.otpauthUri, undefined);
+    assert.equal(step3Res2.body.data.qrCodeDataUrl, undefined);
+
+    const recoveryLoginRes = await requestJson(baseUrl, 'POST', '/api/auth/verify-totp', {
+      challengeId: step3Res2.body.data.challengeId,
+      recoveryCode: step4Res.body.data.recoveryCodes[0],
+    });
+    assert.equal(recoveryLoginRes.status, 200);
+    assert.equal(recoveryLoginRes.body.data.user.totpEnabled, true);
+  });
+
+  const loginTsx = fs.readFileSync(path.resolve('frontend/pages/LoginPage.tsx'), 'utf8');
+  assert.ok(loginTsx.includes('Registration QR Code'));
+  assert.ok(loginTsx.includes('Optional Manual Setup Key'));
+  assert.ok(loginTsx.includes('Use a single-use recovery code'));
+  assert.ok(loginTsx.includes('Start Over'));
+});
+
+
 

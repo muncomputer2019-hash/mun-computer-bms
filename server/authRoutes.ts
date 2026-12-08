@@ -958,7 +958,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             ? { sandboxOtpPreview: smsResult.sandboxOtpPreview }
             : {}),
         },
-        'Step 2 CAPTCHA verified. Enter the Fast2SMS OTP sent to your registered mobile.'
+        'OTP sent to your registered mobile number'
       );
     } catch (err) {
       respondWithAuthServerError(
@@ -1396,6 +1396,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       }
 
       let requiresSetup = !(user.totpEnabled && user.totpSecretEncrypted);
+      let otpauthUri: string | undefined;
       let qrCodeDataUrl: string | undefined;
       let manualSecret: string | undefined;
       let userSecretProvisioned = false;
@@ -1418,7 +1419,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         }
 
         const totp = createTotpInstance(user, base32Secret);
-        const otpauthUri = totp.toString();
+        otpauthUri = totp.toString();
         try {
           qrCodeDataUrl = await QRCode.toDataURL(otpauthUri, { width: 200, margin: 1 });
         } catch (qrErr) {
@@ -1483,9 +1484,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           nextStep: 'TOTP',
           requiresSetup,
           totpEnabled: Boolean(user.totpEnabled),
+          totpVerified: Boolean(user.totpEnabled),
           accountLabel: user.email || user.userId,
           issuer: 'MUN COMPUTER',
-          ...(requiresSetup ? { qrCodeDataUrl, manualSecret } : {}),
+          ...(requiresSetup ? { otpauthUri, qrCodeDataUrl, manualSecret } : {}),
         },
         requiresSetup
           ? 'Step 3 verified. Enroll Google Authenticator and enter the 6-digit code to finish sign-in.'
@@ -1585,6 +1587,22 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         if (!/^\d{6}$/.test(cleanCode)) {
           challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError(res, 'Enter a valid 6-digit Google Authenticator code.', 422);
+        }
+        if (
+          !user.totpSecretEncrypted &&
+          !user.totpEnabled &&
+          typeof challengeId === 'string' &&
+          challengeId.startsWith('ch3.')
+        ) {
+          try {
+            const rawEnc = Buffer.from(challengeId.slice(4), 'base64url').toString('utf8');
+            const parsedCh3 = JSON.parse(decryptSensitiveField(rawEnc)) as { ts?: string };
+            if (parsedCh3.ts) {
+              user.totpSecretEncrypted = parsedCh3.ts;
+            }
+          } catch {
+            // Fall through to standard missing-secret error below
+          }
         }
         if (!user.totpSecretEncrypted) {
           challenge.totpAttempts = prevChallengeSnap.totpAttempts;
@@ -2762,9 +2780,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       persistSecurityState?.();
 
       const totp = createTotpInstance(actor, base32Secret);
-      const qrCodeDataUrl = await QRCode.toDataURL(totp.toString(), { width: 220, margin: 1 });
+      const otpauthUri = totp.toString();
+      const qrCodeDataUrl = await QRCode.toDataURL(otpauthUri, { width: 220, margin: 1 });
 
       return apiSuccess(res, {
+        otpauthUri,
         qrCodeDataUrl,
         manualSecret: base32Secret,
         issuer: 'MUN COMPUTER',

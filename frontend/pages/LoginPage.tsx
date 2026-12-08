@@ -13,6 +13,7 @@ import {
   Smartphone,
   User,
 } from 'lucide-react';
+import QRCode from 'qrcode';
 import { BRAND } from '../assets/brand';
 import { BrandLogo } from '../components/BrandLogo';
 import { ToastMessage, UserProfile } from '../modules/types';
@@ -124,9 +125,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const [recoveryCodeInput, setRecoveryCodeInput] = useState('');
   const [useRecoveryMode, setUseRecoveryMode] = useState(false);
   const [totpSetup, setTotpSetup] = useState<{
+    otpauthUri?: string;
     qrCodeDataUrl?: string;
     manualSecret?: string;
     accountLabel?: string;
+    issuer?: string;
   } | null>(null);
 
   const [generatedRecoveryCodes, setGeneratedRecoveryCodes] = useState<string[]>([]);
@@ -345,8 +348,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       setResendCooldown(capRes.data.resendCooldownSeconds ?? 60);
       setSmsOtp('');
       setSuccessMsg(
-        capRes.message ||
-          `Verification OTP sent to ${capRes.data.maskedMobile || 'your registered mobile'}.`
+        capRes.message || 'OTP sent to your registered mobile number'
       );
       setTimeout(() => {
         smsOtpInputRef.current?.focus();
@@ -401,9 +403,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         challengeId: string;
         nextStep: string;
         requiresSetup?: boolean;
+        otpauthUri?: string;
         qrCodeDataUrl?: string;
         manualSecret?: string;
         accountLabel?: string;
+        issuer?: string;
       }>('/api/auth/verify-sms-otp', {
         method: 'POST',
         body: JSON.stringify({
@@ -413,15 +417,32 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       });
       setOtpChallengeId('');
       setTotpChallengeId(res.data.challengeId);
-      setTotpSetup(
-        res.data.requiresSetup
-          ? {
-              qrCodeDataUrl: res.data.qrCodeDataUrl,
-              manualSecret: res.data.manualSecret,
-              accountLabel: res.data.accountLabel,
-            }
-          : null
-      );
+      if (res.data.requiresSetup) {
+        const issuer = res.data.issuer || 'MUN COMPUTER';
+        const accountLabel = res.data.accountLabel || userId.trim() || 'User';
+        const otpauthUri =
+          res.data.otpauthUri ||
+          (res.data.manualSecret
+            ? `otpauth://totp/${encodeURIComponent(issuer)}:${encodeURIComponent(accountLabel)}?issuer=${encodeURIComponent(issuer)}&secret=${encodeURIComponent(res.data.manualSecret)}&algorithm=SHA1&digits=6&period=30`
+            : undefined);
+        let qrCodeDataUrl = res.data.qrCodeDataUrl;
+        if (!qrCodeDataUrl && otpauthUri) {
+          try {
+            qrCodeDataUrl = await QRCode.toDataURL(otpauthUri, { width: 200, margin: 1 });
+          } catch {
+            qrCodeDataUrl = undefined;
+          }
+        }
+        setTotpSetup({
+          otpauthUri,
+          qrCodeDataUrl,
+          manualSecret: res.data.manualSecret,
+          accountLabel,
+          issuer,
+        });
+      } else {
+        setTotpSetup(null);
+      }
       setTotpCode('');
       setRecoveryCodeInput('');
       setUseRecoveryMode(false);
@@ -644,7 +665,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     setResendCooldown(0);
     setTotpCode('');
     setRecoveryCodeInput('');
+    setUseRecoveryMode(false);
     setTotpSetup(null);
+    setGeneratedRecoveryCodes([]);
+    setPendingLogin(null);
     setPendingDevice(null);
     setErrorMsg(null);
     if (clearSuccess) setSuccessMsg(null);
@@ -915,8 +939,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 </p>
               </div>
 
-              {totpSetup && (
+              {totpSetup && !useRecoveryMode && (
                 <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-3 space-y-2 text-center">
+                  <div className="text-xs font-semibold text-blue-900">
+                    Registration QR Code ({totpSetup.issuer || 'MUN COMPUTER'})
+                  </div>
                   {totpSetup.qrCodeDataUrl && (
                     <img
                       src={totpSetup.qrCodeDataUrl}
@@ -925,8 +952,13 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                     />
                   )}
                   {totpSetup.manualSecret && (
-                    <div className="select-all font-mono text-xs break-all bg-white border border-blue-200 rounded px-2 py-1.5 text-neutral-900">
-                      {totpSetup.manualSecret}
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium text-neutral-700">
+                        Optional Manual Setup Key
+                      </div>
+                      <div className="select-all font-mono text-xs break-all bg-white border border-blue-200 rounded px-2 py-1.5 text-neutral-900">
+                        {totpSetup.manualSecret}
+                      </div>
                     </div>
                   )}
                 </div>

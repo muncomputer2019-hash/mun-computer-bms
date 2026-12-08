@@ -133,6 +133,8 @@ export interface VerifyStep1ClientOtpResult {
   requiresSetup: boolean;
   totpEnabled: boolean;
   accountLabel: string;
+  issuer?: string;
+  otpauthUri?: string;
   qrCodeDataUrl?: string;
   manualSecret?: string;
 }
