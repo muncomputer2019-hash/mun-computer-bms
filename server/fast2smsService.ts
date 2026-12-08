@@ -171,9 +171,9 @@ export interface Fast2SmsWalletCheckResult {
 function getFast2SmsTimeoutMs(): number {
   const parsed = Number(process.env.FAST2SMS_TIMEOUT_MS);
   if (Number.isFinite(parsed)) {
-    return Math.max(1500, Math.min(8000, Math.trunc(parsed)));
+    return Math.max(1500, Math.min(10000, Math.trunc(parsed)));
   }
-  return 3800;
+  return 5500;
 }
 
 export function isValidDltSenderId(senderId: string): boolean {
@@ -440,7 +440,7 @@ async function dispatchFast2SmsRequest(params: {
   await new Promise((resolve) => setTimeout(resolve, 150));
   const retry = await dispatchFast2SmsAttempt({
     ...params,
-    timeoutMs: Math.max(1500, Math.min(attemptTimeoutMs, 3500)),
+    timeoutMs: Math.max(1500, Math.min(attemptTimeoutMs, 4500)),
   });
   return { ok: retry.ok, status: retry.status, errMsg: retry.errMsg, requestId: retry.requestId };
 }

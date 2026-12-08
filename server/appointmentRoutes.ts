@@ -28,6 +28,7 @@ import {
 import {
   assertRequiredAdminFirestoreWrite,
   FirestorePersistenceError,
+  hydratePhase03IntegrationsFromFirebase,
   syncAppointmentSettingsToFirebase,
   syncAppointmentToFirebase,
   syncNotificationToFirebase,
@@ -36,6 +37,7 @@ import { getClientIp } from './clientIp.js';
 import {
   applyRateLimitHeaders,
   evaluateRequestRateLimit,
+  formatRateLimitUnavailableMessage,
   resolveRateLimitPolicies,
   type RateLimitBackend,
 } from './rateLimiter.js';
@@ -1061,7 +1063,7 @@ export function registerAppointmentRoutes(
         if (ipDecision.unavailable) {
           return fail(
             res,
-            'Security rate limiting service is temporarily unavailable. Please retry shortly.',
+            formatRateLimitUnavailableMessage(ipDecision),
             503
           );
         }
@@ -1125,12 +1127,13 @@ export function registerAppointmentRoutes(
       );
     }
 
-    // Strict Fail-Closed Gateway Check BEFORE claiming delivery
+    // Strict Fail-Closed Gateway Check BEFORE claiming delivery (ensure cold-start Firestore SMS config is loaded)
+    await hydratePhase03IntegrationsFromFirebase(p3);
     const smsCfg = p3.getSmsGatewayConfig();
     if (!isFast2SmsConfigured(smsCfg)) {
       return fail(
         res,
-        'SMS OTP service is not configured on the server. Please contact MUN COMPUTER desk or configure Fast2SMS in Master Settings.',
+        'SMS OTP service is not configured on the server. Please configure FAST2SMS_API_KEY in deployment env or Master Settings → API Integrations.',
         503
       );
     }
@@ -1213,7 +1216,7 @@ export function registerAppointmentRoutes(
         if (ipDecision.unavailable) {
           return fail(
             res,
-            'Security rate limiting service is temporarily unavailable. Please retry shortly.',
+            formatRateLimitUnavailableMessage(ipDecision),
             503
           );
         }

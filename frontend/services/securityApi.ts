@@ -236,8 +236,8 @@ export async function securityRequest<T>(
   const timeoutMs =
     overrideTimeoutMs ??
     (path === '/api/auth/me' || path === '/api/auth/session-status'
-      ? Number(import.meta.env?.VITE_AUTH_PROBE_TIMEOUT_MS || 8000)
-      : Number(import.meta.env?.VITE_API_TIMEOUT_MS || 15000));
+      ? Number(import.meta.env?.VITE_AUTH_PROBE_TIMEOUT_MS || 10000)
+      : Number(import.meta.env?.VITE_API_TIMEOUT_MS || 25000));
 
   const isMutatingMethod = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
   const callerHasIdempotencyHeader = (() => {

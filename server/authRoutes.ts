@@ -34,6 +34,7 @@ import {
   consumeOtpChallengeInFirebase,
   FirestorePersistenceError,
   type GlobalDeviceQuotaRecordLike,
+  hydratePhase03IntegrationsFromFirebase,
   inspectAuthChallengeInFirebase,
   inspectOtpChallengeInFirebase,
   isFirebaseAdminActive,
@@ -411,7 +412,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   };
 
   // Auth Capabilities Config
-  app.get('/api/auth/config', (_req, res) => {
+  app.get('/api/auth/config', async (_req, res) => {
+    await hydratePhase03IntegrationsFromFirebase(phase03Store);
     const captcha = getCaptchaConfig();
     const smsCfg = phase03Store.getSmsGatewayConfig();
     return apiSuccess(res, {
@@ -2150,11 +2152,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         runtimeConfig: phase03Store.getSmsGatewayConfig(),
       });
       if (!smsRes.sent) {
-        const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL_ENV);
         return apiError(
           res,
-          isProd ? 'Unable to dispatch verification OTP at this time. Please retry shortly.' : smsRes.detail || 'Failed to dispatch Fast2SMS OTP.',
-          502
+          smsRes.detail || 'Unable to dispatch verification OTP at this time. Please retry shortly.',
+          smsRes.providerConfigured ? 502 : 503
         );
       }
 

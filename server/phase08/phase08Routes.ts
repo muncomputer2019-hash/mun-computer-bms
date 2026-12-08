@@ -37,6 +37,7 @@ import { getClientIp } from '../clientIp.js';
 import {
   applyRateLimitHeaders,
   evaluateRequestRateLimit,
+  formatRateLimitUnavailableMessage,
   resolveRateLimitPolicies,
 } from '../rateLimiter.js';
 
@@ -104,7 +105,7 @@ export function registerPhase08Routes(
           return apiFail(
             res,
             decision.unavailable
-              ? 'Security rate limiting service is temporarily unavailable. Please retry shortly.'
+              ? formatRateLimitUnavailableMessage(decision)
               : policy.message,
             decision.unavailable ? 503 : 429
           );

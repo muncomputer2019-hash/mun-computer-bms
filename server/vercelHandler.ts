@@ -5,6 +5,7 @@ import { getCaptchaConfig, issueStatelessSvgCaptcha } from './captchaService.js'
 import {
   applyRateLimitHeaders,
   evaluateRequestRateLimit,
+  formatRateLimitUnavailableMessage,
   resolveRateLimitPolicies,
 } from './rateLimiter.js';
 import { preloadFirebaseAdminModules } from './firebaseAdminDb.js';
@@ -140,7 +141,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       if (!decision.allowed) {
         const status = decision.unavailable ? 503 : 429;
         const message = decision.unavailable
-          ? 'Security rate limiting service is temporarily unavailable. Please retry shortly.'
+          ? formatRateLimitUnavailableMessage(decision)
           : captchaPolicy.message;
         res.statusCode = status;
         res.setHeader('Content-Type', 'application/json; charset=utf-8');

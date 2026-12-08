@@ -225,11 +225,25 @@ let resolvedProjectId = '';
 let resolvedDbId = '(default)';
 let resolvedStorageBucket = '';
 let lastInitError: string | null = null;
+let resolvedPreferRest = false;
 let cachedServiceAccount: (ServiceAccount & {
   project_id?: string;
   client_email?: string;
   private_key?: string;
 }) | null = null;
+
+function isServerlessPreferRestEnv(): boolean {
+  if (process.env.FIRESTORE_EMULATOR_HOST) return false;
+  const override = (process.env.FIREBASE_FIRESTORE_PREFER_REST || '').trim().toLowerCase();
+  if (override === 'false' || override === '0') return false;
+  if (override === 'true' || override === '1') return true;
+  return Boolean(
+    process.env.VERCEL ||
+      process.env.VERCEL_ENV ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      process.env.K_SERVICE
+  );
+}
 
 function unwrapQuotedEnv(raw?: string): string {
   let val = (raw || '').trim();
@@ -243,7 +257,168 @@ function unwrapQuotedEnv(raw?: string): string {
 }
 
 function normalizePrivateKey(raw?: string): string {
-  return unwrapQuotedEnv(raw).replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').trim();
+  let val = unwrapQuotedEnv(raw).replace(/\\\\r\\\\n/g, '\n').replace(/\\\\n/g, '\n').replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').trim();
+  // Repair PEM if newlines were flattened into spaces by an environment UI
+  if (val.includes('-----BEGIN') && !val.includes('\n')) {
+    val = val
+      .replace(/(-----BEGIN [A-Z0-9 ]+-----)\s+/g, '$1\n')
+      .replace(/\s+(-----END [A-Z0-9 ]+-----)/g, '\n$1');
+  }
+  return val;
+}
+
+function escapeLiteralNewlinesInsideJsonStrings(input: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      out += ch;
+      continue;
+    }
+    if (inString && ch === '\r') {
+      continue;
+    }
+    if (inString && ch === '\n') {
+      out += '\\n';
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function tryParseServiceAccountJsonCandidate(
+  candidate: string
+): (ServiceAccount & {
+  project_id?: string;
+  client_email?: string;
+  private_key?: string;
+}) | null {
+  const attempts = [candidate.trim(), escapeLiteralNewlinesInsideJsonStrings(candidate.trim())];
+  for (const rawAttempt of attempts) {
+    if (!rawAttempt) continue;
+    try {
+      let parsed: unknown = JSON.parse(rawAttempt);
+      if (typeof parsed === 'string') {
+        parsed = JSON.parse(parsed);
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const obj = parsed as ServiceAccount & {
+          project_id?: string;
+          client_email?: string;
+          private_key?: string;
+        };
+        if (obj.private_key && typeof obj.private_key === 'string') {
+          obj.private_key = normalizePrivateKey(obj.private_key);
+        }
+        if (obj.privateKey && typeof obj.privateKey === 'string') {
+          obj.privateKey = normalizePrivateKey(obj.privateKey);
+        }
+        return obj;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
+}
+
+export function parseServiceAccountConfigFromEnv(): {
+  serviceAccount: (ServiceAccount & {
+    project_id?: string;
+    client_email?: string;
+    private_key?: string;
+  }) | null;
+  authMode: ResolvedFirebaseAdminConfig['authMode'];
+  error: string | null;
+} {
+  const rawEnv = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  const unwrappedEnv = unwrapQuotedEnv(rawEnv);
+  if (rawEnv) {
+    const candidates: string[] = [];
+    if (rawEnv.startsWith('{') || rawEnv.startsWith('"')) {
+      candidates.push(rawEnv);
+    }
+    if (unwrappedEnv && unwrappedEnv !== rawEnv) {
+      candidates.push(unwrappedEnv);
+    }
+    if (!unwrappedEnv.startsWith('{')) {
+      try {
+        const decoded = Buffer.from(unwrappedEnv, 'base64').toString('utf8').trim();
+        if (decoded.startsWith('{')) candidates.push(decoded);
+      } catch {
+        // Ignore base64 decode failure
+      }
+    }
+    for (const candidate of candidates) {
+      const parsed = tryParseServiceAccountJsonCandidate(candidate);
+      if (parsed) {
+        const hasPid = Boolean((parsed.project_id || parsed.projectId || '').trim());
+        const hasEmail = Boolean((parsed.client_email || parsed.clientEmail || '').trim());
+        const hasKey = Boolean((parsed.private_key || parsed.privateKey || '').trim());
+        if (!hasPid || !hasEmail || !hasKey) {
+          return {
+            serviceAccount: null,
+            authMode: 'unconfigured',
+            error:
+              'FIREBASE_SERVICE_ACCOUNT_JSON is missing required service account fields (project ID, client email, or private key).',
+          };
+        }
+        return {
+          serviceAccount: parsed,
+          authMode: 'service_account_json',
+          error: null,
+        };
+      }
+    }
+    return {
+      serviceAccount: null,
+      authMode: 'unconfigured',
+      error:
+        'FIREBASE_SERVICE_ACCOUNT_JSON is malformed JSON; verify quotes and \\n escapes in deployment environment variables.',
+    };
+  }
+
+  const projectId = unwrapQuotedEnv(process.env.FIREBASE_PROJECT_ID) || resolveDefaultProjectId();
+  const clientEmail = unwrapQuotedEnv(process.env.FIREBASE_CLIENT_EMAIL);
+  const privateKey = normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY);
+  if (projectId && clientEmail && privateKey) {
+    return {
+      serviceAccount: {
+        projectId,
+        clientEmail,
+        privateKey,
+      },
+      authMode: 'service_account_env',
+      error: null,
+    };
+  }
+  if (clientEmail || privateKey) {
+    return {
+      serviceAccount: null,
+      authMode: 'unconfigured',
+      error:
+        'Partial Firebase Admin env credentials configured: set both FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY (or set FIREBASE_SERVICE_ACCOUNT_JSON).',
+    };
+  }
+  return {
+    serviceAccount: null,
+    authMode: 'unconfigured',
+    error: null,
+  };
 }
 
 function parseServiceAccount(): (ServiceAccount & {
@@ -251,51 +426,15 @@ function parseServiceAccount(): (ServiceAccount & {
   client_email?: string;
   private_key?: string;
 }) | null {
-  const rawJsonEnv = unwrapQuotedEnv(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
-  if (rawJsonEnv) {
-    const candidates = [rawJsonEnv];
-    if (!rawJsonEnv.startsWith('{')) {
-      try {
-        const decoded = Buffer.from(rawJsonEnv, 'base64').toString('utf8').trim();
-        if (decoded.startsWith('{')) candidates.push(decoded);
-      } catch {
-        // Ignore base64 decode failure
-      }
+  const result = parseServiceAccountConfigFromEnv();
+  if (result.error) {
+    lastInitError = result.error;
+    if (/malformed JSON/i.test(result.error)) {
+      console.warn('Invalid FIREBASE_SERVICE_ACCOUNT_JSON format; skipping Firebase Admin SDK.');
     }
-    for (const candidate of candidates) {
-      try {
-        const parsed = JSON.parse(candidate) as ServiceAccount & {
-          project_id?: string;
-          client_email?: string;
-          private_key?: string;
-        };
-        if (parsed && typeof parsed === 'object') {
-          if (parsed.private_key && typeof parsed.private_key === 'string') {
-            parsed.private_key = normalizePrivateKey(parsed.private_key);
-          }
-          resolvedAuthMode = 'service_account_json';
-          return parsed;
-        }
-      } catch {
-        // Try next candidate
-      }
-    }
-    console.warn('Invalid FIREBASE_SERVICE_ACCOUNT_JSON format; skipping Firebase Admin SDK.');
-    return null;
   }
-
-  const projectId = unwrapQuotedEnv(process.env.FIREBASE_PROJECT_ID) || resolveDefaultProjectId();
-  const clientEmail = unwrapQuotedEnv(process.env.FIREBASE_CLIENT_EMAIL);
-  const privateKey = normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY);
-  if (projectId && clientEmail && privateKey) {
-    resolvedAuthMode = 'service_account_env';
-    return {
-      projectId,
-      clientEmail,
-      privateKey,
-    };
-  }
-  return null;
+  resolvedAuthMode = result.authMode;
+  return result.serviceAccount;
 }
 
 export function validateAdminTargetProjectAlignment(
@@ -411,6 +550,14 @@ export function ensureFirebaseAdminInitialized(): {
     firestoreInstance = firestoreDbId
       ? fbFirestore.getFirestore(adminAppInstance, firestoreDbId)
       : fbFirestore.getFirestore(adminAppInstance);
+    if (isServerlessPreferRestEnv() && firestoreInstance && typeof firestoreInstance.settings === 'function') {
+      try {
+        firestoreInstance.settings({ preferRest: true });
+        resolvedPreferRest = true;
+      } catch {
+        // Ignore if Firestore settings were already frozen on an existing default instance
+      }
+    }
     // Firebase Storage remains explicitly disabled (ENABLE_FIREBASE_STORAGE = false)
     storageInstance = null;
     initialized = true;
@@ -434,25 +581,44 @@ export function formatAdminFirestoreError(area: string, err: unknown): Firestore
     return err;
   }
   const msg = redactSensitiveErrorText(err);
+  const numericCode =
+    err && typeof err === 'object' && 'code' in err ? Number((err as { code?: unknown }).code) : NaN;
   const serviceDisabled = /SERVICE_DISABLED|has not been used in project|firestore\.googleapis\.com/i.test(msg);
   const permDenied =
-    /PERMISSION_DENIED|Missing or insufficient permissions/i.test(msg) ||
-    (err as { code?: number } | null)?.code === 7;
+    /PERMISSION_DENIED|Missing or insufficient permissions/i.test(msg) || numericCode === 7;
+  const notFound =
+    /5 NOT_FOUND|NOT_FOUND|database .* does not exist/i.test(msg) || numericCode === 5;
+  const unauth =
+    /UNAUTHENTICATED|invalid_grant|16 UNAUTHENTICATED/i.test(msg) || numericCode === 16;
   const revConflict = /REVISION_CONFLICT|409|Aborted|ALREADY_EXISTS/i.test(msg);
 
   const friendly = serviceDisabled
     ? `Cloud Firestore API (firestore.googleapis.com) is not enabled or database is not created in project ${resolvedProjectId || 'appmuncomputerorg'}.`
-    : permDenied
-      ? `Firebase Admin SDK lacks Cloud Datastore User (roles/datastore.user) permission on Firestore (${area}).`
-      : revConflict
-        ? `Concurrency conflict on ${area}: ${msg}`
-        : `Cloud Firestore ${area} failed: ${msg}`;
+    : notFound
+      ? `Cloud Firestore database "${resolvedDbId || '(default)'}" was not found in project ${resolvedProjectId || 'appmuncomputerorg'}. Verify FIREBASE_DATABASE_ID.`
+      : permDenied
+        ? `Firebase Admin SDK lacks Cloud Datastore User (roles/datastore.user) permission on Firestore (${area}).`
+        : unauth
+          ? `Firebase Admin credentials failed authentication (${area}): verify service account key validity.`
+          : revConflict
+            ? `Concurrency conflict on ${area}: ${msg}`
+            : `Cloud Firestore ${area} failed: ${msg}`;
 
   lastInitError = friendly;
   return new FirestorePersistenceError(
     friendly,
     revConflict ? 409 : 503,
-    serviceDisabled ? 'FIRESTORE_API_DISABLED' : revConflict ? 'REVISION_CONFLICT' : 'FIRESTORE_WRITE_FAILED'
+    serviceDisabled
+      ? 'FIRESTORE_API_DISABLED'
+      : notFound
+        ? 'FIRESTORE_DB_NOT_FOUND'
+        : permDenied
+          ? 'FIRESTORE_PERMISSION_DENIED'
+          : unauth
+            ? 'FIREBASE_UNAUTHENTICATED'
+            : revConflict
+              ? 'REVISION_CONFLICT'
+              : 'FIRESTORE_WRITE_FAILED'
   );
 }
 
@@ -710,6 +876,43 @@ export function getResolvedFirebaseAdminConfig(): ResolvedFirebaseAdminConfig {
   };
 }
 
+export function getFirebaseAdminFailureSummary(): {
+  code: string;
+  hint: string;
+  projectId: string;
+  firestoreDatabaseId: string;
+  preferRestActive: boolean;
+} {
+  const cfg = getResolvedFirebaseAdminConfig();
+  const rawErr = (cfg.error || '').trim();
+  let code = 'FIREBASE_ADMIN_READY';
+  let hint = rawErr || 'Firebase Admin SDK initialized.';
+  if (!cfg.initialized) {
+    if (/does not match/i.test(rawErr)) {
+      code = 'FIREBASE_PROJECT_MISMATCH';
+    } else if (/malformed|missing required service account|Partial Firebase Admin/i.test(rawErr)) {
+      code = 'FIREBASE_INVALID_CREDENTIALS';
+    } else if (rawErr) {
+      code = 'FIREBASE_INIT_ERROR';
+    } else {
+      code = 'FIREBASE_ADMIN_UNCONFIGURED';
+      hint =
+        'Firebase Admin credentials missing on server (set FIREBASE_SERVICE_ACCOUNT_JSON and matching FIREBASE_PROJECT_ID).';
+    }
+  }
+  const safeHint = redactSensitiveErrorText(hint)
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\/[^\s]+/g, '[path]')
+    .slice(0, 160);
+  return {
+    code,
+    hint: safeHint,
+    projectId: cfg.projectId,
+    firestoreDatabaseId: cfg.firestoreDatabaseId,
+    preferRestActive: resolvedPreferRest,
+  };
+}
+
 export async function getGoogleCloudAccessToken(
   scopes: string[] = ['https://www.googleapis.com/auth/cloud-platform']
 ): Promise<string> {
@@ -776,7 +979,7 @@ export async function checkFirebaseConnectionHealth(): Promise<{
       await Promise.race([
         firestore.collection('system_backup_config').limit(1).get(),
         new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Firestore Admin health probe timed out after 3000ms.')), 3000)
+          setTimeout(() => reject(new Error('Firestore Admin health probe timed out after 6000ms.')), 6000)
         ),
       ]);
       firestoreConnected = true;
@@ -2370,46 +2573,72 @@ export async function hydrateAppointmentSettingsFromFirebase(target: {
   }
 }
 
-export async function hydratePhase03IntegrationsFromFirebase(target: {
-  hydrateIntegrationsSnapshot: (snapshot?: any) => void;
-  maintenanceSettings: Record<string, unknown> | any;
-}): Promise<boolean> {
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+const phase03IntegrationsInFlight = new WeakMap<object, Promise<boolean>>();
+const phase03IntegrationsLastHydratedAt = new WeakMap<object, number>();
+const PHASE03_INTEGRATIONS_HYDRATE_TTL_MS = 15_000;
+
+export async function hydratePhase03IntegrationsFromFirebase(
+  target: {
+    hydrateIntegrationsSnapshot: (snapshot?: any) => void;
+    maintenanceSettings: Record<string, unknown> | any;
+  },
+  opts?: { force?: boolean; ttlMs?: number }
+): Promise<boolean> {
+  if (isTestRuntimeWithoutEmulator()) {
     return false;
   }
   await preloadFirebaseAdminModules();
+  if (!isFirebaseAdminActive()) {
+    return false;
+  }
+  const ttlMs = Math.max(0, Number(opts?.ttlMs ?? PHASE03_INTEGRATIONS_HYDRATE_TTL_MS));
+  const lastAt = phase03IntegrationsLastHydratedAt.get(target) ?? 0;
+  if (!opts?.force && lastAt > 0 && Date.now() - lastAt < ttlMs) {
+    return true;
+  }
+  const existing = phase03IntegrationsInFlight.get(target);
+  if (existing) {
+    return existing;
+  }
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   if (!enabled || !firestore) {
     return false;
   }
-  try {
-    const [intSnap, maintSnap] = await Promise.all([
-      firestore.collection('masterSettings').doc('integrationsConfig').get(),
-      firestore.collection('masterSettings').doc('maintenanceSettings').get(),
-    ]);
-    let hydrated = false;
-    if (intSnap.exists) {
-      const intData = intSnap.data();
-      if (intData && typeof intData === 'object') {
-        target.hydrateIntegrationsSnapshot(intData as Record<string, unknown>);
-        hydrated = true;
+  const promise = (async () => {
+    try {
+      const [intSnap, maintSnap] = await Promise.all([
+        firestore.collection('masterSettings').doc('integrationsConfig').get(),
+        firestore.collection('masterSettings').doc('maintenanceSettings').get(),
+      ]);
+      let hydrated = false;
+      if (intSnap.exists) {
+        const intData = intSnap.data();
+        if (intData && typeof intData === 'object') {
+          target.hydrateIntegrationsSnapshot(intData as Record<string, unknown>);
+          hydrated = true;
+        }
       }
-    }
-    if (maintSnap.exists) {
-      const maintData = maintSnap.data();
-      if (maintData && typeof maintData === 'object') {
-        target.maintenanceSettings = {
-          ...(target.maintenanceSettings || {}),
-          ...maintData,
-        };
-        hydrated = true;
+      if (maintSnap.exists) {
+        const maintData = maintSnap.data();
+        if (maintData && typeof maintData === 'object') {
+          target.maintenanceSettings = {
+            ...(target.maintenanceSettings || {}),
+            ...maintData,
+          };
+          hydrated = true;
+        }
       }
+      phase03IntegrationsLastHydratedAt.set(target, Date.now());
+      return hydrated;
+    } catch (err) {
+      logSafeFirestoreSyncError('phase03 integrations hydrate', err);
+      return false;
+    } finally {
+      phase03IntegrationsInFlight.delete(target);
     }
-    return hydrated;
-  } catch (err) {
-    logSafeFirestoreSyncError('phase03 integrations hydrate', err);
-    return false;
-  }
+  })();
+  phase03IntegrationsInFlight.set(target, promise);
+  return promise;
 }
 
 export async function syncDeletedServiceToFirebase(serviceId: string, serviceCode: string): Promise<void> {

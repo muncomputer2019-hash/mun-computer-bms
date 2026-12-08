@@ -38890,7 +38890,17 @@ var resolvedProjectId = "";
 var resolvedDbId = "(default)";
 var resolvedStorageBucket = "";
 var lastInitError = null;
+var resolvedPreferRest = false;
 var cachedServiceAccount = null;
+function isServerlessPreferRestEnv() {
+  if (process.env.FIRESTORE_EMULATOR_HOST) return false;
+  const override = (process.env.FIREBASE_FIRESTORE_PREFER_REST || "").trim().toLowerCase();
+  if (override === "false" || override === "0") return false;
+  if (override === "true" || override === "1") return true;
+  return Boolean(
+    process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.K_SERVICE
+  );
+}
 function unwrapQuotedEnv(raw) {
   let val = (raw || "").trim();
   if (val.startsWith('"') && val.endsWith('"') || val.startsWith("'") && val.endsWith("'")) {
@@ -38899,47 +38909,149 @@ function unwrapQuotedEnv(raw) {
   return val;
 }
 function normalizePrivateKey(raw) {
-  return unwrapQuotedEnv(raw).replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").trim();
+  let val = unwrapQuotedEnv(raw).replace(/\\\\r\\\\n/g, "\n").replace(/\\\\n/g, "\n").replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").trim();
+  if (val.includes("-----BEGIN") && !val.includes("\n")) {
+    val = val.replace(/(-----BEGIN [A-Z0-9 ]+-----)\s+/g, "$1\n").replace(/\s+(-----END [A-Z0-9 ]+-----)/g, "\n$1");
+  }
+  return val;
 }
-function parseServiceAccount() {
-  const rawJsonEnv = unwrapQuotedEnv(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
-  if (rawJsonEnv) {
-    const candidates = [rawJsonEnv];
-    if (!rawJsonEnv.startsWith("{")) {
+function escapeLiteralNewlinesInsideJsonStrings(input) {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inString) {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      out += ch;
+      continue;
+    }
+    if (inString && ch === "\r") {
+      continue;
+    }
+    if (inString && ch === "\n") {
+      out += "\\n";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+function tryParseServiceAccountJsonCandidate(candidate) {
+  const attempts = [candidate.trim(), escapeLiteralNewlinesInsideJsonStrings(candidate.trim())];
+  for (const rawAttempt of attempts) {
+    if (!rawAttempt) continue;
+    try {
+      let parsed = JSON.parse(rawAttempt);
+      if (typeof parsed === "string") {
+        parsed = JSON.parse(parsed);
+      }
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const obj = parsed;
+        if (obj.private_key && typeof obj.private_key === "string") {
+          obj.private_key = normalizePrivateKey(obj.private_key);
+        }
+        if (obj.privateKey && typeof obj.privateKey === "string") {
+          obj.privateKey = normalizePrivateKey(obj.privateKey);
+        }
+        return obj;
+      }
+    } catch {
+    }
+  }
+  return null;
+}
+function parseServiceAccountConfigFromEnv() {
+  const rawEnv = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
+  const unwrappedEnv = unwrapQuotedEnv(rawEnv);
+  if (rawEnv) {
+    const candidates = [];
+    if (rawEnv.startsWith("{") || rawEnv.startsWith('"')) {
+      candidates.push(rawEnv);
+    }
+    if (unwrappedEnv && unwrappedEnv !== rawEnv) {
+      candidates.push(unwrappedEnv);
+    }
+    if (!unwrappedEnv.startsWith("{")) {
       try {
-        const decoded = Buffer.from(rawJsonEnv, "base64").toString("utf8").trim();
+        const decoded = Buffer.from(unwrappedEnv, "base64").toString("utf8").trim();
         if (decoded.startsWith("{")) candidates.push(decoded);
       } catch {
       }
     }
     for (const candidate of candidates) {
-      try {
-        const parsed = JSON.parse(candidate);
-        if (parsed && typeof parsed === "object") {
-          if (parsed.private_key && typeof parsed.private_key === "string") {
-            parsed.private_key = normalizePrivateKey(parsed.private_key);
-          }
-          resolvedAuthMode = "service_account_json";
-          return parsed;
+      const parsed = tryParseServiceAccountJsonCandidate(candidate);
+      if (parsed) {
+        const hasPid = Boolean((parsed.project_id || parsed.projectId || "").trim());
+        const hasEmail = Boolean((parsed.client_email || parsed.clientEmail || "").trim());
+        const hasKey = Boolean((parsed.private_key || parsed.privateKey || "").trim());
+        if (!hasPid || !hasEmail || !hasKey) {
+          return {
+            serviceAccount: null,
+            authMode: "unconfigured",
+            error: "FIREBASE_SERVICE_ACCOUNT_JSON is missing required service account fields (project ID, client email, or private key)."
+          };
         }
-      } catch {
+        return {
+          serviceAccount: parsed,
+          authMode: "service_account_json",
+          error: null
+        };
       }
     }
-    console.warn("Invalid FIREBASE_SERVICE_ACCOUNT_JSON format; skipping Firebase Admin SDK.");
-    return null;
+    return {
+      serviceAccount: null,
+      authMode: "unconfigured",
+      error: "FIREBASE_SERVICE_ACCOUNT_JSON is malformed JSON; verify quotes and \\n escapes in deployment environment variables."
+    };
   }
   const projectId = unwrapQuotedEnv(process.env.FIREBASE_PROJECT_ID) || resolveDefaultProjectId();
   const clientEmail = unwrapQuotedEnv(process.env.FIREBASE_CLIENT_EMAIL);
   const privateKey = normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY);
   if (projectId && clientEmail && privateKey) {
-    resolvedAuthMode = "service_account_env";
     return {
-      projectId,
-      clientEmail,
-      privateKey
+      serviceAccount: {
+        projectId,
+        clientEmail,
+        privateKey
+      },
+      authMode: "service_account_env",
+      error: null
     };
   }
-  return null;
+  if (clientEmail || privateKey) {
+    return {
+      serviceAccount: null,
+      authMode: "unconfigured",
+      error: "Partial Firebase Admin env credentials configured: set both FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY (or set FIREBASE_SERVICE_ACCOUNT_JSON)."
+    };
+  }
+  return {
+    serviceAccount: null,
+    authMode: "unconfigured",
+    error: null
+  };
+}
+function parseServiceAccount() {
+  const result = parseServiceAccountConfigFromEnv();
+  if (result.error) {
+    lastInitError = result.error;
+    if (/malformed JSON/i.test(result.error)) {
+      console.warn("Invalid FIREBASE_SERVICE_ACCOUNT_JSON format; skipping Firebase Admin SDK.");
+    }
+  }
+  resolvedAuthMode = result.authMode;
+  return result.serviceAccount;
 }
 function validateAdminTargetProjectAlignment(serviceAccountProjectId, expectedProjectId) {
   const saPid = String(serviceAccountProjectId || "").trim();
@@ -39024,6 +39136,13 @@ function ensureFirebaseAdminInitialized() {
       });
     }
     firestoreInstance = firestoreDbId ? fbFirestore.getFirestore(adminAppInstance, firestoreDbId) : fbFirestore.getFirestore(adminAppInstance);
+    if (isServerlessPreferRestEnv() && firestoreInstance && typeof firestoreInstance.settings === "function") {
+      try {
+        firestoreInstance.settings({ preferRest: true });
+        resolvedPreferRest = true;
+      } catch {
+      }
+    }
     storageInstance = null;
     initialized = true;
     lastInitError = null;
@@ -39044,15 +39163,18 @@ function formatAdminFirestoreError(area, err) {
     return err;
   }
   const msg = redactSensitiveErrorText(err);
+  const numericCode = err && typeof err === "object" && "code" in err ? Number(err.code) : NaN;
   const serviceDisabled = /SERVICE_DISABLED|has not been used in project|firestore\.googleapis\.com/i.test(msg);
-  const permDenied = /PERMISSION_DENIED|Missing or insufficient permissions/i.test(msg) || err?.code === 7;
+  const permDenied = /PERMISSION_DENIED|Missing or insufficient permissions/i.test(msg) || numericCode === 7;
+  const notFound = /5 NOT_FOUND|NOT_FOUND|database .* does not exist/i.test(msg) || numericCode === 5;
+  const unauth = /UNAUTHENTICATED|invalid_grant|16 UNAUTHENTICATED/i.test(msg) || numericCode === 16;
   const revConflict = /REVISION_CONFLICT|409|Aborted|ALREADY_EXISTS/i.test(msg);
-  const friendly = serviceDisabled ? `Cloud Firestore API (firestore.googleapis.com) is not enabled or database is not created in project ${resolvedProjectId || "appmuncomputerorg"}.` : permDenied ? `Firebase Admin SDK lacks Cloud Datastore User (roles/datastore.user) permission on Firestore (${area}).` : revConflict ? `Concurrency conflict on ${area}: ${msg}` : `Cloud Firestore ${area} failed: ${msg}`;
+  const friendly = serviceDisabled ? `Cloud Firestore API (firestore.googleapis.com) is not enabled or database is not created in project ${resolvedProjectId || "appmuncomputerorg"}.` : notFound ? `Cloud Firestore database "${resolvedDbId || "(default)"}" was not found in project ${resolvedProjectId || "appmuncomputerorg"}. Verify FIREBASE_DATABASE_ID.` : permDenied ? `Firebase Admin SDK lacks Cloud Datastore User (roles/datastore.user) permission on Firestore (${area}).` : unauth ? `Firebase Admin credentials failed authentication (${area}): verify service account key validity.` : revConflict ? `Concurrency conflict on ${area}: ${msg}` : `Cloud Firestore ${area} failed: ${msg}`;
   lastInitError = friendly;
   return new FirestorePersistenceError(
     friendly,
     revConflict ? 409 : 503,
-    serviceDisabled ? "FIRESTORE_API_DISABLED" : revConflict ? "REVISION_CONFLICT" : "FIRESTORE_WRITE_FAILED"
+    serviceDisabled ? "FIRESTORE_API_DISABLED" : notFound ? "FIRESTORE_DB_NOT_FOUND" : permDenied ? "FIRESTORE_PERMISSION_DENIED" : unauth ? "FIREBASE_UNAUTHENTICATED" : revConflict ? "REVISION_CONFLICT" : "FIRESTORE_WRITE_FAILED"
   );
 }
 function logSafeFirestoreSyncError(context, err) {
@@ -39249,6 +39371,32 @@ function getResolvedFirebaseAdminConfig() {
     error: lastInitError
   };
 }
+function getFirebaseAdminFailureSummary() {
+  const cfg = getResolvedFirebaseAdminConfig();
+  const rawErr = (cfg.error || "").trim();
+  let code = "FIREBASE_ADMIN_READY";
+  let hint = rawErr || "Firebase Admin SDK initialized.";
+  if (!cfg.initialized) {
+    if (/does not match/i.test(rawErr)) {
+      code = "FIREBASE_PROJECT_MISMATCH";
+    } else if (/malformed|missing required service account|Partial Firebase Admin/i.test(rawErr)) {
+      code = "FIREBASE_INVALID_CREDENTIALS";
+    } else if (rawErr) {
+      code = "FIREBASE_INIT_ERROR";
+    } else {
+      code = "FIREBASE_ADMIN_UNCONFIGURED";
+      hint = "Firebase Admin credentials missing on server (set FIREBASE_SERVICE_ACCOUNT_JSON and matching FIREBASE_PROJECT_ID).";
+    }
+  }
+  const safeHint = redactSensitiveErrorText(hint).replace(/[\r\n]+/g, " ").replace(/\/[^\s]+/g, "[path]").slice(0, 160);
+  return {
+    code,
+    hint: safeHint,
+    projectId: cfg.projectId,
+    firestoreDatabaseId: cfg.firestoreDatabaseId,
+    preferRestActive: resolvedPreferRest
+  };
+}
 async function getGoogleCloudAccessToken(scopes = ["https://www.googleapis.com/auth/cloud-platform"]) {
   await preloadFirebaseAdminModules();
   ensureFirebaseAdminInitialized();
@@ -39296,7 +39444,7 @@ async function checkFirebaseConnectionHealth() {
       await Promise.race([
         firestore.collection("system_backup_config").limit(1).get(),
         new Promise(
-          (_, reject) => setTimeout(() => reject(new Error("Firestore Admin health probe timed out after 3000ms.")), 3e3)
+          (_, reject) => setTimeout(() => reject(new Error("Firestore Admin health probe timed out after 6000ms.")), 6e3)
         )
       ]);
       firestoreConnected = true;
@@ -40261,6 +40409,66 @@ async function syncAppointmentSettingsToFirebase(settings) {
     throw formatAdminFirestoreError("settings/appointmentSettings", err);
   }
 }
+var phase03IntegrationsInFlight = /* @__PURE__ */ new WeakMap();
+var phase03IntegrationsLastHydratedAt = /* @__PURE__ */ new WeakMap();
+var PHASE03_INTEGRATIONS_HYDRATE_TTL_MS = 15e3;
+async function hydratePhase03IntegrationsFromFirebase(target, opts) {
+  if (isTestRuntimeWithoutEmulator()) {
+    return false;
+  }
+  await preloadFirebaseAdminModules();
+  if (!isFirebaseAdminActive()) {
+    return false;
+  }
+  const ttlMs = Math.max(0, Number(opts?.ttlMs ?? PHASE03_INTEGRATIONS_HYDRATE_TTL_MS));
+  const lastAt = phase03IntegrationsLastHydratedAt.get(target) ?? 0;
+  if (!opts?.force && lastAt > 0 && Date.now() - lastAt < ttlMs) {
+    return true;
+  }
+  const existing = phase03IntegrationsInFlight.get(target);
+  if (existing) {
+    return existing;
+  }
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) {
+    return false;
+  }
+  const promise = (async () => {
+    try {
+      const [intSnap, maintSnap] = await Promise.all([
+        firestore.collection("masterSettings").doc("integrationsConfig").get(),
+        firestore.collection("masterSettings").doc("maintenanceSettings").get()
+      ]);
+      let hydrated = false;
+      if (intSnap.exists) {
+        const intData = intSnap.data();
+        if (intData && typeof intData === "object") {
+          target.hydrateIntegrationsSnapshot(intData);
+          hydrated = true;
+        }
+      }
+      if (maintSnap.exists) {
+        const maintData = maintSnap.data();
+        if (maintData && typeof maintData === "object") {
+          target.maintenanceSettings = {
+            ...target.maintenanceSettings || {},
+            ...maintData
+          };
+          hydrated = true;
+        }
+      }
+      phase03IntegrationsLastHydratedAt.set(target, Date.now());
+      return hydrated;
+    } catch (err) {
+      logSafeFirestoreSyncError("phase03 integrations hydrate", err);
+      return false;
+    } finally {
+      phase03IntegrationsInFlight.delete(target);
+    }
+  })();
+  phase03IntegrationsInFlight.set(target, promise);
+  return promise;
+}
 async function syncDeletedServiceToFirebase(serviceId, serviceCode) {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore("deleted_services write");
@@ -40452,11 +40660,24 @@ async function syncAnnapurnaCaseToFirebase(record) {
 
 // server/rateLimiter.ts
 var RATE_LIMIT_COLLECTION = "auth_rate_limits";
-var FIRESTORE_OP_TIMEOUT_MS = 6500;
+var FIRESTORE_OP_TIMEOUT_MS = 1e4;
 var RETENTION_GRACE_MS = 10 * 6e4;
 var CLEANUP_INTERVAL_MS = 5 * 6e4;
 var CLEANUP_BATCH_LIMIT = 25;
 var MAX_IN_MEMORY_BUCKETS = 5e3;
+var RATE_LIMIT_UNAVAILABLE_BASE_MESSAGE = "Security rate limiting service is temporarily unavailable. Please retry shortly.";
+function sanitizeUnavailableDiagnostic(raw) {
+  if (!raw) return "";
+  return redactSensitiveErrorText(raw).replace(/[\r\n]+/g, " ").replace(/\/[^\s]+/g, "[path]").replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[redacted-email]").trim().slice(0, 160);
+}
+function formatRateLimitUnavailableMessage(decision) {
+  const safeReason = sanitizeUnavailableDiagnostic(decision?.unavailableReason);
+  if (!safeReason) {
+    return RATE_LIMIT_UNAVAILABLE_BASE_MESSAGE;
+  }
+  const codePrefix = decision?.unavailableCode && !safeReason.startsWith(decision.unavailableCode) ? `${decision.unavailableCode}: ` : "";
+  return `${RATE_LIMIT_UNAVAILABLE_BASE_MESSAGE} (${codePrefix}${safeReason})`;
+}
 function buildRateLimitBucketKey(scope, identity) {
   const digest2 = import_node_crypto4.default.createHash("sha256").update(`${scope}:${identity}`, "utf8").digest("hex");
   return `rl_${digest2.slice(0, 40)}`;
@@ -40798,11 +41019,17 @@ async function evaluateRequestRateLimit(params) {
   const ipInfo = extractClientIp(req);
   const limit = !ipInfo.verified && typeof policy.unverifiedFallbackMax === "number" ? Math.max(1, Math.min(policy.maxRequests, policy.unverifiedFallbackMax)) : policy.maxRequests;
   const identity = identitySuffix ? `${ipInfo.rateLimitIdentity}:${identitySuffix}` : ipInfo.rateLimitIdentity;
+  if (!backend && !globalThis.__munRateLimitBackendOverride && !isTestRuntimeWithoutEmulator()) {
+    await preloadFirebaseAdminModules();
+  }
   const activeBackend = resolveActiveRateLimitBackend(backend, localBucketsMap);
   if (!activeBackend) {
+    const adminSummary = getFirebaseAdminFailureSummary();
     const decision = {
       allowed: false,
       unavailable: true,
+      unavailableCode: adminSummary.code,
+      unavailableReason: adminSummary.hint,
       limit,
       count: limit + 1,
       remaining: 0,
@@ -40842,9 +41069,14 @@ async function evaluateRequestRateLimit(params) {
     return decision;
   } catch (err) {
     logSafeFirestoreSyncError(`RateLimiter[${policy.scope}]`, err);
+    const formatted = formatAdminFirestoreError(`rate_limit/${policy.scope}`, err);
+    const rawMsg = redactSensitiveErrorText(err);
+    const isTimeout = /timed out|DEADLINE_EXCEEDED/i.test(rawMsg);
     return {
       allowed: false,
       unavailable: true,
+      unavailableCode: isTimeout ? "FIRESTORE_TIMEOUT" : formatted.code,
+      unavailableReason: isTimeout ? `Firestore rate-limit transaction timed out (${sanitizeUnavailableDiagnostic(rawMsg)})` : sanitizeUnavailableDiagnostic(formatted.message),
       limit,
       count: limit + 1,
       remaining: 0,
@@ -43702,9 +43934,9 @@ function isProviderErrorSandboxFallbackAllowed() {
 function getFast2SmsTimeoutMs() {
   const parsed = Number(process.env.FAST2SMS_TIMEOUT_MS);
   if (Number.isFinite(parsed)) {
-    return Math.max(1500, Math.min(8e3, Math.trunc(parsed)));
+    return Math.max(1500, Math.min(1e4, Math.trunc(parsed)));
   }
-  return 3800;
+  return 5500;
 }
 function isValidDltSenderId(senderId) {
   return /^[A-Za-z0-9]{3,11}$/.test(senderId.trim());
@@ -43890,7 +44122,7 @@ async function dispatchFast2SmsRequest(params) {
   await new Promise((resolve) => setTimeout(resolve, 150));
   const retry = await dispatchFast2SmsAttempt({
     ...params,
-    timeoutMs: Math.max(1500, Math.min(attemptTimeoutMs, 3500))
+    timeoutMs: Math.max(1500, Math.min(attemptTimeoutMs, 4500))
   });
   return { ok: retry.ok, status: retry.status, errMsg: retry.errMsg, requestId: retry.requestId };
 }
@@ -48063,7 +48295,8 @@ function registerAuthRoutes(deps) {
     }
     return challenge;
   };
-  app.get("/api/auth/config", (_req, res) => {
+  app.get("/api/auth/config", async (_req, res) => {
+    await hydratePhase03IntegrationsFromFirebase(phase03Store);
     const captcha = getCaptchaConfig();
     const smsCfg = phase03Store.getSmsGatewayConfig();
     return apiSuccess2(res, {
@@ -49607,11 +49840,10 @@ function registerAuthRoutes(deps) {
         runtimeConfig: phase03Store.getSmsGatewayConfig()
       });
       if (!smsRes.sent) {
-        const isProd = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL_ENV);
         return apiError2(
           res,
-          isProd ? "Unable to dispatch verification OTP at this time. Please retry shortly." : smsRes.detail || "Failed to dispatch Fast2SMS OTP.",
-          502
+          smsRes.detail || "Unable to dispatch verification OTP at this time. Please retry shortly.",
+          smsRes.providerConfigured ? 502 : 503
         );
       }
       const otpRecord = {
@@ -68471,7 +68703,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         if (ipDecision.unavailable) {
           return fail3(
             res,
-            "Security rate limiting service is temporarily unavailable. Please retry shortly.",
+            formatRateLimitUnavailableMessage(ipDecision),
             503
           );
         }
@@ -68519,11 +68751,12 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         429
       );
     }
+    await hydratePhase03IntegrationsFromFirebase(p3);
     const smsCfg = p3.getSmsGatewayConfig();
     if (!isFast2SmsConfigured(smsCfg)) {
       return fail3(
         res,
-        "SMS OTP service is not configured on the server. Please contact MUN COMPUTER desk or configure Fast2SMS in Master Settings.",
+        "SMS OTP service is not configured on the server. Please configure FAST2SMS_API_KEY in deployment env or Master Settings \u2192 API Integrations.",
         503
       );
     }
@@ -68598,7 +68831,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         if (ipDecision.unavailable) {
           return fail3(
             res,
-            "Security rate limiting service is temporarily unavailable. Please retry shortly.",
+            formatRateLimitUnavailableMessage(ipDecision),
             503
           );
         }
@@ -77979,7 +78212,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       if (!decision.allowed) {
         return apiFail2(
           res,
-          decision.unavailable ? "Security rate limiting service is temporarily unavailable. Please retry shortly." : policy.message,
+          decision.unavailable ? formatRateLimitUnavailableMessage(decision) : policy.message,
           decision.unavailable ? 503 : 429
         );
       }
@@ -87472,7 +87705,10 @@ function createApp(store = new SecurityStore(), options = {}) {
         coldHydrationStatus = "hydrating";
         coldHydrationPromise = (async () => {
           try {
-            await hydrateAuthStateFromFirebase(store);
+            await Promise.all([
+              hydrateAuthStateFromFirebase(store),
+              hydratePhase03IntegrationsFromFirebase(phase03Store)
+            ]);
             const hydrated = await hydrateAllStoresFromFirestore(storeBundle);
             firebaseRuntimeHydrationAttempted = true;
             coldHydrationStatus = "ready";
@@ -87492,7 +87728,10 @@ function createApp(store = new SecurityStore(), options = {}) {
       }
       await coldHydrationPromise;
     } else {
-      await hydrateAuthStateFromFirebase(store);
+      await Promise.all([
+        hydrateAuthStateFromFirebase(store),
+        hydratePhase03IntegrationsFromFirebase(phase03Store)
+      ]);
     }
   };
   persistAndCommitDomainFn = async (domain) => {
@@ -87750,15 +87989,19 @@ function createApp(store = new SecurityStore(), options = {}) {
   });
   app.use("/api/", async (req, res, next) => {
     const cleanPath = (req.path || "").split("?")[0];
-    if (cleanPath === "/auth/captcha" || cleanPath === "/auth/config" || cleanPath === "/version" || cleanPath === "/health" || cleanPath === "/system/health") {
+    if (cleanPath === "/auth/captcha" || cleanPath === "/version" || cleanPath === "/health" || cleanPath === "/system/health") {
       return next();
     }
     try {
       await preloadFirebaseAdminModules();
       if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
-        const isAuthEndpoint = cleanPath.startsWith("/auth/");
-        if (isAuthEndpoint) {
-          await hydrateAuthStateFromFirebase(store);
+        if (cleanPath === "/auth/config") {
+          await hydratePhase03IntegrationsFromFirebase(phase03Store);
+        } else if (cleanPath.startsWith("/auth/")) {
+          await Promise.all([
+            hydrateAuthStateFromFirebase(store),
+            hydratePhase03IntegrationsFromFirebase(phase03Store)
+          ]);
         } else {
           await ensureColdHydratedFn();
         }
@@ -87830,7 +88073,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         if (decision.unavailable) {
           return apiError(
             res,
-            "Security rate limiting service is temporarily unavailable. Please retry shortly.",
+            formatRateLimitUnavailableMessage(decision),
             503
           );
         }
@@ -87840,7 +88083,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     } catch {
       return apiError(
         res,
-        "Security rate limiting service is temporarily unavailable. Please retry shortly.",
+        formatRateLimitUnavailableMessage(),
         503
       );
     }
@@ -88248,9 +88491,12 @@ function createApp(store = new SecurityStore(), options = {}) {
     apiSuccess(res, readLiveBuildManifest());
   });
   app.get("/api/health", async (_req, res) => {
+    await preloadFirebaseAdminModules();
+    await hydratePhase03IntegrationsFromFirebase(phase03Store);
     const smsCfg = phase03Store.getSmsGatewayConfig();
     const buildInfo = readLiveBuildManifest();
     const fbHealth = await checkFirebaseConnectionHealth();
+    const adminSummary = getFirebaseAdminFailureSummary();
     let appletProjectId = "";
     let appletDbId = "(default)";
     try {
@@ -88258,15 +88504,50 @@ function createApp(store = new SecurityStore(), options = {}) {
       if (import_node_fs8.default.existsSync(cfgPath)) {
         const parsed = JSON.parse(import_node_fs8.default.readFileSync(cfgPath, "utf8"));
         appletProjectId = String(parsed.projectId || "").trim();
-        appletDbId = String(parsed.firestoreDatabaseId || "(default)").trim() || "(default)";
+        const rawDb = String(parsed.firestoreDatabaseId || "(default)").trim();
+        appletDbId = rawDb && rawDb !== "remixed-firestore-database-id" ? rawDb : "(default)";
       }
     } catch {
     }
+    const effectiveFrontendProjectId = (process.env.VITE_FIREBASE_PROJECT_ID || "").trim() || appletProjectId;
+    const effectiveFrontendDbId = (process.env.VITE_FIREBASE_DATABASE_ID || "").trim() || appletDbId;
     const firebaseFrontendBackendAligned = Boolean(
-      appletProjectId ? fbHealth.projectId === appletProjectId && fbHealth.firestoreDatabaseId === appletDbId : fbHealth.projectId === "appmuncomputerorg" && fbHealth.firestoreDatabaseId === "(default)"
+      effectiveFrontendProjectId ? fbHealth.projectId === effectiveFrontendProjectId && fbHealth.firestoreDatabaseId === effectiveFrontendDbId : fbHealth.projectId === "appmuncomputerorg" && fbHealth.firestoreDatabaseId === "(default)"
     );
+    let sessionSecretConfigured = false;
+    try {
+      sessionSecretConfigured = Boolean(getServerSecret());
+    } catch {
+      sessionSecretConfigured = false;
+    }
+    const fast2smsConfigured = isFast2SmsConfigured(smsCfg);
+    const fast2smsTemplateConfigured = Boolean(smsCfg.dltTemplateId);
+    const configWarnings = [];
+    if (!sessionSecretConfigured) {
+      configWarnings.push("SESSION_SECRET (or JWT_SECRET) is missing in production environment variables.");
+    }
+    if (!fbHealth.adminInitialized) {
+      configWarnings.push(
+        fbHealth.error || "Firebase Admin SDK credentials not configured on server."
+      );
+    } else if (!fbHealth.firestoreConnected) {
+      configWarnings.push(fbHealth.error || "Cloud Firestore health query failed.");
+    }
+    if (!firebaseFrontendBackendAligned) {
+      configWarnings.push(
+        `Firebase frontend target (${effectiveFrontendProjectId}/${effectiveFrontendDbId}) does not match backend (${fbHealth.projectId}/${fbHealth.firestoreDatabaseId}).`
+      );
+    }
+    if (!fast2smsConfigured) {
+      configWarnings.push("FAST2SMS_API_KEY is not configured for SMS OTP dispatch.");
+    } else if ((smsCfg.route === "dlt" || smsCfg.route === "dlt_manual") && !fast2smsTemplateConfigured) {
+      configWarnings.push(
+        `Fast2SMS route "${smsCfg.route}" requires FAST2SMS_TEMPLATE_ID, or set FAST2SMS_ROUTE=q.`
+      );
+    }
     apiSuccess(res, {
       status: "ok",
+      ready: configWarnings.length === 0,
       phase: "MUN COMPUTER ERP \xB7 4-Layer Backend Authentication",
       appVersion: buildInfo.version,
       buildId: buildInfo.buildId,
@@ -88281,12 +88562,15 @@ function createApp(store = new SecurityStore(), options = {}) {
       firebaseStorageConnected: fbHealth.storageConnected,
       firebaseFrontendBackendAligned,
       firebaseAdminError: fbHealth.error,
-      fast2smsConfigured: isFast2SmsConfigured(smsCfg),
+      firebasePreferRestActive: adminSummary.preferRestActive,
+      sessionSecretConfigured,
+      fast2smsConfigured,
       fast2smsRoute: smsCfg.route,
-      fast2smsTemplateConfigured: Boolean(smsCfg.dltTemplateId),
+      fast2smsTemplateConfigured,
       firebaseAdminDbActive: fbHealth.adminInitialized && fbHealth.firestoreConnected,
       mysqlConfigured: Boolean(process.env.DB_HOST && process.env.DB_DATABASE),
       smsEmailConfigured: isSmsOrEmailConfigured() || Boolean(smsCfg.apiKey),
+      configWarnings,
       maintenanceMode: phase03Store.maintenanceSettings.maintenanceMode,
       lastHealthCheckAt: phase03Store.maintenanceSettings.lastHealthCheckAt,
       runtime: getRuntimeMeta()
@@ -90785,7 +91069,7 @@ async function handler(req, res) {
       applyRateLimitHeaders(res, decision);
       if (!decision.allowed) {
         const status = decision.unavailable ? 503 : 429;
-        const message2 = decision.unavailable ? "Security rate limiting service is temporarily unavailable. Please retry shortly." : captchaPolicy.message;
+        const message2 = decision.unavailable ? formatRateLimitUnavailableMessage(decision) : captchaPolicy.message;
         res.statusCode = status;
         res.setHeader("Content-Type", "application/json; charset=utf-8");
         res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");

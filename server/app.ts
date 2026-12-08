@@ -18,10 +18,12 @@ import { getClientIp } from './clientIp.js';
 import {
   applyRateLimitHeaders,
   evaluateRequestRateLimit,
+  formatRateLimitUnavailableMessage,
   resolveRateLimitPolicies,
   type RateLimitBackend,
   type RateLimitPolicyScope,
 } from './rateLimiter.js';
+import { getServerSecret } from './captchaCrypto.js';
 import {
   ALL_MODULES,
   ALL_PERMISSION_TYPES,
@@ -47,8 +49,10 @@ import {
   consumeOtpChallengeInFirebase,
   fetchFirestoreUserDocWithIdToken,
   FirestorePersistenceError,
+  getFirebaseAdminFailureSummary,
   getResolvedFirebaseAdminConfig,
   hydrateAuthStateFromFirebase,
+  hydratePhase03IntegrationsFromFirebase,
   inspectOtpChallengeInFirebase,
   isFirebaseAdminActive,
   isTestRuntimeWithoutEmulator,
@@ -329,7 +333,10 @@ export function createApp(
         coldHydrationStatus = 'hydrating';
         coldHydrationPromise = (async () => {
           try {
-            await hydrateAuthStateFromFirebase(store);
+            await Promise.all([
+              hydrateAuthStateFromFirebase(store),
+              hydratePhase03IntegrationsFromFirebase(phase03Store),
+            ]);
             const hydrated = await hydrateAllStoresFromFirestore(storeBundle);
             firebaseRuntimeHydrationAttempted = true;
             coldHydrationStatus = 'ready';
@@ -349,7 +356,10 @@ export function createApp(
       }
       await coldHydrationPromise;
     } else {
-      await hydrateAuthStateFromFirebase(store);
+      await Promise.all([
+        hydrateAuthStateFromFirebase(store),
+        hydratePhase03IntegrationsFromFirebase(phase03Store),
+      ]);
     }
   };
   persistAndCommitDomainFn = async (domain: 'reports' | 'phase08') => {
@@ -652,7 +662,6 @@ export function createApp(
     const cleanPath = (req.path || '').split('?')[0];
     if (
       cleanPath === '/auth/captcha' ||
-      cleanPath === '/auth/config' ||
       cleanPath === '/version' ||
       cleanPath === '/health' ||
       cleanPath === '/system/health'
@@ -662,9 +671,13 @@ export function createApp(
     try {
       await preloadFirebaseAdminModules();
       if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
-        const isAuthEndpoint = cleanPath.startsWith('/auth/');
-        if (isAuthEndpoint) {
-          await hydrateAuthStateFromFirebase(store);
+        if (cleanPath === '/auth/config') {
+          await hydratePhase03IntegrationsFromFirebase(phase03Store);
+        } else if (cleanPath.startsWith('/auth/')) {
+          await Promise.all([
+            hydrateAuthStateFromFirebase(store),
+            hydratePhase03IntegrationsFromFirebase(phase03Store),
+          ]);
         } else {
           await ensureColdHydratedFn();
         }
@@ -766,7 +779,7 @@ export function createApp(
           if (decision.unavailable) {
             return apiError(
               res,
-              'Security rate limiting service is temporarily unavailable. Please retry shortly.',
+              formatRateLimitUnavailableMessage(decision),
               503
             );
           }
@@ -776,7 +789,7 @@ export function createApp(
       } catch {
         return apiError(
           res,
-          'Security rate limiting service is temporarily unavailable. Please retry shortly.',
+          formatRateLimitUnavailableMessage(),
           503
         );
       }
@@ -1339,9 +1352,12 @@ export function createApp(
   });
 
   app.get('/api/health', async (_req, res) => {
+    await preloadFirebaseAdminModules();
+    await hydratePhase03IntegrationsFromFirebase(phase03Store);
     const smsCfg = phase03Store.getSmsGatewayConfig();
     const buildInfo = readLiveBuildManifest();
     const fbHealth = await checkFirebaseConnectionHealth();
+    const adminSummary = getFirebaseAdminFailureSummary();
     let appletProjectId = '';
     let appletDbId = '(default)';
     try {
@@ -1352,18 +1368,57 @@ export function createApp(
           firestoreDatabaseId?: string;
         };
         appletProjectId = String(parsed.projectId || '').trim();
-        appletDbId = String(parsed.firestoreDatabaseId || '(default)').trim() || '(default)';
+        const rawDb = String(parsed.firestoreDatabaseId || '(default)').trim();
+        appletDbId =
+          rawDb && rawDb !== 'remixed-firestore-database-id' ? rawDb : '(default)';
       }
     } catch {
       // Ignore optional config file read errors
     }
+    const effectiveFrontendProjectId =
+      (process.env.VITE_FIREBASE_PROJECT_ID || '').trim() || appletProjectId;
+    const effectiveFrontendDbId =
+      (process.env.VITE_FIREBASE_DATABASE_ID || '').trim() || appletDbId;
     const firebaseFrontendBackendAligned = Boolean(
-      appletProjectId
-        ? fbHealth.projectId === appletProjectId && fbHealth.firestoreDatabaseId === appletDbId
+      effectiveFrontendProjectId
+        ? fbHealth.projectId === effectiveFrontendProjectId &&
+            fbHealth.firestoreDatabaseId === effectiveFrontendDbId
         : fbHealth.projectId === 'appmuncomputerorg' && fbHealth.firestoreDatabaseId === '(default)'
     );
+    let sessionSecretConfigured = false;
+    try {
+      sessionSecretConfigured = Boolean(getServerSecret());
+    } catch {
+      sessionSecretConfigured = false;
+    }
+    const fast2smsConfigured = isFast2SmsConfigured(smsCfg);
+    const fast2smsTemplateConfigured = Boolean(smsCfg.dltTemplateId);
+    const configWarnings: string[] = [];
+    if (!sessionSecretConfigured) {
+      configWarnings.push('SESSION_SECRET (or JWT_SECRET) is missing in production environment variables.');
+    }
+    if (!fbHealth.adminInitialized) {
+      configWarnings.push(
+        fbHealth.error || 'Firebase Admin SDK credentials not configured on server.'
+      );
+    } else if (!fbHealth.firestoreConnected) {
+      configWarnings.push(fbHealth.error || 'Cloud Firestore health query failed.');
+    }
+    if (!firebaseFrontendBackendAligned) {
+      configWarnings.push(
+        `Firebase frontend target (${effectiveFrontendProjectId}/${effectiveFrontendDbId}) does not match backend (${fbHealth.projectId}/${fbHealth.firestoreDatabaseId}).`
+      );
+    }
+    if (!fast2smsConfigured) {
+      configWarnings.push('FAST2SMS_API_KEY is not configured for SMS OTP dispatch.');
+    } else if ((smsCfg.route === 'dlt' || smsCfg.route === 'dlt_manual') && !fast2smsTemplateConfigured) {
+      configWarnings.push(
+        `Fast2SMS route "${smsCfg.route}" requires FAST2SMS_TEMPLATE_ID, or set FAST2SMS_ROUTE=q.`
+      );
+    }
     apiSuccess(res, {
       status: 'ok',
+      ready: configWarnings.length === 0,
       phase: 'MUN COMPUTER ERP · 4-Layer Backend Authentication',
       appVersion: buildInfo.version,
       buildId: buildInfo.buildId,
@@ -1378,12 +1433,15 @@ export function createApp(
       firebaseStorageConnected: fbHealth.storageConnected,
       firebaseFrontendBackendAligned,
       firebaseAdminError: fbHealth.error,
-      fast2smsConfigured: isFast2SmsConfigured(smsCfg),
+      firebasePreferRestActive: adminSummary.preferRestActive,
+      sessionSecretConfigured,
+      fast2smsConfigured,
       fast2smsRoute: smsCfg.route,
-      fast2smsTemplateConfigured: Boolean(smsCfg.dltTemplateId),
+      fast2smsTemplateConfigured,
       firebaseAdminDbActive: fbHealth.adminInitialized && fbHealth.firestoreConnected,
       mysqlConfigured: Boolean(process.env.DB_HOST && process.env.DB_DATABASE),
       smsEmailConfigured: isSmsOrEmailConfigured() || Boolean(smsCfg.apiKey),
+      configWarnings,
       maintenanceMode: phase03Store.maintenanceSettings.maintenanceMode,
       lastHealthCheckAt: phase03Store.maintenanceSettings.lastHealthCheckAt,
       runtime: getRuntimeMeta(),

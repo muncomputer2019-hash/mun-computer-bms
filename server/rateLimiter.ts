@@ -2,7 +2,10 @@ import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Firestore } from 'firebase-admin/firestore';
 import { extractClientIp, type ClientIpInfo } from './clientIp.js';
+import { redactSensitiveErrorText } from './captchaCrypto.js';
 import {
+  formatAdminFirestoreError,
+  getFirebaseAdminFailureSummary,
   getFirebaseAdminFirestore,
   isFirebaseAdminActive,
   isTestRuntimeWithoutEmulator,
@@ -41,6 +44,8 @@ export interface RateLimitPolicyConfig {
 export interface RateLimitDecision {
   allowed: boolean;
   unavailable?: boolean;
+  unavailableCode?: string;
+  unavailableReason?: string;
   limit: number;
   count: number;
   remaining: number;
@@ -70,11 +75,38 @@ export interface RateLimitBackend {
 }
 
 const RATE_LIMIT_COLLECTION = 'auth_rate_limits';
-const FIRESTORE_OP_TIMEOUT_MS = 6500;
+const FIRESTORE_OP_TIMEOUT_MS = 10000;
 const RETENTION_GRACE_MS = 10 * 60_000;
 const CLEANUP_INTERVAL_MS = 5 * 60_000;
 const CLEANUP_BATCH_LIMIT = 25;
 const MAX_IN_MEMORY_BUCKETS = 5000;
+
+export const RATE_LIMIT_UNAVAILABLE_BASE_MESSAGE =
+  'Security rate limiting service is temporarily unavailable. Please retry shortly.';
+
+function sanitizeUnavailableDiagnostic(raw?: string): string {
+  if (!raw) return '';
+  return redactSensitiveErrorText(raw)
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\/[^\s]+/g, '[path]')
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[redacted-email]')
+    .trim()
+    .slice(0, 160);
+}
+
+export function formatRateLimitUnavailableMessage(
+  decision?: Pick<RateLimitDecision, 'unavailableCode' | 'unavailableReason'> | null
+): string {
+  const safeReason = sanitizeUnavailableDiagnostic(decision?.unavailableReason);
+  if (!safeReason) {
+    return RATE_LIMIT_UNAVAILABLE_BASE_MESSAGE;
+  }
+  const codePrefix =
+    decision?.unavailableCode && !safeReason.startsWith(decision.unavailableCode)
+      ? `${decision.unavailableCode}: `
+      : '';
+  return `${RATE_LIMIT_UNAVAILABLE_BASE_MESSAGE} (${codePrefix}${safeReason})`;
+}
 
 export function buildRateLimitBucketKey(scope: RateLimitPolicyScope, identity: string): string {
   const digest = crypto.createHash('sha256').update(`${scope}:${identity}`, 'utf8').digest('hex');
@@ -542,11 +574,18 @@ export async function evaluateRequestRateLimit(params: {
     ? `${ipInfo.rateLimitIdentity}:${identitySuffix}`
     : ipInfo.rateLimitIdentity;
 
+  if (!backend && !globalThis.__munRateLimitBackendOverride && !isTestRuntimeWithoutEmulator()) {
+    await preloadFirebaseAdminModules();
+  }
+
   const activeBackend = resolveActiveRateLimitBackend(backend, localBucketsMap);
   if (!activeBackend) {
+    const adminSummary = getFirebaseAdminFailureSummary();
     const decision: RateLimitDecision = {
       allowed: false,
       unavailable: true,
+      unavailableCode: adminSummary.code,
+      unavailableReason: adminSummary.hint,
       limit,
       count: limit + 1,
       remaining: 0,
@@ -587,9 +626,16 @@ export async function evaluateRequestRateLimit(params: {
     return decision;
   } catch (err) {
     logSafeFirestoreSyncError(`RateLimiter[${policy.scope}]`, err);
+    const formatted = formatAdminFirestoreError(`rate_limit/${policy.scope}`, err);
+    const rawMsg = redactSensitiveErrorText(err);
+    const isTimeout = /timed out|DEADLINE_EXCEEDED/i.test(rawMsg);
     return {
       allowed: false,
       unavailable: true,
+      unavailableCode: isTimeout ? 'FIRESTORE_TIMEOUT' : formatted.code,
+      unavailableReason: isTimeout
+        ? `Firestore rate-limit transaction timed out (${sanitizeUnavailableDiagnostic(rawMsg)})`
+        : sanitizeUnavailableDiagnostic(formatted.message),
       limit,
       count: limit + 1,
       remaining: 0,
