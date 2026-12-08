@@ -28,9 +28,12 @@ import {
 import { decryptSensitiveField, encryptSensitiveField, sha256 } from './crypto.js';
 import { cleanFast2SmsApiKey } from './fast2smsService.js';
 import {
+  cleanFast2SmsTemplateId,
   FAST2SMS_TEMPLATE_PURPOSES,
   Fast2SmsTemplatePurpose,
   getDefaultFast2SmsGatewayConfig,
+  resolveFast2SmsEnvDefaultTemplateId,
+  resolveFast2SmsEnvTemplateId,
 } from './smsDefaults.js';
 
 export class DocumentSequenceGenerator {
@@ -543,17 +546,8 @@ export class Phase03Store {
       )
         ? (process.env.FAST2SMS_ROUTE || '').trim().toLowerCase()
         : 'dlt') as 'dlt' | 'dlt_manual' | 'otp' | 'q',
-      dltTemplateId: (
-        process.env.FAST2SMS_TEMPLATE_ID ||
-        process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-        ''
-      ).trim(),
-      dltTemplates: Object.fromEntries(
-        FAST2SMS_TEMPLATE_PURPOSES.map(({ key }) => [
-          key,
-          (process.env[`FAST2SMS_TEMPLATE_ID_${key}`] || '').trim(),
-        ]).filter(([, val]) => Boolean(val))
-      ) as Partial<Record<Fast2SmsTemplatePurpose, string>>,
+      dltTemplateId: resolveFast2SmsEnvDefaultTemplateId(),
+      dltTemplates: this.buildMergedDltTemplates(),
       isConfigured: Boolean(
         cleanFast2SmsApiKey(
           process.env.FAST2SMS_API_KEY ||
@@ -781,19 +775,17 @@ export class Phase03Store {
             | 'q';
         }
         if (typeof saved.dltTemplateId === 'string') {
-          target.dltTemplateId = saved.dltTemplateId.trim();
+          target.dltTemplateId = cleanFast2SmsTemplateId(saved.dltTemplateId);
         }
         if (target.channel === 'SMS') {
           target.dltTemplates = this.buildMergedDltTemplates(
             saved.dltTemplates as Partial<Record<Fast2SmsTemplatePurpose, string>> | undefined
           );
           if (!target.dltTemplateId) {
-            target.dltTemplateId = (
-              process.env.FAST2SMS_TEMPLATE_ID ||
-              process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
+            target.dltTemplateId =
+              resolveFast2SmsEnvDefaultTemplateId() ||
               target.dltTemplates?.LOGIN_OTP ||
-              ''
-            ).trim();
+              '';
           }
         }
         const hasDecryptedSecret = Boolean(this.getIntegrationCredential(target.channel));
@@ -825,20 +817,42 @@ export class Phase03Store {
   ): Partial<Record<Fast2SmsTemplatePurpose, string>> {
     const merged: Partial<Record<Fast2SmsTemplatePurpose, string>> = {};
     for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
-      const val = (
-        overrides?.[key] ||
-        process.env[`FAST2SMS_TEMPLATE_ID_${key}`] ||
+      const val =
+        cleanFast2SmsTemplateId(overrides?.[key]) ||
+        resolveFast2SmsEnvTemplateId(key) ||
         (key === 'PORTAL_LOGIN_OTP'
-          ? overrides?.LOGIN_OTP ||
-            process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-            ''
-          : '')
-      ).trim();
+          ? cleanFast2SmsTemplateId(overrides?.LOGIN_OTP) ||
+            resolveFast2SmsEnvTemplateId('LOGIN_OTP')
+          : '');
       if (val) {
         merged[key] = val;
       }
     }
     return merged;
+  }
+
+  public syncSmsIntegrationMetadataFromRuntime(): ApiIntegrationItem | undefined {
+    const sms = this.apiIntegrations.find((i) => i.channel === 'SMS');
+    if (!sms) return undefined;
+    const cfg = this.getSmsGatewayConfig();
+    sms.endpointOrHost = cfg.endpoint || 'https://www.fast2sms.com/dev/bulkV2';
+    sms.senderOrFrom = cfg.senderId || 'MUNCMP';
+    if (
+      cfg.route === 'dlt' ||
+      cfg.route === 'dlt_manual' ||
+      cfg.route === 'otp' ||
+      cfg.route === 'q'
+    ) {
+      sms.smsRoute = cfg.route;
+    }
+    sms.dltTemplateId = cfg.dltTemplateId;
+    sms.dltTemplates = cfg.dltTemplates;
+    sms.hasSecret = Boolean(cfg.apiKey);
+    sms.isConfigured = Boolean(sms.endpointOrHost && sms.hasSecret);
+    if (sms.hasSecret && sms.lastTestStatus === 'Not Tested') {
+      sms.lastTestStatus = 'Connected';
+    }
+    return sms;
   }
 
   public getSmsGatewayConfig(): {
@@ -874,13 +888,11 @@ export class Phase03Store {
       )
         .trim()
         .toLowerCase(),
-      dltTemplateId: (
-        sms?.dltTemplateId?.trim() ||
-        process.env.FAST2SMS_TEMPLATE_ID ||
-        process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
+      dltTemplateId:
+        cleanFast2SmsTemplateId(sms?.dltTemplateId) ||
+        resolveFast2SmsEnvDefaultTemplateId() ||
         dltTemplates.LOGIN_OTP ||
-        ''
-      ).trim(),
+        '',
       dltTemplates,
       endpoint: (sms?.endpointOrHost || 'https://www.fast2sms.com/dev/bulkV2').trim(),
     };

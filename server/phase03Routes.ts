@@ -11,14 +11,18 @@ import {
   verifyFast2SmsApiKey,
 } from './fast2smsService.js';
 import {
+  cleanFast2SmsTemplateId,
   FAST2SMS_TEMPLATE_PURPOSES,
   Fast2SmsTemplatePurpose,
   getDefaultFast2SmsGatewayConfig,
+  resolveFast2SmsEnvDefaultTemplateId,
 } from './smsDefaults.js';
 import {
   assertRequiredAdminFirestoreWrite,
   FirestorePersistenceError,
+  hydratePhase03IntegrationsFromFirebase,
   logSafeFirestoreSyncError,
+  markPhase03IntegrationsFresh,
   syncBranchToFirebase,
 } from './firebaseAdminDb.js';
 import { commitRecordRevision, executeIdempotentMutation } from './firestoreRepo.js';
@@ -1171,7 +1175,9 @@ export function registerPhase03Routes(
   // ==========================================================================
   // 9. API INTEGRATIONS, DOCUMENT UPLOADS, PRIVACY, DASHBOARD, APPEARANCE, MAINTENANCE
   // ==========================================================================
-  app.get('/api/integrations', requireAuth, requireMasterAdmin, (_req, res) => {
+  app.get('/api/integrations', requireAuth, requireMasterAdmin, async (_req, res) => {
+    await hydratePhase03IntegrationsFromFirebase(p3);
+    p3.syncSmsIntegrationMetadataFromRuntime();
     return apiOk(res, p3.apiIntegrations);
   });
 
@@ -1210,20 +1216,24 @@ export function registerPhase03Routes(
           item.smsRoute = cleanRoute;
         }
       }
-      if (typeof dltTemplateId === 'string') {
-        item.dltTemplateId = sanitizeText(dltTemplateId);
-      }
       if (dltTemplates && typeof dltTemplates === 'object') {
         const cleanedMap: Partial<Record<Fast2SmsTemplatePurpose, string>> = {};
         for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
           const rawVal = (dltTemplates as Record<string, unknown>)[key];
           if (typeof rawVal === 'string' && rawVal.trim()) {
-            cleanedMap[key] = sanitizeText(rawVal);
+            cleanedMap[key] = cleanFast2SmsTemplateId(sanitizeText(rawVal));
           }
         }
         item.dltTemplates = p3.buildMergedDltTemplates(cleanedMap);
       } else {
         item.dltTemplates = p3.buildMergedDltTemplates(item.dltTemplates);
+      }
+      if (typeof dltTemplateId === 'string') {
+        item.dltTemplateId = cleanFast2SmsTemplateId(sanitizeText(dltTemplateId));
+      }
+      if (!item.dltTemplateId) {
+        item.dltTemplateId =
+          item.dltTemplates?.LOGIN_OTP || resolveFast2SmsEnvDefaultTemplateId();
       }
       if (!item.endpointOrHost) {
         item.endpointOrHost = 'https://www.fast2sms.com/dev/bulkV2';
@@ -1237,7 +1247,14 @@ export function registerPhase03Routes(
         item.hasSecret = true;
       }
     }
+    if (item.channel === 'SMS') {
+      item.hasSecret = Boolean(
+        p3.getIntegrationCredential('SMS') ||
+          cleanFast2SmsApiKey(process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY)
+      );
+    }
     item.isConfigured = Boolean(item.endpointOrHost && item.hasSecret);
+    markPhase03IntegrationsFresh(p3);
     persistSecurityState?.();
 
     // Never log or echo apiSecret!
@@ -1296,18 +1313,23 @@ export function registerPhase03Routes(
         for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
           const rawVal = (body.dltTemplates as Record<string, unknown>)[key];
           if (typeof rawVal === 'string' && rawVal.trim()) {
-            sanitizedTemplatesInput[key] = sanitizeText(rawVal);
+            sanitizedTemplatesInput[key] = cleanFast2SmsTemplateId(sanitizeText(rawVal));
           }
         }
       }
       const effectiveDltTemplates =
         Object.keys(sanitizedTemplatesInput).length > 0
-          ? p3.buildMergedDltTemplates(sanitizedTemplatesInput)
+          ? p3.buildMergedDltTemplates({
+              ...(savedCfg.dltTemplates || {}),
+              ...sanitizedTemplatesInput,
+            })
           : savedCfg.dltTemplates;
       const effectiveTemplateId = (
-        typeof body.dltTemplateId === 'string'
-          ? sanitizeText(body.dltTemplateId)
-          : savedCfg.dltTemplateId || effectiveDltTemplates?.LOGIN_OTP || ''
+        typeof body.dltTemplateId === 'string' && body.dltTemplateId.trim()
+          ? cleanFast2SmsTemplateId(sanitizeText(body.dltTemplateId))
+          : savedCfg.dltTemplateId ||
+            effectiveDltTemplates?.LOGIN_OTP ||
+            resolveFast2SmsEnvDefaultTemplateId()
       ).trim();
 
       if (!effectiveApiKey) {
@@ -1378,6 +1400,7 @@ export function registerPhase03Routes(
           }
           item.isConfigured = Boolean(item.endpointOrHost && item.hasSecret);
           item.lastTestStatus = 'Connected';
+          markPhase03IntegrationsFresh(p3);
           persistSecurityState?.();
         };
 

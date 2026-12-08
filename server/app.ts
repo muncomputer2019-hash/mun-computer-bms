@@ -1438,6 +1438,17 @@ export function createApp(
       fast2smsConfigured,
       fast2smsRoute: smsCfg.route,
       fast2smsTemplateConfigured,
+      fast2smsTemplatePurposesConfigured: {
+        LOGIN_OTP: Boolean(smsCfg.dltTemplates.LOGIN_OTP || smsCfg.dltTemplateId),
+        PORTAL_LOGIN_OTP: Boolean(
+          smsCfg.dltTemplates.PORTAL_LOGIN_OTP || smsCfg.dltTemplates.LOGIN_OTP || smsCfg.dltTemplateId
+        ),
+        SERVICE_REQUEST: Boolean(smsCfg.dltTemplates.SERVICE_REQUEST),
+        TASK_COMPLETED: Boolean(smsCfg.dltTemplates.TASK_COMPLETED),
+        PAYMENT_RECEIVED: Boolean(smsCfg.dltTemplates.PAYMENT_RECEIVED),
+        ACCOUNT_REGISTRATION: Boolean(smsCfg.dltTemplates.ACCOUNT_REGISTRATION),
+        PASSWORD_CHANGED: Boolean(smsCfg.dltTemplates.PASSWORD_CHANGED),
+      },
       firebaseAdminDbActive: fbHealth.adminInitialized && fbHealth.firestoreConnected,
       mysqlConfigured: Boolean(process.env.DB_HOST && process.env.DB_DATABASE),
       smsEmailConfigured: isSmsOrEmailConfigured() || Boolean(smsCfg.apiKey),

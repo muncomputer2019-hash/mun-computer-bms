@@ -1,6 +1,9 @@
 import {
+  cleanFast2SmsTemplateId,
   Fast2SmsTemplatePurpose,
   getDefaultFast2SmsGatewayConfig,
+  resolveFast2SmsEnvDefaultTemplateId,
+  resolveFast2SmsEnvTemplateId,
 } from './smsDefaults.js';
 
 export type { Fast2SmsTemplatePurpose } from './smsDefaults.js';
@@ -79,26 +82,31 @@ export function resolveFast2SmsTemplateId(
   runtime?: Fast2SmsRuntimeConfig
 ): string {
   if (purpose) {
-    const purposeSpecific = (
-      runtime?.dltTemplates?.[purpose] ||
-      process.env[`FAST2SMS_TEMPLATE_ID_${purpose}`] ||
-      (purpose === 'PORTAL_LOGIN_OTP'
-        ? runtime?.dltTemplates?.LOGIN_OTP ||
-          process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-          ''
-        : '')
-    ).trim();
-    if (purposeSpecific) {
-      return purposeSpecific;
+    const runtimeSpecific = cleanFast2SmsTemplateId(runtime?.dltTemplates?.[purpose]);
+    if (runtimeSpecific) {
+      return runtimeSpecific;
+    }
+    const envSpecific = resolveFast2SmsEnvTemplateId(purpose);
+    if (envSpecific) {
+      return envSpecific;
+    }
+    if (purpose === 'PORTAL_LOGIN_OTP') {
+      const runtimeLoginOtp = cleanFast2SmsTemplateId(runtime?.dltTemplates?.LOGIN_OTP);
+      if (runtimeLoginOtp) {
+        return runtimeLoginOtp;
+      }
+      const envLoginOtp = resolveFast2SmsEnvTemplateId('LOGIN_OTP');
+      if (envLoginOtp) {
+        return envLoginOtp;
+      }
     }
   }
 
-  return (
-    runtime?.dltTemplateId ||
-    process.env.FAST2SMS_TEMPLATE_ID ||
-    process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-    ''
-  ).trim();
+  const runtimeDefault = cleanFast2SmsTemplateId(runtime?.dltTemplateId);
+  if (runtimeDefault) {
+    return runtimeDefault;
+  }
+  return resolveFast2SmsEnvDefaultTemplateId();
 }
 
 function resolveFast2SmsConfig(

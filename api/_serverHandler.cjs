@@ -40412,6 +40412,9 @@ async function syncAppointmentSettingsToFirebase(settings) {
 var phase03IntegrationsInFlight = /* @__PURE__ */ new WeakMap();
 var phase03IntegrationsLastHydratedAt = /* @__PURE__ */ new WeakMap();
 var PHASE03_INTEGRATIONS_HYDRATE_TTL_MS = 15e3;
+function markPhase03IntegrationsFresh(target) {
+  phase03IntegrationsLastHydratedAt.set(target, Date.now());
+}
 async function hydratePhase03IntegrationsFromFirebase(target, opts) {
   if (isTestRuntimeWithoutEmulator()) {
     return false;
@@ -43853,6 +43856,80 @@ async function verifyServerCaptcha(params) {
   return { valid: true };
 }
 
+// server/smsDefaults.ts
+var FAST2SMS_TEMPLATE_PURPOSES = [
+  { key: "SERVICE_REQUEST", label: "Service Request Registration" },
+  { key: "LOGIN_OTP", label: "Login OTP Verification" },
+  { key: "ACCOUNT_REGISTRATION", label: "Account Registration / User ID" },
+  { key: "PASSWORD_CHANGED", label: "Password Change Notification" },
+  { key: "TASK_COMPLETED", label: "Task Completion Notice" },
+  { key: "PAYMENT_RECEIVED", label: "Payment Received Confirmation" },
+  { key: "PORTAL_LOGIN_OTP", label: "Portal Login OTP" }
+];
+var FAST2SMS_TEMPLATE_ENV_KEYS = {
+  SERVICE_REQUEST: [
+    "FAST2SMS_TEMPLATE_ID_SERVICE_REQUEST",
+    "FAST2SMS_TPL_SERVICE_REG",
+    "FAST2SMS_TPL_SERVICE_REQUEST"
+  ],
+  LOGIN_OTP: [
+    "FAST2SMS_TEMPLATE_ID_LOGIN_OTP",
+    "FAST2SMS_TPL_LOGIN_OTP",
+    "FAST2SMS_TEMPLATE_ID"
+  ],
+  ACCOUNT_REGISTRATION: [
+    "FAST2SMS_TEMPLATE_ID_ACCOUNT_REGISTRATION",
+    "FAST2SMS_TPL_ACCOUNT_REGISTRATION",
+    "FAST2SMS_TPL_ACCOUNT_REG"
+  ],
+  PASSWORD_CHANGED: [
+    "FAST2SMS_TEMPLATE_ID_PASSWORD_CHANGED",
+    "FAST2SMS_TPL_PASSWORD_CHANGED",
+    "FAST2SMS_TPL_PWD_CHANGED"
+  ],
+  TASK_COMPLETED: [
+    "FAST2SMS_TEMPLATE_ID_TASK_COMPLETED",
+    "FAST2SMS_TPL_TASK_DONE",
+    "FAST2SMS_TPL_TASK_COMPLETED"
+  ],
+  PAYMENT_RECEIVED: [
+    "FAST2SMS_TEMPLATE_ID_PAYMENT_RECEIVED",
+    "FAST2SMS_TPL_PAYMENT_REC",
+    "FAST2SMS_TPL_PAYMENT_RECEIVED"
+  ],
+  PORTAL_LOGIN_OTP: [
+    "FAST2SMS_TEMPLATE_ID_PORTAL_LOGIN_OTP",
+    "FAST2SMS_TPL_PORTAL_LOGIN_OTP",
+    "FAST2SMS_TPL_PORTAL_OTP"
+  ]
+};
+function cleanFast2SmsTemplateId(raw) {
+  let val = String(raw || "").trim();
+  if (val.startsWith('"') && val.endsWith('"') || val.startsWith("'") && val.endsWith("'")) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+function resolveFast2SmsEnvTemplateId(purpose) {
+  const keys = FAST2SMS_TEMPLATE_ENV_KEYS[purpose] || [];
+  for (const envKey of keys) {
+    const val = cleanFast2SmsTemplateId(process.env[envKey]);
+    if (val) return val;
+  }
+  return "";
+}
+function resolveFast2SmsEnvDefaultTemplateId() {
+  for (const envKey of [
+    "FAST2SMS_TEMPLATE_ID",
+    "FAST2SMS_TEMPLATE_ID_LOGIN_OTP",
+    "FAST2SMS_TPL_LOGIN_OTP"
+  ]) {
+    const val = cleanFast2SmsTemplateId(process.env[envKey]);
+    if (val) return val;
+  }
+  return "";
+}
+
 // server/fast2smsService.ts
 function normalizeIndianMobile(rawMobile) {
   const digits = rawMobile.replace(/\D/g, "");
@@ -43893,12 +43970,30 @@ function normalizeFast2SmsEndpoint(raw) {
 }
 function resolveFast2SmsTemplateId(purpose, runtime) {
   if (purpose) {
-    const purposeSpecific = (runtime?.dltTemplates?.[purpose] || process.env[`FAST2SMS_TEMPLATE_ID_${purpose}`] || (purpose === "PORTAL_LOGIN_OTP" ? runtime?.dltTemplates?.LOGIN_OTP || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "" : "")).trim();
-    if (purposeSpecific) {
-      return purposeSpecific;
+    const runtimeSpecific = cleanFast2SmsTemplateId(runtime?.dltTemplates?.[purpose]);
+    if (runtimeSpecific) {
+      return runtimeSpecific;
+    }
+    const envSpecific = resolveFast2SmsEnvTemplateId(purpose);
+    if (envSpecific) {
+      return envSpecific;
+    }
+    if (purpose === "PORTAL_LOGIN_OTP") {
+      const runtimeLoginOtp = cleanFast2SmsTemplateId(runtime?.dltTemplates?.LOGIN_OTP);
+      if (runtimeLoginOtp) {
+        return runtimeLoginOtp;
+      }
+      const envLoginOtp = resolveFast2SmsEnvTemplateId("LOGIN_OTP");
+      if (envLoginOtp) {
+        return envLoginOtp;
+      }
     }
   }
-  return (runtime?.dltTemplateId || process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "").trim();
+  const runtimeDefault = cleanFast2SmsTemplateId(runtime?.dltTemplateId);
+  if (runtimeDefault) {
+    return runtimeDefault;
+  }
+  return resolveFast2SmsEnvDefaultTemplateId();
 }
 function resolveFast2SmsConfig(runtime, purpose) {
   const apiKey = cleanFast2SmsApiKey(
@@ -51215,19 +51310,6 @@ function registerAuthRoutes(deps) {
 
 // server/phase03Store.ts
 var import_node_crypto8 = __toESM(require("node:crypto"), 1);
-
-// server/smsDefaults.ts
-var FAST2SMS_TEMPLATE_PURPOSES = [
-  { key: "SERVICE_REQUEST", label: "Service Request Registration" },
-  { key: "LOGIN_OTP", label: "Login OTP Verification" },
-  { key: "ACCOUNT_REGISTRATION", label: "Account Registration / User ID" },
-  { key: "PASSWORD_CHANGED", label: "Password Change Notification" },
-  { key: "TASK_COMPLETED", label: "Task Completion Notice" },
-  { key: "PAYMENT_RECEIVED", label: "Payment Received Confirmation" },
-  { key: "PORTAL_LOGIN_OTP", label: "Portal Login OTP" }
-];
-
-// server/phase03Store.ts
 var DocumentSequenceGenerator = class {
   constructor() {
     this.counters = /* @__PURE__ */ new Map();
@@ -51695,13 +51777,8 @@ var Phase03Store = class {
         smsRoute: ["dlt", "dlt_manual", "otp", "q"].includes(
           (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase()
         ) ? (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase() : "dlt",
-        dltTemplateId: (process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "").trim(),
-        dltTemplates: Object.fromEntries(
-          FAST2SMS_TEMPLATE_PURPOSES.map(({ key }) => [
-            key,
-            (process.env[`FAST2SMS_TEMPLATE_ID_${key}`] || "").trim()
-          ]).filter(([, val]) => Boolean(val))
-        ),
+        dltTemplateId: resolveFast2SmsEnvDefaultTemplateId(),
+        dltTemplates: this.buildMergedDltTemplates(),
         isConfigured: Boolean(
           cleanFast2SmsApiKey(
             process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
@@ -51887,14 +51964,14 @@ var Phase03Store = class {
           target.smsRoute = saved.smsRoute.trim().toLowerCase();
         }
         if (typeof saved.dltTemplateId === "string") {
-          target.dltTemplateId = saved.dltTemplateId.trim();
+          target.dltTemplateId = cleanFast2SmsTemplateId(saved.dltTemplateId);
         }
         if (target.channel === "SMS") {
           target.dltTemplates = this.buildMergedDltTemplates(
             saved.dltTemplates
           );
           if (!target.dltTemplateId) {
-            target.dltTemplateId = (process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || target.dltTemplates?.LOGIN_OTP || "").trim();
+            target.dltTemplateId = resolveFast2SmsEnvDefaultTemplateId() || target.dltTemplates?.LOGIN_OTP || "";
           }
         }
         const hasDecryptedSecret = Boolean(this.getIntegrationCredential(target.channel));
@@ -51917,12 +51994,30 @@ var Phase03Store = class {
   buildMergedDltTemplates(overrides) {
     const merged = {};
     for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
-      const val = (overrides?.[key] || process.env[`FAST2SMS_TEMPLATE_ID_${key}`] || (key === "PORTAL_LOGIN_OTP" ? overrides?.LOGIN_OTP || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "" : "")).trim();
+      const val = cleanFast2SmsTemplateId(overrides?.[key]) || resolveFast2SmsEnvTemplateId(key) || (key === "PORTAL_LOGIN_OTP" ? cleanFast2SmsTemplateId(overrides?.LOGIN_OTP) || resolveFast2SmsEnvTemplateId("LOGIN_OTP") : "");
       if (val) {
         merged[key] = val;
       }
     }
     return merged;
+  }
+  syncSmsIntegrationMetadataFromRuntime() {
+    const sms = this.apiIntegrations.find((i) => i.channel === "SMS");
+    if (!sms) return void 0;
+    const cfg = this.getSmsGatewayConfig();
+    sms.endpointOrHost = cfg.endpoint || "https://www.fast2sms.com/dev/bulkV2";
+    sms.senderOrFrom = cfg.senderId || "MUNCMP";
+    if (cfg.route === "dlt" || cfg.route === "dlt_manual" || cfg.route === "otp" || cfg.route === "q") {
+      sms.smsRoute = cfg.route;
+    }
+    sms.dltTemplateId = cfg.dltTemplateId;
+    sms.dltTemplates = cfg.dltTemplates;
+    sms.hasSecret = Boolean(cfg.apiKey);
+    sms.isConfigured = Boolean(sms.endpointOrHost && sms.hasSecret);
+    if (sms.hasSecret && sms.lastTestStatus === "Not Tested") {
+      sms.lastTestStatus = "Connected";
+    }
+    return sms;
   }
   getSmsGatewayConfig() {
     const sms = this.apiIntegrations.find((i) => i.channel === "SMS");
@@ -51935,7 +52030,7 @@ var Phase03Store = class {
       apiKey: resolvedApiKey || void 0,
       senderId: (sms?.senderOrFrom?.trim() || process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || "MUNCMP").trim(),
       route: (sms?.smsRoute || process.env.FAST2SMS_ROUTE || "dlt").trim().toLowerCase(),
-      dltTemplateId: (sms?.dltTemplateId?.trim() || process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || dltTemplates.LOGIN_OTP || "").trim(),
+      dltTemplateId: cleanFast2SmsTemplateId(sms?.dltTemplateId) || resolveFast2SmsEnvDefaultTemplateId() || dltTemplates.LOGIN_OTP || "",
       dltTemplates,
       endpoint: (sms?.endpointOrHost || "https://www.fast2sms.com/dev/bulkV2").trim()
     };
@@ -53063,7 +53158,9 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       }
     }
   );
-  app.get("/api/integrations", requireAuth, requireMasterAdmin, (_req, res) => {
+  app.get("/api/integrations", requireAuth, requireMasterAdmin, async (_req, res) => {
+    await hydratePhase03IntegrationsFromFirebase(p3);
+    p3.syncSmsIntegrationMetadataFromRuntime();
     return apiOk(res, p3.apiIntegrations);
   });
   app.put("/api/integrations/:channel", requireAuth, requireMasterAdmin, (req, res) => {
@@ -53092,20 +53189,23 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
           item.smsRoute = cleanRoute;
         }
       }
-      if (typeof dltTemplateId === "string") {
-        item.dltTemplateId = sanitizeText(dltTemplateId);
-      }
       if (dltTemplates && typeof dltTemplates === "object") {
         const cleanedMap = {};
         for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
           const rawVal = dltTemplates[key];
           if (typeof rawVal === "string" && rawVal.trim()) {
-            cleanedMap[key] = sanitizeText(rawVal);
+            cleanedMap[key] = cleanFast2SmsTemplateId(sanitizeText(rawVal));
           }
         }
         item.dltTemplates = p3.buildMergedDltTemplates(cleanedMap);
       } else {
         item.dltTemplates = p3.buildMergedDltTemplates(item.dltTemplates);
+      }
+      if (typeof dltTemplateId === "string") {
+        item.dltTemplateId = cleanFast2SmsTemplateId(sanitizeText(dltTemplateId));
+      }
+      if (!item.dltTemplateId) {
+        item.dltTemplateId = item.dltTemplates?.LOGIN_OTP || resolveFast2SmsEnvDefaultTemplateId();
       }
       if (!item.endpointOrHost) {
         item.endpointOrHost = "https://www.fast2sms.com/dev/bulkV2";
@@ -53118,7 +53218,13 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         item.hasSecret = true;
       }
     }
+    if (item.channel === "SMS") {
+      item.hasSecret = Boolean(
+        p3.getIntegrationCredential("SMS") || cleanFast2SmsApiKey(process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY)
+      );
+    }
     item.isConfigured = Boolean(item.endpointOrHost && item.hasSecret);
+    markPhase03IntegrationsFresh(p3);
     persistSecurityState?.();
     securityStore.addAuditLog({
       actorUserId: actor.userId,
@@ -53149,12 +53255,15 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
           const rawVal = body.dltTemplates[key];
           if (typeof rawVal === "string" && rawVal.trim()) {
-            sanitizedTemplatesInput[key] = sanitizeText(rawVal);
+            sanitizedTemplatesInput[key] = cleanFast2SmsTemplateId(sanitizeText(rawVal));
           }
         }
       }
-      const effectiveDltTemplates = Object.keys(sanitizedTemplatesInput).length > 0 ? p3.buildMergedDltTemplates(sanitizedTemplatesInput) : savedCfg.dltTemplates;
-      const effectiveTemplateId = (typeof body.dltTemplateId === "string" ? sanitizeText(body.dltTemplateId) : savedCfg.dltTemplateId || effectiveDltTemplates?.LOGIN_OTP || "").trim();
+      const effectiveDltTemplates = Object.keys(sanitizedTemplatesInput).length > 0 ? p3.buildMergedDltTemplates({
+        ...savedCfg.dltTemplates || {},
+        ...sanitizedTemplatesInput
+      }) : savedCfg.dltTemplates;
+      const effectiveTemplateId = (typeof body.dltTemplateId === "string" && body.dltTemplateId.trim() ? cleanFast2SmsTemplateId(sanitizeText(body.dltTemplateId)) : savedCfg.dltTemplateId || effectiveDltTemplates?.LOGIN_OTP || resolveFast2SmsEnvDefaultTemplateId()).trim();
       if (!effectiveApiKey) {
         item.lastTestStatus = "Failed";
         persistSecurityState?.();
@@ -53216,6 +53325,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
           }
           item.isConfigured = Boolean(item.endpointOrHost && item.hasSecret);
           item.lastTestStatus = "Connected";
+          markPhase03IntegrationsFresh(p3);
           persistSecurityState?.();
         };
         const rawTestMobile = typeof body.testMobile === "string" ? body.testMobile.trim() : "";
@@ -88567,6 +88677,17 @@ function createApp(store = new SecurityStore(), options = {}) {
       fast2smsConfigured,
       fast2smsRoute: smsCfg.route,
       fast2smsTemplateConfigured,
+      fast2smsTemplatePurposesConfigured: {
+        LOGIN_OTP: Boolean(smsCfg.dltTemplates.LOGIN_OTP || smsCfg.dltTemplateId),
+        PORTAL_LOGIN_OTP: Boolean(
+          smsCfg.dltTemplates.PORTAL_LOGIN_OTP || smsCfg.dltTemplates.LOGIN_OTP || smsCfg.dltTemplateId
+        ),
+        SERVICE_REQUEST: Boolean(smsCfg.dltTemplates.SERVICE_REQUEST),
+        TASK_COMPLETED: Boolean(smsCfg.dltTemplates.TASK_COMPLETED),
+        PAYMENT_RECEIVED: Boolean(smsCfg.dltTemplates.PAYMENT_RECEIVED),
+        ACCOUNT_REGISTRATION: Boolean(smsCfg.dltTemplates.ACCOUNT_REGISTRATION),
+        PASSWORD_CHANGED: Boolean(smsCfg.dltTemplates.PASSWORD_CHANGED)
+      },
       firebaseAdminDbActive: fbHealth.adminInitialized && fbHealth.firestoreConnected,
       mysqlConfigured: Boolean(process.env.DB_HOST && process.env.DB_DATABASE),
       smsEmailConfigured: isSmsOrEmailConfigured() || Boolean(smsCfg.apiKey),

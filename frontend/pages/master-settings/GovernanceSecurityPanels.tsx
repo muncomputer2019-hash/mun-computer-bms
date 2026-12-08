@@ -795,6 +795,8 @@ export const IntegrationsPanel: React.FC<{
     setTestingChannel(item.channel);
     try {
       const unsavedSecret = (secrets[item.channel] ?? '').trim();
+      const cleanedTemplateMap =
+        dltTemplateMaps[item.channel] ?? item.dltTemplates ?? undefined;
       const bodyPayload =
         item.channel === 'SMS'
           ? {
@@ -802,8 +804,12 @@ export const IntegrationsPanel: React.FC<{
               senderOrFrom: (senders[item.channel] ?? item.senderOrFrom ?? '').trim(),
               smsRoute: smsRoutes[item.channel] ?? item.smsRoute ?? 'dlt',
               dltTemplateId: (
-                dltTemplateIds[item.channel] ?? item.dltTemplateId ?? ''
+                dltTemplateIds[item.channel] ??
+                item.dltTemplateId ??
+                cleanedTemplateMap?.LOGIN_OTP ??
+                ''
               ).trim(),
+              ...(cleanedTemplateMap ? { dltTemplates: cleanedTemplateMap } : {}),
               apiSecret: unsavedSecret,
               testMobile: (testMobiles[item.channel] ?? '').trim(),
             }
@@ -983,7 +989,14 @@ export const IntegrationsPanel: React.FC<{
                 </div>
 
                 {(activeSmsRoute === 'dlt' || activeSmsRoute === 'dlt_manual') &&
-                  !activeDltTemplateId.trim() && (
+                  !(
+                    activeDltTemplateId.trim() ||
+                    (
+                      dltTemplateMaps[item.channel]?.LOGIN_OTP ??
+                      item.dltTemplates?.LOGIN_OTP ??
+                      ''
+                    ).trim()
+                  ) && (
                     <div className="p-2.5 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
                       <span>
                         DLT route requires your Fast2SMS DLT Template Message ID (approve one OTP variable as <code className="font-mono">{'{#var#}'}</code> on DLT; the server injects the live 6-digit OTP without literal placeholder braces). If you do not have DLT approval yet, switch to <strong>Quick SMS (route=q)</strong>.
@@ -1001,8 +1014,16 @@ export const IntegrationsPanel: React.FC<{
                   )}
 
                 <div className="pt-2 border-t border-neutral-100 dark:border-neutral-800">
-                  <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400 mb-2">
-                    Permanent DLT Event Template IDs
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
+                      Permanent DLT Event Template IDs
+                    </div>
+                    <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                      Env vars supported: <code className="font-mono">FAST2SMS_TPL_LOGIN_OTP</code>,{' '}
+                      <code className="font-mono">FAST2SMS_TPL_SERVICE_REG</code>,{' '}
+                      <code className="font-mono">FAST2SMS_TPL_TASK_DONE</code>,{' '}
+                      <code className="font-mono">FAST2SMS_TPL_PAYMENT_REC</code>
+                    </div>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                     {(

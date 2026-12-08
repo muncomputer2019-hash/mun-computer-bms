@@ -2577,6 +2577,10 @@ const phase03IntegrationsInFlight = new WeakMap<object, Promise<boolean>>();
 const phase03IntegrationsLastHydratedAt = new WeakMap<object, number>();
 const PHASE03_INTEGRATIONS_HYDRATE_TTL_MS = 15_000;
 
+export function markPhase03IntegrationsFresh(target: object): void {
+  phase03IntegrationsLastHydratedAt.set(target, Date.now());
+}
+
 export async function hydratePhase03IntegrationsFromFirebase(
   target: {
     hydrateIntegrationsSnapshot: (snapshot?: any) => void;
