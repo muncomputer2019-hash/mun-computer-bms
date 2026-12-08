@@ -85,6 +85,17 @@ function resolveCaptchaImageSrc(rawSvg: string): string {
   return `data:image/svg+xml;utf8,${encodeURIComponent(trimmed)}`;
 }
 
+function buildTotpOtpauthUri(
+  secret: string,
+  accountId: string,
+  issuer = 'MUN COMPUTER'
+): string {
+  const cleanSecret = secret.trim().replace(/\s+/g, '').toUpperCase();
+  const cleanAccount = accountId.trim() || 'User';
+  const cleanIssuer = issuer.trim() || 'MUN COMPUTER';
+  return `otpauth://totp/${encodeURIComponent(cleanIssuer)}:${encodeURIComponent(cleanAccount)}?secret=${encodeURIComponent(cleanSecret)}&issuer=${encodeURIComponent(cleanIssuer)}&algorithm=SHA1&digits=6&period=30`;
+}
+
 export const LoginPage: React.FC<LoginPageProps> = ({
   initialUserId = '',
   initialSuccessBanner = null,
@@ -229,6 +240,34 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       active = false;
     };
   }, [initialResetOobCode]);
+
+  useEffect(() => {
+    if (step !== 'TOTP' || !totpSetup || totpSetup.qrCodeDataUrl) return;
+    const issuer = totpSetup.issuer || 'MUN COMPUTER';
+    const accountId = totpSetup.accountLabel || userId.trim() || 'User';
+    const uri =
+      totpSetup.otpauthUri ||
+      (totpSetup.manualSecret
+        ? buildTotpOtpauthUri(totpSetup.manualSecret, accountId, issuer)
+        : '');
+    if (!uri) return;
+    let active = true;
+    void QRCode.toDataURL(uri, { width: 200, margin: 1 })
+      .then((dataUrl) => {
+        if (!active) return;
+        setTotpSetup((prev) =>
+          prev && !prev.qrCodeDataUrl
+            ? { ...prev, otpauthUri: prev.otpauthUri || uri, qrCodeDataUrl: dataUrl }
+            : prev
+        );
+      })
+      .catch(() => {
+        // Manual setup key remains available if canvas QR generation fails
+      });
+    return () => {
+      active = false;
+    };
+  }, [step, totpSetup, userId]);
 
   const handleIdentifierOrPasswordChange = (
     nextUserId: string,
@@ -403,6 +442,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         challengeId: string;
         nextStep: string;
         requiresSetup?: boolean;
+        totpEnabled?: boolean;
+        totpVerified?: boolean;
         otpauthUri?: string;
         qrCodeDataUrl?: string;
         manualSecret?: string;
@@ -417,13 +458,18 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       });
       setOtpChallengeId('');
       setTotpChallengeId(res.data.challengeId);
-      if (res.data.requiresSetup) {
+      const shouldShowSetup = Boolean(
+        res.data.requiresSetup ||
+          ((res.data.totpVerified === false || res.data.totpEnabled === false) &&
+            (res.data.qrCodeDataUrl || res.data.otpauthUri || res.data.manualSecret))
+      );
+      if (shouldShowSetup) {
         const issuer = res.data.issuer || 'MUN COMPUTER';
         const accountLabel = res.data.accountLabel || userId.trim() || 'User';
         const otpauthUri =
           res.data.otpauthUri ||
           (res.data.manualSecret
-            ? `otpauth://totp/${encodeURIComponent(issuer)}:${encodeURIComponent(accountLabel)}?issuer=${encodeURIComponent(issuer)}&secret=${encodeURIComponent(res.data.manualSecret)}&algorithm=SHA1&digits=6&period=30`
+            ? buildTotpOtpauthUri(res.data.manualSecret, accountLabel, issuer)
             : undefined);
         let qrCodeDataUrl = res.data.qrCodeDataUrl;
         if (!qrCodeDataUrl && otpauthUri) {
@@ -940,17 +986,31 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               </div>
 
               {totpSetup && !useRecoveryMode && (
-                <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-3 space-y-2 text-center">
-                  <div className="text-xs font-semibold text-blue-900">
-                    Registration QR Code ({totpSetup.issuer || 'MUN COMPUTER'})
+                <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-3.5 space-y-3 text-center">
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-bold text-blue-900">
+                      First-Time Google Authenticator Registration
+                    </div>
+                    <div className="text-[11px] text-blue-800">
+                      Issuer: {totpSetup.issuer || 'MUN COMPUTER'}
+                      {totpSetup.accountLabel ? ` · Account: ${totpSetup.accountLabel}` : ''}
+                    </div>
                   </div>
                   {totpSetup.qrCodeDataUrl && (
                     <img
                       src={totpSetup.qrCodeDataUrl}
                       alt="Google Authenticator Setup QR"
-                      className="mx-auto h-36 w-36 rounded bg-white p-1 border border-neutral-200"
+                      className="mx-auto h-44 w-44 rounded-lg bg-white p-1.5 border border-blue-200 shadow-xs"
                     />
                   )}
+                  <ol className="text-left text-[11px] leading-relaxed text-neutral-700 bg-white border border-blue-100 rounded-md px-3 py-2 space-y-0.5 list-decimal list-inside">
+                    <li>Open Google Authenticator on your mobile phone.</li>
+                    <li>Tap the + button.</li>
+                    <li>Select Scan a QR code.</li>
+                    <li>Scan the QR code displayed on your computer.</li>
+                    <li>Enter the generated six-digit verification code below.</li>
+                    <li>Complete registration and verify TOTP.</li>
+                  </ol>
                   {totpSetup.manualSecret && (
                     <div className="space-y-1">
                       <div className="text-[11px] font-medium text-neutral-700">

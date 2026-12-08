@@ -1710,6 +1710,13 @@ test('26. Step 2 OTP status message & Step 4 first-time TOTP otpauth://totp/ URI
     const parsedTotp = OTPAuth.URI.parse(step3Res.body.data.otpauthUri) as OTPAuth.TOTP;
     assert.equal(parsedTotp.issuer, 'MUN COMPUTER');
     const code = parsedTotp.generate();
+    const invalidCode = code === '000000' ? '111111' : '000000';
+
+    const invalidTotpRes = await requestJson(baseUrl, 'POST', '/api/auth/verify-totp', {
+      challengeId: step3Res.body.data.challengeId,
+      code: invalidCode,
+    });
+    assert.equal(invalidTotpRes.status, 401);
 
     const step4Res = await requestJson(baseUrl, 'POST', '/api/auth/verify-totp', {
       challengeId: step3Res.body.data.challengeId,
@@ -1718,6 +1725,16 @@ test('26. Step 2 OTP status message & Step 4 first-time TOTP otpauth://totp/ URI
     assert.equal(step4Res.status, 200);
     assert.equal(step4Res.body.data.user.totpEnabled, true);
     assert.ok(Array.isArray(step4Res.body.data.recoveryCodes) && step4Res.body.data.recoveryCodes.length === 8);
+
+    const erpAccessRes = await requestJson(
+      baseUrl,
+      'GET',
+      '/api/auth/me',
+      undefined,
+      step4Res.cookies
+    );
+    assert.equal(erpAccessRes.status, 200);
+    assert.equal(erpAccessRes.body.data.user.userId, 'MC2627110002');
 
     // Subsequent login must mark TOTP as already verified (requiresSetup === false) and allow single-use recovery code
     const credRes2 = await requestJson(baseUrl, 'POST', '/api/auth/login-credentials', {
@@ -1753,10 +1770,23 @@ test('26. Step 2 OTP status message & Step 4 first-time TOTP otpauth://totp/ URI
   });
 
   const loginTsx = fs.readFileSync(path.resolve('frontend/pages/LoginPage.tsx'), 'utf8');
-  assert.ok(loginTsx.includes('Registration QR Code'));
-  assert.ok(loginTsx.includes('Optional Manual Setup Key'));
-  assert.ok(loginTsx.includes('Use a single-use recovery code'));
-  assert.ok(loginTsx.includes('Start Over'));
+  for (const requiredText of [
+    'First-Time Google Authenticator Registration',
+    'buildTotpOtpauthUri',
+    'Open Google Authenticator on your mobile phone.',
+    'Tap the + button.',
+    'Select Scan a QR code.',
+    'Scan the QR code displayed on your computer.',
+    'Enter the generated six-digit verification code below.',
+    'Complete registration and verify TOTP.',
+    'Optional Manual Setup Key',
+    'placeholder="000000"',
+    'Complete Sign-In & Open ERP',
+    'Use a single-use recovery code',
+    'Start Over',
+  ]) {
+    assert.ok(loginTsx.includes(requiredText), `Missing expected Step 4 text/control: ${requiredText}`);
+  }
 });
 
 
