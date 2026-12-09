@@ -25,5 +25,5 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "exclude": ["dist", "api/_server.cjs", "api/_captcha.cjs", "tests"]
+  "exclude": ["dist", "api/_server.cjs", "api/_captcha.cjs", "tests", ".backups"]
 }

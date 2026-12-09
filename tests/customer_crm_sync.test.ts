@@ -174,6 +174,9 @@ import { ErpStore } from '../server/erpStore';
 import { seedTestFixtures } from '../server/testFixtures';
 import { performFourLayerLogin, postJson } from './testAuthHelper';
 import {
+  DEFAULT_CUSTOMER_PHOTO_MAX_DIMENSION,
+  DEFAULT_CUSTOMER_PHOTO_TARGET_BYTES,
+  fitDimensionsWithinMaxBox,
   isSafeRemotePhotoUrl,
   maskAadhaarValue,
   MAX_CUSTOMER_PHOTO_BYTES,
@@ -298,6 +301,14 @@ test('Customer Photo Capture & Storage: file size, MIME formats, and HTTPS downl
   assert.equal(isSafeRemotePhotoUrl(''), false);
   assert.equal(isSafeRemotePhotoUrl(null), false);
   assert.equal(isSafeRemotePhotoUrl(undefined), false);
+
+  // 3. Max 800 x 800 px bounding box & 15 KB compression target
+  assert.equal(DEFAULT_CUSTOMER_PHOTO_MAX_DIMENSION, 800);
+  assert.equal(DEFAULT_CUSTOMER_PHOTO_TARGET_BYTES, 15 * 1024);
+  assert.deepEqual(fitDimensionsWithinMaxBox(1600, 800), { width: 800, height: 400 });
+  assert.deepEqual(fitDimensionsWithinMaxBox(400, 2000), { width: 160, height: 800 });
+  assert.deepEqual(fitDimensionsWithinMaxBox(2000, 1600), { width: 800, height: 640 });
+  assert.deepEqual(fitDimensionsWithinMaxBox(500, 600), { width: 500, height: 600 });
 });
 
 test('Customer CRM Server API: strict validation, photo reference retention, and reservation workflow', async () => {

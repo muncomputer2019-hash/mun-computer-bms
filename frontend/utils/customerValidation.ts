@@ -6,6 +6,8 @@ import {
 } from '../../shared/photoPolicy';
 
 export const MAX_CUSTOMER_PHOTO_BYTES = SHARED_MAX_PHOTO_BYTES; // 5 MB
+export const DEFAULT_CUSTOMER_PHOTO_MAX_DIMENSION = 800; // Max 800 x 800 px bounding box
+export const DEFAULT_CUSTOMER_PHOTO_TARGET_BYTES = 15 * 1024; // Target <= 15 KB post-compression
 
 export const ALLOWED_CUSTOMER_PHOTO_MIMES = SHARED_PHOTO_MIMES;
 
@@ -268,16 +270,56 @@ export function maskAadhaarValue(aadhaar: unknown): string {
 
 export interface CompressPhotoOptions {
   maxWidth?: number;
+  maxHeight?: number;
+  targetMaxBytes?: number;
   quality?: number;
   preferredFileName?: string;
+}
+
+export function fitDimensionsWithinMaxBox(
+  origWidth: number,
+  origHeight: number,
+  maxWidth = DEFAULT_CUSTOMER_PHOTO_MAX_DIMENSION,
+  maxHeight = DEFAULT_CUSTOMER_PHOTO_MAX_DIMENSION
+): { width: number; height: number } {
+  const safeW = Math.max(1, Math.round(origWidth || 1));
+  const safeH = Math.max(1, Math.round(origHeight || 1));
+  const capW = Math.max(1, Math.round(maxWidth));
+  const capH = Math.max(1, Math.round(maxHeight));
+  const scale = Math.min(capW / safeW, capH / safeH, 1);
+  return {
+    width: Math.max(1, Math.round(safeW * scale)),
+    height: Math.max(1, Math.round(safeH * scale)),
+  };
+}
+
+function encodeCanvasAsJpegBlob(
+  canvas: HTMLCanvasElement,
+  quality: number
+): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) {
+          reject(new Error('Failed to compress photograph on canvas.'));
+          return;
+        }
+        resolve(blob);
+      },
+      'image/jpeg',
+      quality
+    );
+  });
 }
 
 export async function compressCustomerPhoto(
   input: File | Blob,
   options: CompressPhotoOptions = {}
 ): Promise<File> {
-  const maxWidth = options.maxWidth ?? 800;
-  const quality = options.quality ?? 0.75;
+  const maxWidth = options.maxWidth ?? DEFAULT_CUSTOMER_PHOTO_MAX_DIMENSION;
+  const maxHeight = options.maxHeight ?? DEFAULT_CUSTOMER_PHOTO_MAX_DIMENSION;
+  const targetMaxBytes = options.targetMaxBytes ?? DEFAULT_CUSTOMER_PHOTO_TARGET_BYTES;
+  const initialQuality = options.quality ?? 0.75;
   const rawName =
     options.preferredFileName ||
     (input instanceof File ? input.name : `customer_photo_${Date.now()}.jpg`);
@@ -293,64 +335,71 @@ export async function compressCustomerPhoto(
     return new File([input], safeName, { type: 'image/jpeg' });
   }
 
-  return new Promise((resolve, reject) => {
+  const decoded = await new Promise<{ img: HTMLImageElement; objectUrl: string }>((resolve, reject) => {
     const objectUrl = URL.createObjectURL(input);
     const img = new Image();
-
-    img.onload = () => {
-      URL.revokeObjectURL(objectUrl);
-      try {
-        const origWidth = img.naturalWidth || img.width;
-        const origHeight = img.naturalHeight || img.height;
-
-        let targetWidth = origWidth;
-        let targetHeight = origHeight;
-
-        if (targetWidth > maxWidth) {
-          const ratio = maxWidth / targetWidth;
-          targetWidth = maxWidth;
-          targetHeight = Math.max(1, Math.round(origHeight * ratio));
-        }
-
-        const canvas = document.createElement('canvas');
-        canvas.width = targetWidth;
-        canvas.height = targetHeight;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          throw new Error('Canvas 2D context is unavailable for photo compression.');
-        }
-
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-        ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-
-        canvas.toBlob(
-          (blob) => {
-            if (!blob) {
-              reject(new Error('Failed to compress photograph on canvas.'));
-              return;
-            }
-            const compressedFile = new File([blob], safeName, {
-              type: 'image/jpeg',
-              lastModified: Date.now(),
-            });
-            resolve(compressedFile);
-          },
-          'image/jpeg',
-          quality
-        );
-      } catch (err) {
-        reject(err);
-      }
-    };
-
+    img.onload = () => resolve({ img, objectUrl });
     img.onerror = () => {
       URL.revokeObjectURL(objectUrl);
       reject(new Error('Unable to decode photograph image data for compression.'));
     };
-
     img.src = objectUrl;
   });
+
+  try {
+    const origWidth = decoded.img.naturalWidth || decoded.img.width;
+    const origHeight = decoded.img.naturalHeight || decoded.img.height;
+    const baseDims = fitDimensionsWithinMaxBox(origWidth, origHeight, maxWidth, maxHeight);
+
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas 2D context is unavailable for photo compression.');
+    }
+
+    const renderScaled = (scaleFactor: number) => {
+      const w = Math.max(120, Math.round(baseDims.width * scaleFactor));
+      const h = Math.max(120, Math.round(baseDims.height * scaleFactor));
+      canvas.width = w;
+      canvas.height = h;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(decoded.img, 0, 0, w, h);
+    };
+
+    const qualitySteps = Array.from(
+      new Set([initialQuality, 0.72, 0.62, 0.52, 0.42, 0.32, 0.24].map((q) => Math.min(0.95, Math.max(0.2, q))))
+    );
+    const scaleSteps = [1, 0.8, 0.65, 0.5, 0.35];
+
+    let bestBlob: Blob | null = null;
+    for (const scaleFactor of scaleSteps) {
+      renderScaled(scaleFactor);
+      const qList = scaleFactor === 1 ? qualitySteps : [0.55, 0.42, 0.3, 0.22];
+      for (const q of qList) {
+        const blob = await encodeCanvasAsJpegBlob(canvas, q);
+        if (!bestBlob || blob.size < bestBlob.size) {
+          bestBlob = blob;
+        }
+        if (blob.size <= targetMaxBytes) {
+          return new File([blob], safeName, {
+            type: 'image/jpeg',
+            lastModified: Date.now(),
+          });
+        }
+      }
+    }
+
+    const fallbackBlob = bestBlob ?? (await encodeCanvasAsJpegBlob(canvas, 0.25));
+    return new File([fallbackBlob], safeName, {
+      type: 'image/jpeg',
+      lastModified: Date.now(),
+    });
+  } finally {
+    URL.revokeObjectURL(decoded.objectUrl);
+  }
 }
 
 export const DEFAULT_COUNTRY = 'India';

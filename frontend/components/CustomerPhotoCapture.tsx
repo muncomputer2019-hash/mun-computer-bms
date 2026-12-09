@@ -14,6 +14,9 @@ import {
 import { Button } from './Button';
 import {
   compressCustomerPhoto,
+  DEFAULT_CUSTOMER_PHOTO_MAX_DIMENSION,
+  DEFAULT_CUSTOMER_PHOTO_TARGET_BYTES,
+  fitDimensionsWithinMaxBox,
   validateCustomerPhotoFile,
 } from '../utils/customerValidation';
 
@@ -204,9 +207,12 @@ export const CustomerPhotoCapture: React.FC<CustomerPhotoCaptureProps> = ({
       return;
     }
 
-    const maxWidth = 800;
-    const targetWidth = width > maxWidth ? maxWidth : width;
-    const targetHeight = width > maxWidth ? Math.max(1, Math.round((height * maxWidth) / width)) : height;
+    const { width: targetWidth, height: targetHeight } = fitDimensionsWithinMaxBox(
+      width,
+      height,
+      DEFAULT_CUSTOMER_PHOTO_MAX_DIMENSION,
+      DEFAULT_CUSTOMER_PHOTO_MAX_DIMENSION
+    );
 
     canvas.width = targetWidth;
     canvas.height = targetHeight;
@@ -220,13 +226,25 @@ export const CustomerPhotoCapture: React.FC<CustomerPhotoCaptureProps> = ({
     ctx.drawImage(video, 0, 0, targetWidth, targetHeight);
 
     canvas.toBlob(
-      (blob) => {
+      async (blob) => {
         if (!blob) {
           setPhotoError('Failed to capture image from camera.');
           return;
         }
         const fileName = `camera_capture_${Date.now()}.jpg`;
-        const capturedFile = new File([blob], fileName, { type: 'image/jpeg' });
+        const rawCaptured = new File([blob], fileName, { type: 'image/jpeg' });
+        let capturedFile = rawCaptured;
+        try {
+          capturedFile = await compressCustomerPhoto(rawCaptured, {
+            maxWidth: DEFAULT_CUSTOMER_PHOTO_MAX_DIMENSION,
+            maxHeight: DEFAULT_CUSTOMER_PHOTO_MAX_DIMENSION,
+            targetMaxBytes: DEFAULT_CUSTOMER_PHOTO_TARGET_BYTES,
+            quality: 0.75,
+            preferredFileName: fileName,
+          });
+        } catch {
+          capturedFile = rawCaptured;
+        }
         const validationErr = validateCustomerPhotoFile(capturedFile);
         if (validationErr) {
           setPhotoError(validationErr);
@@ -237,14 +255,15 @@ export const CustomerPhotoCapture: React.FC<CustomerPhotoCaptureProps> = ({
           file: capturedFile,
           previewUrl,
           source: 'camera',
-          fileName,
+          fileName: capturedFile.name,
           fileSizeBytes: capturedFile.size,
+          originalSizeBytes: rawCaptured.size,
           compressed: true,
         });
         stopCameraStream();
       },
       'image/jpeg',
-      0.75
+      0.85
     );
   };
 
@@ -263,7 +282,12 @@ export const CustomerPhotoCapture: React.FC<CustomerPhotoCaptureProps> = ({
     stopCameraStream();
     setCompressing(true);
     try {
-      const compressedFile = await compressCustomerPhoto(file, { maxWidth: 800, quality: 0.75 });
+      const compressedFile = await compressCustomerPhoto(file, {
+        maxWidth: DEFAULT_CUSTOMER_PHOTO_MAX_DIMENSION,
+        maxHeight: DEFAULT_CUSTOMER_PHOTO_MAX_DIMENSION,
+        targetMaxBytes: DEFAULT_CUSTOMER_PHOTO_TARGET_BYTES,
+        quality: 0.75,
+      });
       const previewUrl = URL.createObjectURL(compressedFile);
       onChange({
         file: compressedFile,
@@ -393,8 +417,8 @@ export const CustomerPhotoCapture: React.FC<CustomerPhotoCaptureProps> = ({
               <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
               <span>
                 {value.source === 'camera'
-                  ? 'Captured via Camera (Optimized 800px, 75%)'
-                  : 'Photograph Ready (Optimized 800px, 75%)'}
+                  ? 'Captured via Camera (Optimized max 800×800px, ≤ 15 KB target)'
+                  : 'Photograph Ready (Optimized max 800×800px, ≤ 15 KB target)'}
               </span>
             </div>
             <div className="text-[11px] text-neutral-600 dark:text-neutral-300 truncate font-mono">
@@ -409,7 +433,7 @@ export const CustomerPhotoCapture: React.FC<CustomerPhotoCaptureProps> = ({
             {compressing && (
               <div className="flex items-center gap-2 p-2 rounded bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 text-blue-700 dark:text-blue-300 text-xs">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>Optimizing image on canvas (max 800px, 75% JPEG)...</span>
+                <span>Optimizing image on canvas (max 800×800px, ≤ 15 KB target)...</span>
               </div>
             )}
 

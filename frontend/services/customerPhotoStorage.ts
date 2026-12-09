@@ -88,6 +88,8 @@ export async function uploadCustomerPhotoToStorage(params: {
   params.onProgress?.(10);
   const uploadFile = await compressCustomerPhoto(params.file, {
     maxWidth: 800,
+    maxHeight: 800,
+    targetMaxBytes: 15 * 1024,
     quality: 0.75,
     preferredFileName: resolvedName,
   });
