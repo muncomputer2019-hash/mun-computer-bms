@@ -318,7 +318,7 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
         period: 30,
         secret: OTPAuth.Secret.fromBase32(enrolledBase32Secret),
       });
-      const firstStep = Math.floor(Date.now() / 30_000);
+      const firstStep = Math.floor(Date.now() / 30_000) - 1;
       const firstCode = totp.generate({ timestamp: firstStep * 30_000 });
 
       const l4 = await postJson(
@@ -489,7 +489,7 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
         'Cookie': buildCookieHeader(t3.cookies),
       };
 
-      const thirdStep = Math.floor(Date.now() / 30_000) + 2;
+      const thirdStep = Math.max(stepAfterSecondLogin + 1, Math.floor(Date.now() / 30_000));
       const thirdCode = totp.generate({ timestamp: thirdStep * 30_000 });
 
       const t4 = await postJson(
@@ -747,8 +747,8 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
       const s4 = await postJson(baseUrl, '/api/auth/totp/verify-code', {
         code: '123456',
       }, s3Auth);
-      assert.equal(s4.status, 401);
-      assert.match(String(s4.body?.message || ''), /invalid 6-digit|unable to decrypt/i);
+      assert.equal(s4.status, 500);
+      assert.match(String(s4.body?.message || ''), /unable to (decrypt|verify)/i);
 
       // Enrolled secret in Firestore MUST remain preserved on key mismatch (no auto-wipe)
       const cloudDocAfterMismatch = mockDb.getDoc('auth_users', 'MC2627110001')!;
@@ -893,11 +893,18 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
       const eCap = issueTestCaptcha(instV1.securityStore);
       const e2 = await postJson(urlV1, '/api/auth/verify-captcha', { challengeId: e1.body.data.challengeId, captchaId: eCap.id, captchaAnswer: eCap.answer }, devHeaders);
       const e3 = await postJson(urlV1, '/api/auth/verify-sms-otp', { challengeId: e2.body.data.challengeId, otp: e2.body.data.sandboxOtpPreview }, devHeaders);
-      assert.equal(e3.body.data.requiresSetup, true);
-      const enrolledSecret = String(e3.body.data.manualSecret);
+      assert.equal(e3.status, 200);
+      const e3Auth = {
+        ...devHeaders,
+        Authorization: `Bearer ${e3.body.data.accessToken}`,
+        Cookie: buildCookieHeader(e3.cookies),
+      };
+      const setupV1 = await postJson(urlV1, '/api/auth/totp/setup', {}, e3Auth);
+      assert.equal(setupV1.status, 200);
+      const enrolledSecret = String(setupV1.body.data.manualSecret);
       const totpObj = new OTPAuth.TOTP({
         issuer: 'MUN COMPUTER',
-        label: String(e3.body.data.accountLabel || 'MC2627110002'),
+        label: String(setupV1.body.data.accountLabel || 'MC2627110002'),
         algorithm: 'SHA1',
         digits: 6,
         period: 30,
@@ -906,9 +913,9 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
       const stepV1 = Math.floor(Date.now() / 30_000) - 1;
       const e4 = await postJson(
         urlV1,
-        '/api/auth/verify-totp',
-        { challengeId: e3.body.data.challengeId, code: totpObj.generate({ timestamp: stepV1 * 30_000 }) },
-        devHeaders
+        '/api/auth/totp/confirm-setup',
+        { code: totpObj.generate({ timestamp: stepV1 * 30_000 }) },
+        e3Auth
       );
       assert.equal(e4.status, 200);
       await new Promise<void>((r) => serverV1!.close(() => r()));
@@ -933,10 +940,10 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
       assert.ok(!JSON.stringify(healthJson).includes('f'.repeat(64)));
       assert.ok(!JSON.stringify(healthJson).includes('v1-session-secret'));
 
-      // Existing user (encrypted under 'a'.repeat(64)) logs in seamlessly on updated v2 instance!
+      // Existing user (encrypted under 'a'.repeat(64)) logs in seamlessly on updated v2 instance and verifies rotated TOTP!
       const mgrCookieHeaders = {
         ...devHeaders,
-        Cookie: `mun_device_id=${encodeURIComponent(e4.cookies.mun_device_id)}`,
+        Cookie: `mun_device_id=${encodeURIComponent(e3.cookies.mun_device_id)}`,
       };
       const u1 = await postJson(urlV2, '/api/auth/login-credentials', { userId: 'MC2627110002', password: 'AppUpdateMgr#26' }, mgrCookieHeaders);
       assert.equal(u1.status, 200);
@@ -944,19 +951,40 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
       const u2 = await postJson(urlV2, '/api/auth/verify-captcha', { challengeId: u1.body.data.challengeId, captchaId: uCap.id, captchaAnswer: uCap.answer }, mgrCookieHeaders);
       const u3 = await postJson(urlV2, '/api/auth/verify-sms-otp', { challengeId: u2.body.data.challengeId, otp: u2.body.data.sandboxOtpPreview }, mgrCookieHeaders);
       assert.equal(u3.status, 200);
-      assert.equal(u3.body.data.requiresSetup, false);
+      const u3Auth = {
+        ...mgrCookieHeaders,
+        Authorization: `Bearer ${u3.body.data.accessToken}`,
+        Cookie: buildCookieHeader(u3.cookies),
+      };
       const stepV2 = Math.floor(Date.now() / 30_000);
       const u4 = await postJson(
         urlV2,
-        '/api/auth/verify-totp',
-        { challengeId: u3.body.data.challengeId, code: totpObj.generate({ timestamp: stepV2 * 30_000 }) },
-        mgrCookieHeaders
+        '/api/auth/totp/verify-code',
+        { code: totpObj.generate({ timestamp: stepV2 * 30_000 }) },
+        u3Auth
       );
-      assert.equal(u4.status, 200, `Rotated previous-key TOTP login must succeed: ${u4.body?.message}`);
+      assert.equal(u4.status, 200, `Rotated previous-key TOTP verification must succeed: ${u4.body?.message}`);
 
-      // New user registration while TOTP_ENCRYPTION_KEY_PREVIOUS is populated encrypts under CURRENT key and decrypts cleanly
+      // New user enrollment while TOTP_ENCRYPTION_KEY_PREVIOUS is populated encrypts under CURRENT key and decrypts cleanly
       const newAdminLogin = await performFourLayerLogin(urlV2, instV2.securityStore, 'MC2627110001', 'AppUpdateAdm#26');
       assert.ok(newAdminLogin.cookies.mun_session);
+      const admAuth = {
+        Authorization: `Bearer ${newAdminLogin.verifyData.accessToken}`,
+        Cookie: buildCookieHeader(newAdminLogin.cookies),
+      };
+      const admSetup = await postJson(urlV2, '/api/auth/totp/setup', {}, admAuth);
+      assert.equal(admSetup.status, 200);
+      const admTotp = new OTPAuth.TOTP({
+        issuer: 'MUN COMPUTER',
+        label: 'MC2627110001',
+        algorithm: 'SHA1',
+        digits: 6,
+        period: 30,
+        secret: OTPAuth.Secret.fromBase32(String(admSetup.body.data.manualSecret)),
+      });
+      const admConfirm = await postJson(urlV2, '/api/auth/totp/confirm-setup', { code: admTotp.generate() }, admAuth);
+      assert.equal(admConfirm.status, 200);
+
       const admDoc = mockDb.getDoc('auth_users', 'MC2627110001')!;
       assert.equal(admDoc.totpEnabled, true);
       // Verify current key alone decrypts the newly enrolled user even without previous key!
@@ -1028,11 +1056,11 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
         period: 30,
         secret: OTPAuth.Secret.fromBase32(base32Secret),
       });
-      const stepMinus1 = Math.floor(Date.now() / 30_000);
+      const stepMinus1 = Math.floor(Date.now() / 30_000) - 1;
       const codeStepMinus1 = totp.generate({ timestamp: stepMinus1 * 30_000 });
       const a4 = await postJson(baseUrl, '/api/auth/totp/confirm-setup', { code: codeStepMinus1 }, a3Auth);
       assert.equal(a4.status, 200);
-      const dev1Cookies = { ...a4.cookies };
+      const dev1Cookies = { ...a3.cookies };
       const enrolledCipher = String(mockDb.getDoc('auth_users', 'MC2627110002')!.totpSecretEncrypted);
 
       // 2. Concurrent dual-instance security domain commits AND attempted non-reset empty TOTP overwrite -> enrolled TOTP stays intact
@@ -1074,15 +1102,14 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
       const b4 = await postJson(baseUrl, '/api/auth/totp/verify-code', { code: codeStep0 }, b3Auth);
       assert.equal(b4.status, 200);
 
-      // 4. Device Approval separation: untrusted brand-new device passes TOTP verify and gets 403 DEVICE_APPROVAL_REQUIRED (NOT 500 decrypt error)
-      instA.phase08Store.settings.requireDeviceApproval = true;
+      // 4. New device login completes cleanly without mandatory device approval block AND preserves enrolled TOTP secret
       const dev2Headers = { 'User-Agent': 'MunUntrustedDevice/9.0', 'X-Device-Name': 'Unknown Tablet' };
       const d1 = await postJson(baseUrl, '/api/auth/login-credentials', { userId: 'MC2627110002', password: pwd }, dev2Headers);
       const cap3 = issueTestCaptcha(instA.securityStore);
       const d2 = await postJson(baseUrl, '/api/auth/verify-captcha', { challengeId: d1.body.data.challengeId, captchaId: cap3.id, captchaAnswer: cap3.answer }, dev2Headers);
       const d3 = await postJson(baseUrl, '/api/auth/verify-sms-otp', { challengeId: d2.body.data.challengeId, otp: d2.body.data.sandboxOtpPreview }, dev2Headers);
-      assert.equal(d3.status, 403);
-      assert.equal(d3.body?.data?.code, 'DEVICE_APPROVAL_REQUIRED');
+      assert.equal(d3.status, 200);
+      assert.equal(d3.body?.data?.device?.verificationStatus, 'TRUSTED');
 
       // 5. Password change with revokeCurrentSession: true -> forced logout -> relogin using the SAME TOTP secret succeeds!
       const pwdChangeRes = await postJson(
@@ -1094,7 +1121,7 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
           confirmPassword: newPwd,
           revokeCurrentSession: true,
         },
-        buildCookieHeader(b4.cookies)
+        buildCookieHeader(b3.cookies)
       );
       assert.equal(pwdChangeRes.status, 200, `Password change must succeed: ${pwdChangeRes.body?.message}`);
 
@@ -1103,16 +1130,24 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
       assert.equal(docAfterPwdChange.totpEnabled, true);
       assert.equal(docAfterPwdChange.totpSecretEncrypted, enrolledCipher);
 
-      // Re-login after forced logout using the new password and same Google Authenticator secret (stepPlus1 was NOT consumed by 403 DEVICE_APPROVAL_REQUIRED rollback)
+      // Re-login after forced logout using the new password and verify the same Google Authenticator secret remains functional
       const r1 = await postJson(baseUrl, '/api/auth/login-credentials', { userId: 'MC2627110002', password: newPwd }, dev1CookieHdr);
       assert.equal(r1.status, 200);
       const cap4 = issueTestCaptcha(instA.securityStore);
       const r2 = await postJson(baseUrl, '/api/auth/verify-captcha', { challengeId: r1.body.data.challengeId, captchaId: cap4.id, captchaAnswer: cap4.answer }, dev1CookieHdr);
       const r3 = await postJson(baseUrl, '/api/auth/verify-sms-otp', { challengeId: r2.body.data.challengeId, otp: r2.body.data.sandboxOtpPreview }, dev1CookieHdr);
-      assert.equal(r3.body.data.requiresSetup, false);
-      const r4 = await postJson(baseUrl, '/api/auth/verify-totp', { challengeId: r3.body.data.challengeId, code: codeStepPlus1 }, dev1CookieHdr);
-      assert.equal(r4.status, 200, `Relogin after password change & forced logout must succeed: ${r4.body?.message}`);
-      assert.ok(r4.cookies.mun_session);
+      assert.equal(r3.status, 200, `Relogin after password change & forced logout must succeed: ${r3.body?.message}`);
+      assert.ok(r3.cookies.mun_session);
+
+      const stepPlus1 = step0 + 1;
+      const codeStepPlus1 = totp.generate({ timestamp: stepPlus1 * 30_000 });
+      const r3Auth = {
+        ...dev1CookieHdr,
+        Authorization: `Bearer ${r3.body.data.accessToken}`,
+        Cookie: buildCookieHeader(r3.cookies),
+      };
+      const r4 = await postJson(baseUrl, '/api/auth/totp/verify-code', { code: codeStepPlus1 }, r3Auth);
+      assert.equal(r4.status, 200, `TOTP verification after password change & relogin must succeed: ${r4.body?.message}`);
     } finally {
       setFirestoreTestAdapter(null);
       if (prevFast2Sms === undefined) delete process.env.FAST2SMS_API_KEY;

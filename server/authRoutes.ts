@@ -1703,6 +1703,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             verificationStatus: device.verificationStatus,
           },
           session: {
+            id: session.id,
             expiresAt: new Date(expiresAt).toISOString(),
             rememberMe: Boolean(challenge.rememberMe),
           },

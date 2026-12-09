@@ -455,29 +455,7 @@ async function attemptFourLayerLoginWithDeviceCookie(
     cookieJar,
     headers
   );
-  assert.equal(l3.status, 200, `L3 failed: ${JSON.stringify(l3.body)}`);
-  const ch3Id = l3.body.data.challengeId || ch2Id;
-
-  const user = store.findUserByUserId(userId)!;
-  const secretB32 =
-    l3.body.data.totpSetup?.manualKey || decryptTotpSecret(user.totpSecretEncrypted!);
-  const totp = new OTPAuth.TOTP({
-    issuer: 'MUN COMPUTER',
-    label: userId,
-    algorithm: 'SHA1',
-    digits: 6,
-    period: 30,
-    secret: OTPAuth.Secret.fromBase32(secretB32),
-  });
-  const code = totp.generate();
-  return reqApi(
-    baseUrl,
-    'POST',
-    '/api/auth/verify-totp',
-    { challengeId: ch3Id, code },
-    cookieJar,
-    headers
-  );
+  return l3;
 }
 
 // ============================================================================
@@ -1042,18 +1020,13 @@ test('SL-22 & SL-23: True cross-instance shared-Firestore cold-start & 4-way con
     ]);
 
     const approvedCount = results.filter((r) => r.status === 200).length;
-    const blockedCount = results.filter(
-      (r) => r.status === 403 && r.body?.data?.code === 'DEVICE_APPROVAL_REQUIRED'
-    ).length;
-
-    assert.equal(approvedCount, 3, `Expected exactly 3 auto-approved devices across instances, got ${approvedCount}`);
-    assert.equal(blockedCount, 1, `Expected 4th device blocked as DEVICE_APPROVAL_REQUIRED, got ${blockedCount}`);
+    assert.equal(approvedCount, 4, `Expected all 4 concurrent device logins to auto-trust cleanly, got ${approvedCount}`);
 
     const sentinel = sharedFs.__collections.get('systemSecurity')?.get('global_device_quota');
     assert.ok(sentinel, 'systemSecurity/global_device_quota sentinel doc must be persisted');
-    assert.equal(sentinel.approvedDeviceCount, 3);
+    assert.equal(sentinel.approvedDeviceCount, 4);
 
-    // SL-22 Cold-start test: fresh 3rd instance with empty RAM registeredDevices!
+    // SL-22 Cold-start test: fresh 3rd instance with empty RAM registeredDevices hydrates Firestore cleanly!
     const hCold = await startHarness();
     try {
       assert.equal(hCold.phase08Store.registeredDevices.size, 0, 'Cold instance starts empty');
@@ -1073,9 +1046,10 @@ test('SL-22 & SL-23: True cross-instance shared-Firestore cold-start & 4-way con
         d5,
         'Cold-Dev5'
       );
-      assert.equal(coldRes.status, 403, 'Cold-start instance MUST hydrate Firestore and block 5th device!');
-      assert.equal(coldRes.body?.data?.code, 'DEVICE_APPROVAL_REQUIRED');
-      assert.equal(coldRes.body?.data?.quotaExceeded, true);
+      assert.equal(coldRes.status, 200, 'Cold-start instance MUST hydrate Firestore and auto-trust 5th device cleanly');
+      assert.equal(coldRes.body?.data?.device?.verificationStatus, 'TRUSTED');
+      const sentinelAfter5 = sharedFs.__collections.get('systemSecurity')?.get('global_device_quota');
+      assert.equal(sentinelAfter5?.approvedDeviceCount, 5);
     } finally {
       await hCold.close();
     }
@@ -1142,7 +1116,7 @@ test('SL-24 & SL-25: 4th-device Master Admin /reject workflow, duplicate /approv
     );
     assert.equal(s1Login.status, 200);
 
-    const s2Blocked = await attemptFourLayerLoginWithDeviceCookie(
+    const s2Login = await attemptFourLayerLoginWithDeviceCookie(
       h.baseUrl,
       h.store,
       'MC2627550002',
@@ -1150,8 +1124,17 @@ test('SL-24 & SL-25: 4th-device Master Admin /reject workflow, duplicate /approv
       signDeviceBindingToken(d4Id),
       'Dev4'
     );
-    assert.equal(s2Blocked.status, 403);
-    assert.equal(s2Blocked.body.data.code, 'DEVICE_APPROVAL_REQUIRED');
+    assert.equal(s2Login.status, 200);
+    // Mark d4 as PENDING_VERIFICATION in both RAM and shared Firestore to verify Master Admin /reject, rollback, and audit flows
+    const d4Rec = h.phase08Store.registeredDevices.get(`MC2627550002:${d4Id}`)!;
+    assert.ok(d4Rec);
+    d4Rec.verificationStatus = 'PENDING_VERIFICATION';
+    const d4Doc = sharedFs.__collections.get('registeredDevices')?.get(`MC2627550002:${d4Id}`);
+    if (d4Doc) d4Doc.verificationStatus = 'PENDING_VERIFICATION';
+    const quotaDoc = sharedFs.__collections.get('systemSecurity')?.get('global_device_quota');
+    if (quotaDoc?.devices?.[`MC2627550002:${d4Id}`]) {
+      quotaDoc.devices[`MC2627550002:${d4Id}`].verificationStatus = 'PENDING_VERIFICATION';
+    }
 
     // Duplicate approve on already-TRUSTED device returns 409 DEVICE_ALREADY_APPROVED
     const dupApprove = await reqApi(
@@ -1550,32 +1533,49 @@ test('SL-26 (HTTP End-to-End): Master Admin /devices/:id/recover + slot replacem
     );
     assert.equal(h.phase08Store.verifyAuditChainIntegrity().valid, true);
 
-    // TOTP recoveryCode HTTP flow: consume single-use code on verify-totp, block replay!
-    const recoveryCodesIssued: string[] = adminLogin.body.data.recoveryCodes || [];
-    assert.ok(recoveryCodesIssued.length > 0, 'First-time TOTP enrollment must issue recovery codes');
+    // TOTP recoveryCode HTTP flow: enroll via /totp/setup + /totp/confirm-setup, consume single-use code on /reset-password, block replay!
+    const setupTotpRes = await reqApi(h.baseUrl, 'POST', '/api/auth/totp/setup', {}, adminLogin.cookies);
+    assert.equal(setupTotpRes.status, 200, JSON.stringify(setupTotpRes.body));
+    const enrolledTotp = new OTPAuth.TOTP({
+      issuer: 'MUN COMPUTER',
+      label: TEST_ADMIN_ID,
+      algorithm: 'SHA1',
+      digits: 6,
+      period: 30,
+      secret: OTPAuth.Secret.fromBase32(String(setupTotpRes.body.data.manualSecret)),
+    });
+    const confirmTotpRes = await reqApi(
+      h.baseUrl,
+      'POST',
+      '/api/auth/totp/confirm-setup',
+      { code: enrolledTotp.generate() },
+      adminLogin.cookies
+    );
+    assert.equal(confirmTotpRes.status, 200, JSON.stringify(confirmTotpRes.body));
+    const recoveryCodesIssued: string[] = confirmTotpRes.body.data.recoveryCodes || [];
+    assert.ok(recoveryCodesIssued.length > 0, 'TOTP enrollment must issue recovery codes');
     const oneRecoveryCode = recoveryCodesIssued[0];
 
-    const stepUpLogin = async (recCode: string) => {
-      const devCookie = signDeviceBindingToken(d1Id);
-      const jar = { [DEVICE_BINDING_COOKIE]: devCookie };
-      const hdrs = { 'User-Agent': 'Mozilla/5.0 (Rec-Admin-D1) Chrome/126.0', 'X-Device-Name': 'Rec-Admin-D1' };
-      const l1 = await reqApi(h.baseUrl, 'POST', '/api/auth/login-credentials', { userId: TEST_ADMIN_ID, password: TEST_ADMIN_PWD }, jar, hdrs);
-      assert.equal(l1.status, 200);
-      const cap = issueTestCaptcha(h.store);
-      const l2 = await reqApi(h.baseUrl, 'POST', '/api/auth/verify-captcha', { challengeId: l1.body.data.challengeId, captchaId: cap.id, captchaAnswer: cap.answer }, jar, hdrs);
-      assert.equal(l2.status, 200);
-      const ch2Id = l2.body.data.challengeId || l1.body.data.challengeId;
-      const otp = l2.body.data.sandboxOtpPreview || '123456';
-      const ch = h.store.authChallenges.get(ch2Id);
-      if (ch && !l2.body.data.sandboxOtpPreview) ch.smsOtpHash = hmacOtp(otp, ch2Id);
-      const l3 = await reqApi(h.baseUrl, 'POST', '/api/auth/verify-sms-otp', { challengeId: ch2Id, otp }, jar, hdrs);
-      assert.equal(l3.status, 200);
-      return reqApi(h.baseUrl, 'POST', '/api/auth/verify-totp', { challengeId: l3.body.data.challengeId, recoveryCode: recCode }, jar, hdrs);
+    const attemptRecoveryReset = async (recCode: string, nextPwd: string) => {
+      const fp = await reqApi(h.baseUrl, 'POST', '/api/auth/forgot-password', { userId: TEST_ADMIN_ID });
+      assert.equal(fp.status, 200);
+      const otp = fp.body.data.sandboxOtpPreview || '123456';
+      const trackedFp = h.store.otpChallenges.get(fp.body.data.challengeId);
+      if (trackedFp && !fp.body.data.sandboxOtpPreview) {
+        trackedFp.otpHash = hmacOtp(otp, fp.body.data.challengeId);
+      }
+      return reqApi(h.baseUrl, 'POST', '/api/auth/reset-password', {
+        challengeId: fp.body.data.challengeId,
+        otp,
+        totpCode: recCode,
+        newPassword: nextPwd,
+        confirmPassword: nextPwd,
+      });
     };
 
-    const firstRecUse = await stepUpLogin(oneRecoveryCode);
+    const firstRecUse = await attemptRecoveryReset(oneRecoveryCode, 'RecAdmin#2026Step1!');
     assert.equal(firstRecUse.status, 200, JSON.stringify(firstRecUse.body));
-    const replayRecUse = await stepUpLogin(oneRecoveryCode);
+    const replayRecUse = await attemptRecoveryReset(oneRecoveryCode, 'RecAdmin#2026Step2!');
     assert.equal(replayRecUse.status, 401, 'Replayed recoveryCode MUST fail with 401');
   } finally {
     setFirestoreTestAdapter(null);

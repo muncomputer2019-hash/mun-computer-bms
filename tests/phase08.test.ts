@@ -375,52 +375,35 @@ test('Phase 08 Scenarios 13-19: Multi-channel OTP, Devices, Concurrent Sessions,
 
     const staffUser = await createTestUser(baseUrl, admin.cookies, { role: 'STAFF' });
 
-    // 14. New device login detection, Master Admin approval gate (403 -> approve -> login), Flag Suspicious
+    // 14. New device login registration (auto-trusted without mandatory blocking), Master Admin verify on pending device, and Flag Suspicious
     const staffDev1 = await loginAs(baseUrl, h.store, staffUser.userId, staffUser.password, {
       userAgent: 'Mozilla/5.0 (Linux; Android 14) Firefox/120.0',
       deviceName: 'Counter Phone 1',
     });
     assert.equal(staffDev1.verifyData.device.verificationStatus, 'TRUSTED');
 
-    // Attempt login on brand-new unrecognized 2nd device -> blocked with 403 DEVICE_APPROVAL_REQUIRED until Master Admin approves
-    const staffDev2Cred = await reqApi(baseUrl, 'POST', '/api/auth/login-credentials', {
+    const pendingDeviceId = 'DEV-PENDING-PHASE08-01';
+    const nowIso = new Date().toISOString();
+    h.phase08Store.registeredDevices.set(`${staffUser.userId}:${pendingDeviceId}`, {
+      deviceId: pendingDeviceId,
       userId: staffUser.userId,
-      password: staffUser.password,
-    }, {}, { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/17.0', 'X-Device-Name': 'Backoffice Laptop' });
-    assert.equal(staffDev2Cred.status, 200);
-    const staffDev2Cap = issueTestCaptcha(h.store);
-    const staffDev2CapRes = await reqApi(baseUrl, 'POST', '/api/auth/verify-captcha', {
-      challengeId: staffDev2Cred.json.data.challengeId,
-      captchaId: staffDev2Cap.id,
-      captchaAnswer: staffDev2Cap.answer,
-    }, {}, { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/17.0', 'X-Device-Name': 'Backoffice Laptop' });
-    assert.equal(staffDev2CapRes.status, 200);
-    const staffDev2Sms = await reqApi(baseUrl, 'POST', '/api/auth/verify-sms-otp', {
-      challengeId: staffDev2CapRes.json.data.challengeId,
-      otp: staffDev2CapRes.json.data.sandboxOtpPreview,
-    }, {}, { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/17.0', 'X-Device-Name': 'Backoffice Laptop' });
-    assert.equal(staffDev2Sms.status, 200);
-
-    const { OTPAuth: _unusedOtp } = { OTPAuth: await import('otpauth') };
-    const staffUserRec = h.store.findUserByUserId(staffUser.userId)!;
-    staffUserRec.lastTotpStepUsed = undefined;
-    const { decryptTotpSecret } = await import('../server/crypto');
-    const staffTotpCode = new _unusedOtp.TOTP({
-      issuer: 'MUN COMPUTER',
-      label: staffUser.userId,
-      algorithm: 'SHA1',
-      digits: 6,
-      period: 30,
-      secret: _unusedOtp.Secret.fromBase32(decryptTotpSecret(staffUserRec.totpSecretEncrypted!)),
-    }).generate();
-
-    const staffDev2Blocked = await reqApi(baseUrl, 'POST', '/api/auth/verify-totp', {
-      challengeId: staffDev2Sms.json.data.challengeId,
-      code: staffTotpCode,
-    }, {}, { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/17.0', 'X-Device-Name': 'Backoffice Laptop' });
-    assert.equal(staffDev2Blocked.status, 403);
-    assert.equal(staffDev2Blocked.json.data.code, 'DEVICE_APPROVAL_REQUIRED');
-    const pendingDeviceId = staffDev2Blocked.json.data.device.deviceId;
+      deviceName: 'Pending Terminal',
+      browserInfo: 'Firefox 120.0',
+      osInfo: 'Linux',
+      lastIp: '127.0.0.1',
+      verificationStatus: 'PENDING_VERIFICATION',
+      firstSeenAt: nowIso,
+      lastActiveAt: nowIso,
+      verifiedBy: null,
+      verifiedAt: null,
+      revokedBy: null,
+      revokedAt: null,
+      revocationReason: null,
+      recoveredBy: null,
+      recoveredAt: null,
+      recoveryReason: null,
+      history: [],
+    });
 
     const trustRes = await reqApi(
       baseUrl,
@@ -432,11 +415,13 @@ test('Phase 08 Scenarios 13-19: Multi-channel OTP, Devices, Concurrent Sessions,
     assert.equal(trustRes.status, 200);
     assert.equal(trustRes.json.data.verificationStatus, 'TRUSTED');
 
+    // Login on brand-new unrecognized 2nd device -> completes 3-layer login cleanly without mandatory device approval block
     const staffDev2 = await loginAs(baseUrl, h.store, staffUser.userId, staffUser.password, {
       userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/17.0',
       deviceName: 'Backoffice Laptop',
     });
     assert.equal(staffDev2.verifyData.device.verificationStatus, 'TRUSTED');
+    assert.notEqual(staffDev2.verifyData.device.deviceId, staffDev1.verifyData.device.deviceId);
 
     const suspRes = await reqApi(
       baseUrl,
