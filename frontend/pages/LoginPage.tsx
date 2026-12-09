@@ -1042,7 +1042,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                     maxLength={6}
                     value={totpCode}
                     onChange={(e) => setTotpCode(e.target.value)}
-                    placeholder=""
+                    placeholder="000000"
                     autoFocus
                     required
                     className="mun-login-input mun-login-input-mono text-center tracking-[0.35em]"
