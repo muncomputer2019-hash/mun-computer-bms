@@ -1395,7 +1395,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         otpLog.verifiedAt = new Date().toISOString();
       }
 
-      let requiresSetup = !(user.totpEnabled && user.totpSecretEncrypted);
+      let requiresSetup = !user.totpEnabled;
       let otpauthUri: string | undefined;
       let qrCodeDataUrl: string | undefined;
       let manualSecret: string | undefined;

@@ -387,7 +387,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       setResendCooldown(capRes.data.resendCooldownSeconds ?? 60);
       setSmsOtp('');
       setSuccessMsg(
-        capRes.message || 'OTP sent to your registered mobile number'
+        'OTP sent to your registered mobile number.'
       );
       setTimeout(() => {
         smsOtpInputRef.current?.focus();
@@ -1042,7 +1042,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                     maxLength={6}
                     value={totpCode}
                     onChange={(e) => setTotpCode(e.target.value)}
-                    placeholder="000000"
+                    placeholder=""
                     autoFocus
                     required
                     className="mun-login-input mun-login-input-mono text-center tracking-[0.35em]"
