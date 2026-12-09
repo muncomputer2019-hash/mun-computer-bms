@@ -66,8 +66,11 @@ export const ReportArchiveAuditPage: React.FC<ReportArchiveAuditPageProps> = ({
     loadData();
   }, [loadData]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     let lastErrorAt = 0;
     const notifyError = (label: string, err: unknown) => {
       const now = Date.now();
@@ -95,7 +98,7 @@ export const ReportArchiveAuditPage: React.FC<ReportArchiveAuditPageProps> = ({
       unsubArchives();
       unsubAudit();
     };
-  }, [cloudSync.userUid, canViewAudit, currentUser.role, onShowToast]);
+  }, [activeSessionUid, canViewAudit, currentUser.role, onShowToast]);
 
   const archives = useMemo(() => {
     const map = new Map<string, ReportArchiveItem>();
@@ -163,7 +166,7 @@ export const ReportArchiveAuditPage: React.FC<ReportArchiveAuditPageProps> = ({
   const handleReprint = async (arc: ReportArchiveItem) => {
     try {
       const res = await reportApi.reprintArchive(arc.archiveCode);
-      if (cloudSync.userUid) {
+      if (activeSessionUid) {
         await saveReportAuditLogToFirestore(res.data);
       }
       onShowToast('success', 'Reprint Authorized & Audit Logged', `${arc.archiveCode} v${arc.versionNo}`);

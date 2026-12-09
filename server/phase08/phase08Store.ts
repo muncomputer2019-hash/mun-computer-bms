@@ -603,7 +603,9 @@ export class Phase08Store {
     if (existing) {
       existing.lastActiveAt = now;
       existing.lastIp = params.ipAddress;
-      existing.verificationStatus = 'TRUSTED';
+      if (existing.verificationStatus === 'PENDING_VERIFICATION') {
+        existing.verificationStatus = 'TRUSTED';
+      }
       if (params.deviceName && !existing.deviceName) {
         existing.deviceName = params.deviceName;
       }

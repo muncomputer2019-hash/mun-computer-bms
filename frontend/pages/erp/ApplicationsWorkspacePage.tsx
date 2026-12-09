@@ -138,8 +138,11 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
     loadData();
   }, [loadData]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   useEffect(() => {
-    if (!cloudSync.userUid) {
+    if (!activeSessionUid) {
       setFsApplications([]);
       return;
     }
@@ -151,11 +154,11 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
       {
         role: currentUser.role,
         status: currentUser.status,
-        uid: cloudSync.userUid,
+        uid: activeSessionUid,
       }
     );
     return () => unsub();
-  }, [cloudSync.userUid, currentUser.role, currentUser.status, onShowToast]);
+  }, [activeSessionUid, currentUser.role, currentUser.status, onShowToast]);
 
   const applications = useMemo(() => {
     const deletedSet = new Set(deletedAppNos);

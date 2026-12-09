@@ -136,6 +136,9 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
   const [financeMain, setFinanceMain] = useState<FinanceOverviewPayload | null>(null);
   const [financeConsolidated, setFinanceConsolidated] = useState<FinanceOverviewPayload | null>(null);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   useEffect(() => {
     Promise.allSettled([
       erpApi.listApplications(),
@@ -154,15 +157,21 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
       if (sRes.status === 'fulfilled') setLiveSummary(sRes.value.data);
       if (fmRes.status === 'fulfilled') setFinanceMain(fmRes.value.data);
       if (fcRes.status === 'fulfilled') setFinanceConsolidated(fcRes.value.data);
+      const firstRejected = [aRes, cRes, fRes, sRes, fmRes, fcRes].find(
+        (r): r is PromiseRejectedResult => r.status === 'rejected'
+      );
+      if (firstRejected) {
+        onShowToast('error', 'Reports Data Load Error', extractFriendlyErrorMessage(firstRejected.reason));
+      }
     });
-  }, []);
+  }, [onShowToast]);
 
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     const accessOpts = {
       role: currentUser.role,
       status: currentUser.status,
-      uid: cloudSync.userUid,
+      uid: activeSessionUid,
     };
     const onSubErr = (label: string) => (err: unknown) => {
       onShowToast('error', `${label} Sync Error`, extractFriendlyErrorMessage(err));
@@ -205,7 +214,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
       unsubPay();
       unsubExp();
     };
-  }, [cloudSync.userUid, currentUser.role, currentUser.status, onShowToast]);
+  }, [activeSessionUid, currentUser.role, currentUser.status, onShowToast]);
 
   const reportPayload = useMemo<{
     headers: [string, string, string, string, string];

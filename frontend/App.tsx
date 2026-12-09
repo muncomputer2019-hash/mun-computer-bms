@@ -82,6 +82,7 @@ import {
   observeRuntimeStatus,
   setRuntimeSyncSession,
 } from './services/runtimeSync';
+import { setActiveServerApiSession } from './services/realtimeApiSync';
 import { erpApi } from './services/erpApi';
 import { startAutoUpdater } from './services/autoUpdater';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -258,6 +259,7 @@ export function MunComputerApp() {
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(initialBootstrap.initialUser);
   const [inspectedUser, setInspectedUser] = useState<UserProfile | null>(null);
   const [activePage, setActivePage] = useState<PageKey>(initialBootstrap.initialPage);
+  const [workspaceLoadError, setWorkspaceLoadError] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sessionExpiresAt, setSessionExpiresAt] = useState<string | null>(null);
   const [sessionRememberMe, setSessionRememberMe] = useState<boolean>(false);
@@ -396,22 +398,25 @@ export function MunComputerApp() {
           rememberMe?: boolean;
         } | null;
       }>('/api/auth/session-status', {
-        timeoutMs: 4000,
+        timeoutMs: 12000,
         suppressNetworkErrorLog: true,
       })
         .then(async (res) => {
           if (!active) return;
           observeRuntimeStatus(res.data);
-          // Guard against partial hydration: require authenticated === true, valid userId, role, and ACTIVE status
+          // Guard against partial hydration: require authenticated === true, valid userId, role, ACTIVE status, and non-revoked device
           const hasCompleteUser = Boolean(
             res.data.authenticated &&
               res.data.user &&
               res.data.user.userId &&
               res.data.user.role &&
               res.data.user.status === 'ACTIVE' &&
-              (!res.data.device || res.data.device.verificationStatus === 'TRUSTED')
+              (!res.data.device ||
+                (res.data.device.verificationStatus !== 'REVOKED' &&
+                  res.data.device.verificationStatus !== 'SUSPICIOUS'))
           );
           if (!hasCompleteUser || !res.data.user) {
+            setActiveServerApiSession({ authenticated: false });
             setCustomerCacheSession({ authenticated: false });
             setRuntimeSyncSession({ authenticated: false });
             wipeSensitiveUiState();
@@ -435,6 +440,11 @@ export function MunComputerApp() {
             avatarInitials: initials || 'MC',
             permissions: res.data.permissions || {},
           };
+          setActiveServerApiSession({
+            authenticated: true,
+            userId: loadedUser.userId,
+            role: loadedUser.role,
+          });
           setCustomerCacheSession({
             authenticated: true,
             userId: loadedUser.userId,
@@ -465,6 +475,7 @@ export function MunComputerApp() {
           if (!isAuthoritativeUnauth) {
             return;
           }
+          setActiveServerApiSession({ authenticated: false });
           setCustomerCacheSession({ authenticated: false });
           setRuntimeSyncSession({ authenticated: false });
           wipeSensitiveUiState();
@@ -487,6 +498,7 @@ export function MunComputerApp() {
     const handleAuthExpired = () => {
       if (!active) return;
       clearClientAuthSessionStorage();
+      setActiveServerApiSession({ authenticated: false });
       setCustomerCacheSession({ authenticated: false });
       setRuntimeSyncSession({ authenticated: false });
       clearCustomerLocalCache();
@@ -540,6 +552,7 @@ export function MunComputerApp() {
     };
     const clearLocalSessionState = () => {
       clearClientAuthSessionStorage();
+      setActiveServerApiSession({ authenticated: false });
       setCustomerCacheSession({ authenticated: false });
       setRuntimeSyncSession({ authenticated: false });
       clearCustomerLocalCache();
@@ -622,155 +635,207 @@ export function MunComputerApp() {
     };
   }, [showToast, wipeSensitiveUiState]);
 
-  const loadPhase03Workspace = useCallback(async (role?: UserProfile['role']) => {
-    try {
-      if (role === 'CUSTOMER') {
-        return;
-      }
-      const [ovRes, ratesRes, cashRes, erpDashRes, erpNotifRes, custRes, tombRes] = await Promise.allSettled([
-        securityRequest<MasterSettingsOverview>('/api/master-settings/overview'),
-        securityRequest<{ rates: ServiceRateItem[] }>('/api/service-rates'),
-        securityRequest<DailyCashClosingRecord[]>('/api/daily-cash'),
-        erpApi.getDashboardSummary(),
-        erpApi.listNotifications(),
-        erpApi.listCustomers({ includeDeleted: true }),
-        erpApi.getTombstones(),
-      ]);
-      if (ovRes.status === 'fulfilled') {
-        setMasterOverview(ovRes.value.data);
-        const nextLang = ovRes.value.data.userLanguage ?? 'en';
-        const nextTheme = ovRes.value.data.appearanceTheme ?? 'light';
-        setLanguage(nextLang);
-        setTheme(nextTheme);
-        cacheUiPrefs({ theme: nextTheme, language: nextLang });
-      }
-      if (ratesRes.status === 'fulfilled') {
-        setServiceRates(ratesRes.value.data.rates);
-      }
-      if (cashRes.status === 'fulfilled') {
-        setDailyCashClosings(cashRes.value.data);
-      }
+  const loadPhase03Workspace = useCallback(
+    async (role?: UserProfile['role']) => {
+      try {
+        if (role === 'CUSTOMER') {
+          setWorkspaceLoadError(null);
+          return;
+        }
+        const results = await Promise.allSettled([
+          securityRequest<MasterSettingsOverview>('/api/master-settings/overview'),
+          securityRequest<{ rates: ServiceRateItem[] }>('/api/service-rates'),
+          securityRequest<DailyCashClosingRecord[]>('/api/daily-cash'),
+          erpApi.getDashboardSummary(),
+          erpApi.listNotifications(),
+          erpApi.listCustomers({ includeDeleted: true }),
+          erpApi.getTombstones(),
+        ]);
+        const [ovRes, ratesRes, cashRes, erpDashRes, erpNotifRes, custRes, tombRes] = results;
 
-      let reconciledActiveCount: number | null = null;
-      if (custRes.status === 'fulfilled' && !fsSyncLoadedRef.current.customers) {
-        const serverTombstones =
-          tombRes.status === 'fulfilled' ? tombRes.value.data.deletedCustomerIds ?? [] : [];
-        const tombstones = reconcileTombstonesFromServer(serverTombstones);
-        const tombSet = new Set(tombstones);
+        const labels = [
+          'Master Settings',
+          'Service Rates',
+          'Daily Cash',
+          'Dashboard Summary',
+          'Notifications',
+          'Customers',
+          'Customer Tombstones',
+        ];
+        const failures: string[] = [];
+        results.forEach((res, idx) => {
+          if (res.status === 'rejected') {
+            const err = res.reason;
+            if (err instanceof SecurityApiError && err.status === 401) {
+              return;
+            }
+            const msg = extractFriendlyErrorMessage(err, `Failed to load ${labels[idx]}.`);
+            failures.push(`${labels[idx]}: ${msg}`);
+          }
+        });
 
-        const apiList = custRes.value.data.filter((c) => !tombSet.has(c.customerId));
-        const mergedCache = upsertCachedCustomers(apiList, { deletedIds: tombstones });
+        if (ovRes.status === 'fulfilled') {
+          setMasterOverview(ovRes.value.data);
+          const nextLang = ovRes.value.data.userLanguage ?? 'en';
+          const nextTheme = ovRes.value.data.appearanceTheme ?? 'light';
+          setLanguage(nextLang);
+          setTheme(nextTheme);
+          cacheUiPrefs({ theme: nextTheme, language: nextLang });
+        }
+        if (ratesRes.status === 'fulfilled') {
+          setServiceRates(ratesRes.value.data.rates);
+        }
+        if (cashRes.status === 'fulfilled') {
+          setDailyCashClosings(cashRes.value.data);
+        }
 
-        const activeList = mergedCache.filter((c) => !c.deletedAt && !c.isArchived);
-        reconciledActiveCount = activeList.length;
-        setCustomers(
-          activeList.map((c) => ({
-            id: c.id,
-            customerCode: c.customerId,
-            fullName: c.fullName || c.name || 'Customer',
-            phone: c.mobile,
-            email: c.email,
-            segment: c.segment,
-            status: c.status === 'Active' ? 'Active' : 'Inactive',
-            totalApplications: c.stats?.applicationCount ?? 0,
-            totalSpent: c.stats?.totalPaid ?? c.totalBusiness ?? 0,
-            createdAt: (c.createdAt || new Date().toISOString()).slice(0, 10),
-          }))
-        );
-      }
+        let reconciledActiveCount: number | null = null;
+        if (custRes.status === 'fulfilled' && !fsSyncLoadedRef.current.customers) {
+          const serverTombstones =
+            tombRes.status === 'fulfilled' ? tombRes.value.data.deletedCustomerIds ?? [] : [];
+          const tombstones = reconcileTombstonesFromServer(serverTombstones);
+          const tombSet = new Set(tombstones);
 
-      if (erpDashRes.status === 'fulfilled') {
-        const dash = erpDashRes.value.data;
-        if (!fsSyncLoadedRef.current.apps) {
-          setErpSummary(
-            reconciledActiveCount !== null
-              ? {
-                  ...dash,
-                  kpis: {
-                    ...dash.kpis,
-                    totalCustomers: Math.max(dash.kpis.totalCustomers ?? 0, reconciledActiveCount),
-                  },
-                }
-              : dash
-          );
-          setApplications(
-            (dash.recentApplications || []).map((a) => ({
-              id: a.id,
-              applicationNo: a.applicationNo,
-              customerId: 0,
-              customerCode: a.customerId,
-              customerName: a.customerSnapshot.fullName,
-              customerPhone: a.customerSnapshot.mobile,
-              serviceName: a.serviceSnapshot.name,
-              category: a.serviceSnapshot.categoryName,
-              feeAmount: a.financialSummary.serviceCharge,
-              paidAmount: a.financialSummary.totalPaid,
-              assignedTo: a.assignedStaffId || 'Unassigned',
-              status:
-                a.status === 'Completed' || a.status === 'Approved'
-                  ? 'Completed'
-                  : a.status === 'On Hold' || a.status === 'Rejected' || a.status === 'Cancelled'
-                    ? 'On Hold'
-                    : a.status === 'Processing' || a.status === 'Under Review'
-                      ? 'Processing'
-                      : 'Pending',
-              submittedAt: a.createdAt,
-              dueDate: a.expectedCompletionDate,
-              notes: `Status: ${a.status}`,
+          const apiList = custRes.value.data.filter((c) => !tombSet.has(c.customerId));
+          const mergedCache = upsertCachedCustomers(apiList, { deletedIds: tombstones });
+
+          const activeList = mergedCache.filter((c) => !c.deletedAt && !c.isArchived);
+          reconciledActiveCount = activeList.length;
+          setCustomers(
+            activeList.map((c) => ({
+              id: c.id,
+              customerCode: c.customerId,
+              fullName: c.fullName || c.name || 'Customer',
+              phone: c.mobile,
+              email: c.email,
+              segment: c.segment,
+              status: c.status === 'Active' ? 'Active' : 'Inactive',
+              totalApplications: c.stats?.applicationCount ?? 0,
+              totalSpent: c.stats?.totalPaid ?? c.totalBusiness ?? 0,
+              createdAt: (c.createdAt || new Date().toISOString()).slice(0, 10),
             }))
           );
         }
-        if (!fsSyncLoadedRef.current.payments) {
-          setTransactions(
-            (dash.recentPayments || []).map((p) => ({
-              id: p.id,
-              referenceNo: p.receiptNo || p.transactionId,
-              applicationNo: p.applicationNo,
-              customerCode: p.customerId,
-              customerName: p.customerName || p.customerId,
-              paymentMethod:
-                p.paymentMethod === 'UPI'
-                  ? 'Mobile Banking'
-                  : p.paymentMethod === 'Other'
-                    ? 'Cash'
-                    : p.paymentMethod,
-              amount: p.amount,
-              type: 'Collection',
-              status: p.verificationStatus === 'Confirmed' ? 'Paid' : 'Pending',
-              recordedAt: p.recordedAt,
-            }))
+
+        if (erpDashRes.status === 'fulfilled') {
+          const dash = erpDashRes.value.data;
+          if (!fsSyncLoadedRef.current.apps) {
+            setErpSummary(
+              reconciledActiveCount !== null
+                ? {
+                    ...dash,
+                    kpis: {
+                      ...dash.kpis,
+                      totalCustomers: Math.max(dash.kpis.totalCustomers ?? 0, reconciledActiveCount),
+                    },
+                  }
+                : dash
+            );
+            setApplications(
+              (dash.recentApplications || []).map((a) => ({
+                id: a.id,
+                applicationNo: a.applicationNo,
+                customerId: 0,
+                customerCode: a.customerId,
+                customerName: a.customerSnapshot.fullName,
+                customerPhone: a.customerSnapshot.mobile,
+                serviceName: a.serviceSnapshot.name,
+                category: a.serviceSnapshot.categoryName,
+                feeAmount: a.financialSummary.serviceCharge,
+                paidAmount: a.financialSummary.totalPaid,
+                assignedTo: a.assignedStaffId || 'Unassigned',
+                status:
+                  a.status === 'Completed' || a.status === 'Approved'
+                    ? 'Completed'
+                    : a.status === 'On Hold' || a.status === 'Rejected' || a.status === 'Cancelled'
+                      ? 'On Hold'
+                      : a.status === 'Processing' || a.status === 'Under Review'
+                        ? 'Processing'
+                        : 'Pending',
+                submittedAt: a.createdAt,
+                dueDate: a.expectedCompletionDate,
+                notes: `Status: ${a.status}`,
+              }))
+            );
+          }
+          if (!fsSyncLoadedRef.current.payments) {
+            setTransactions(
+              (dash.recentPayments || []).map((p) => ({
+                id: p.id,
+                referenceNo: p.receiptNo || p.transactionId,
+                applicationNo: p.applicationNo,
+                customerCode: p.customerId,
+                customerName: p.customerName || p.customerId,
+                paymentMethod:
+                  p.paymentMethod === 'UPI'
+                    ? 'Mobile Banking'
+                    : p.paymentMethod === 'Other'
+                      ? 'Cash'
+                      : p.paymentMethod,
+                amount: p.amount,
+                type: 'Collection',
+                status: p.verificationStatus === 'Confirmed' ? 'Paid' : 'Pending',
+                recordedAt: p.recordedAt,
+              }))
+            );
+          }
+        }
+        if (erpNotifRes.status === 'fulfilled' && !fsSyncLoadedRef.current.notifications) {
+          setErpNotifications(erpNotifRes.value.data);
+          setNotifications(
+            erpNotifRes.value.data.map((n) => {
+              const withRead = n as ErpNotificationDispatchItem & { isRead?: boolean };
+              return {
+                id: n.id,
+                title: n.eventKey,
+                message: n.messagePreview,
+                category: n.applicationNo ? ('Application' as const) : ('System' as const),
+                createdAt: n.createdAt,
+                isRead: Boolean(withRead.isRead),
+              };
+            })
           );
         }
+
+        if (failures.length > 0) {
+          const summaryMsg =
+            failures.length === 1
+              ? failures[0]
+              : `${failures.length} workspace requests failed (${failures.slice(0, 2).join('; ')})`;
+          console.warn('[Workspace Load Partial Failure]', failures);
+          setWorkspaceLoadError(summaryMsg);
+          showToast('error', 'Data Loading Issue', summaryMsg);
+        } else {
+          setWorkspaceLoadError(null);
+        }
+      } catch (err) {
+        if (err instanceof SecurityApiError && err.status === 401) {
+          return;
+        }
+        const msg = extractFriendlyErrorMessage(err, 'Failed to load ERP workspace data.');
+        console.warn('[Workspace Load Error]', msg);
+        setWorkspaceLoadError(msg);
+        showToast('error', 'Workspace Load Failed', msg);
       }
-      if (erpNotifRes.status === 'fulfilled' && !fsSyncLoadedRef.current.notifications) {
-        setErpNotifications(erpNotifRes.value.data);
-        setNotifications(
-          erpNotifRes.value.data.map((n) => {
-            const withRead = n as ErpNotificationDispatchItem & { isRead?: boolean };
-            return {
-              id: n.id,
-              title: n.eventKey,
-              message: n.messagePreview,
-              category: n.applicationNo ? ('Application' as const) : ('System' as const),
-              createdAt: n.createdAt,
-              isRead: Boolean(withRead.isRead),
-            };
-          })
-        );
-      }
-    } catch {
-      // Non-blocking if session ended mid-flight
-    }
-  }, []);
+    },
+    [showToast]
+  );
 
   useEffect(() => {
     initCloudSyncMonitor(currentUser);
   }, [currentUser]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId ||
+    currentUser?.firebaseUid ||
+    currentUser?.userId ||
+    null;
+
   useEffect(() => {
     if (currentUser && authReadyForData) {
       loadPhase03Workspace(currentUser.role);
     } else if (!currentUser) {
+      setWorkspaceLoadError(null);
       setMasterOverview(null);
       setServiceRates([]);
       setDailyCashClosings([]);
@@ -789,12 +854,12 @@ export function MunComputerApp() {
   }, [currentUser, authReadyForData, loadPhase03Workspace]);
 
   useEffect(() => {
-    if (!currentUser || !authReadyForData || !cloudSync.userUid) return;
+    if (!currentUser || !authReadyForData || !activeSessionUid) return;
     if (currentUser.role !== 'ADMIN' && currentUser.role !== 'MANAGER' && !currentUser.isMasterAdmin) {
       return;
     }
     let cancelled = false;
-    const syncKey = `mun_agri_cat22_fs_sync_v1_${cloudSync.userUid}`;
+    const syncKey = `mun_agri_cat22_fs_sync_v1_${activeSessionUid}`;
     try {
       if (typeof window !== 'undefined' && window.sessionStorage.getItem(syncKey) === 'done') {
         return;
@@ -843,14 +908,14 @@ export function MunComputerApp() {
     return () => {
       cancelled = true;
     };
-  }, [currentUser, authReadyForData, cloudSync.userUid]);
+  }, [currentUser, authReadyForData, activeSessionUid]);
 
   // Real-time Firestore auto-fetch subscriptions on load / auth restore
   useEffect(() => {
     if (
       !currentUser ||
       !authReadyForData ||
-      !cloudSync.userUid ||
+      !activeSessionUid ||
       currentUser.role === 'CUSTOMER'
     ) {
       fsSyncLoadedRef.current = { customers: false, apps: false, payments: false, notifications: false };
@@ -872,7 +937,7 @@ export function MunComputerApp() {
     const accessOpts = {
       role: currentUser.role,
       status: currentUser.status,
-      uid: cloudSync.userUid || currentUser.firebaseUid || null,
+      uid: activeSessionUid,
     };
     const syncedSignaturesRef = { lastSig: '' };
     const unsubCust = subscribeCustomersFromFirestore(
@@ -1054,14 +1119,14 @@ export function MunComputerApp() {
       unsubCurrentUser();
       unsubNotifications();
     };
-  }, [currentUser?.userId, currentUser?.role, currentUser?.status, authReadyForData, cloudSync.userUid, showToast]);
+  }, [currentUser?.userId, currentUser?.role, currentUser?.status, authReadyForData, activeSessionUid, showToast]);
 
   // Automatic legacy localStorage/backend migration on Admin/Manager login is intentionally disabled.
   // Admins can explicitly invoke manual additive migration in Settings if ever required.
 
   // Keep Dashboard KPI summary synchronized with live Firestore counts & amounts
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     if (
       !fsSyncLoadedRef.current.customers &&
       !fsSyncLoadedRef.current.apps &&
@@ -1116,7 +1181,7 @@ export function MunComputerApp() {
       recentNotifications: prev?.recentNotifications ?? [],
       applicationStatusBreakdown: breakdown,
     }));
-  }, [cloudSync.userUid, fsRawCustomersCount, fsRawApps, fsRawPayments, fsRawExpenses]);
+  }, [activeSessionUid, fsRawCustomersCount, fsRawApps, fsRawPayments, fsRawExpenses]);
 
   useEffect(() => {
     if (!currentUser || !authReadyForData) return;
@@ -1145,6 +1210,7 @@ export function MunComputerApp() {
         await revokeActiveFirestoreSession();
       } finally {
         clearClientAuthSessionStorage();
+        setActiveServerApiSession({ authenticated: false });
         setCustomerCacheSession({ authenticated: false });
         setRuntimeSyncSession({ authenticated: false });
         clearCustomerLocalCache();
@@ -1255,12 +1321,12 @@ export function MunComputerApp() {
         } catch {
           // Keep selected UI language active
         }
-        if (cloudSync.userUid) {
+        if (activeSessionUid) {
           void saveUserUiPrefsToFirestore({ userLanguage: nextLang }).catch(() => {});
         }
       }
     },
-    [currentUser, cloudSync.userUid]
+    [currentUser, activeSessionUid]
   );
 
   const handleLoginSuccess = async (
@@ -1276,6 +1342,11 @@ export function MunComputerApp() {
       passwordMigrationRequired: Boolean(user.passwordMigrationRequired),
       isFirstLogin: Boolean(user.isFirstLogin),
     };
+    setActiveServerApiSession({
+      authenticated: true,
+      userId: enrichedUser.userId,
+      role: enrichedUser.role,
+    });
     initCloudSyncMonitor(enrichedUser);
     setCustomerCacheSession({
       authenticated: true,
@@ -2076,6 +2147,7 @@ export function MunComputerApp() {
             user={currentUser}
             onCompleteRelogin={(signedUserId) => {
               clearClientAuthSessionStorage();
+              setActiveServerApiSession({ authenticated: false });
               setCustomerCacheSession({ authenticated: false });
               setRuntimeSyncSession({ authenticated: false });
               clearCustomerLocalCache();
@@ -2122,6 +2194,32 @@ export function MunComputerApp() {
             onMarkAllRead={handleMarkAllRead}
             onRequestLogout={() => setLogoutConfirmOpen(true)}
           >
+            {workspaceLoadError && (
+              <div
+                role="alert"
+                className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/40 px-4 py-2.5 text-sm text-red-800 dark:text-red-200"
+              >
+                <span>
+                  <strong className="font-semibold">Workspace Sync Alert:</strong> {workspaceLoadError}
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void loadPhase03Workspace(currentUser.role)}
+                    className="rounded border border-red-300 dark:border-red-800 bg-white dark:bg-neutral-900 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-200 hover:bg-red-100 dark:hover:bg-red-900/50"
+                  >
+                    Retry
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWorkspaceLoadError(null)}
+                    className="rounded px-2 py-1 text-xs text-red-600 dark:text-red-300 hover:underline"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
             {renderPage(currentUser)}
           </DashboardLayout>
         )}

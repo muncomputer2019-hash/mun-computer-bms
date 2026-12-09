@@ -6,7 +6,19 @@ import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { AddressInfo } from 'node:net';
 
-import { CORE_USER_PROFILES, resolveCanonicalCoreProfile } from '../frontend/services/cloudSync';
+import {
+  CORE_USER_PROFILES,
+  connectCloudDatabaseInteractive,
+  getCloudSyncSnapshot,
+  initCloudSyncMonitor,
+  resolveCanonicalCoreProfile,
+  resolveCloudSessionUid,
+} from '../frontend/services/cloudSync';
+import {
+  assertAuthenticatedApiSession,
+  hasActiveApiSession,
+  setActiveServerApiSession,
+} from '../frontend/services/realtimeApiSync';
 import {
   exchangeFirebaseIdTokenForExpressSession,
   FirebaseSessionBridgeError,
@@ -32,6 +44,25 @@ import { saveFinanceRecordToFirestore } from '../frontend/services/financeFirest
 import { UserProfile } from '../frontend/modules/types';
 import { createApp } from '../server/app';
 import { SecurityStore } from '../server/securityStore';
+import { Phase03Store } from '../server/phase03Store';
+import { ErpStore } from '../server/erpStore';
+import { CscStore } from '../server/cscStore';
+import { AnnapurnaStore } from '../server/annapurnaStore';
+import { FinanceStore } from '../server/finance/financeStore';
+import { ReportStore } from '../server/reports/reportStore';
+import { Phase08Store } from '../server/phase08/phase08Store';
+import { QaStore } from '../server/phase09/qaStore';
+import { hashPassword } from '../server/crypto';
+import { setFirestoreTestAdapter } from '../server/firebaseAdminDb';
+import {
+  commitDomainToFirestore,
+  hydrateAllStoresFromFirestore,
+  hydrateLazyGroupFromFirestore,
+  isLazyGroupHydrated,
+  type StoreBundle,
+} from '../server/firestoreRepo';
+import { performFourLayerLogin } from './testAuthHelper';
+import type { Firestore } from 'firebase-admin/firestore';
 
 function makeUserProfile(overrides: Partial<UserProfile> = {}): UserProfile {
   return {
@@ -549,4 +580,446 @@ test('Task 6: Applet config fallback works when env vars are empty, explicit env
   assert.equal(viteEnvOverride.admin.projectId, 'vite-override-proj');
   assert.equal(viteEnvOverride.admin.firestoreDatabaseId, 'vite-override-db');
   assert.equal(viteEnvOverride.admin.storageBucket, 'vite-override-proj.firebasestorage.app');
+});
+
+class GateBMockFirestore {
+  public readonly cols = new Map<string, Map<string, Record<string, unknown>>>();
+  public readonly readCounts = new Map<string, number>();
+
+  private getCol(name: string): Map<string, Record<string, unknown>> {
+    let m = this.cols.get(name);
+    if (!m) {
+      m = new Map();
+      this.cols.set(name, m);
+    }
+    return m;
+  }
+
+  public setDocRaw(col: string, id: string, data: Record<string, unknown>): void {
+    this.getCol(col).set(id, structuredClone(data));
+  }
+
+  public countDocs(col: string): number {
+    return this.getCol(col).size;
+  }
+
+  public docRef(colName: string, docId: string) {
+    return {
+      id: docId,
+      path: `${colName}/${docId}`,
+      get: async () => {
+        const d = this.getCol(colName).get(docId);
+        return {
+          exists: Boolean(d),
+          id: docId,
+          data: () => (d ? structuredClone(d) : undefined),
+        };
+      },
+      set: async (data: Record<string, unknown>, opts?: { merge?: boolean }) => {
+        const map = this.getCol(colName);
+        const prev = opts?.merge ? map.get(docId) ?? {} : {};
+        map.set(docId, structuredClone({ ...prev, ...data }));
+      },
+      delete: async () => {
+        this.getCol(colName).delete(docId);
+      },
+    };
+  }
+
+  public collection(colName: string) {
+    const buildSnap = (limitCount?: number) => {
+      this.readCounts.set(colName, (this.readCounts.get(colName) || 0) + 1);
+      const all = Array.from(this.getCol(colName).entries());
+      const sliced = typeof limitCount === 'number' ? all.slice(0, limitCount) : all;
+      return {
+        empty: sliced.length === 0,
+        forEach: (cb: (d: { id: string; data: () => Record<string, unknown> }) => void) => {
+          for (const [id, data] of sliced) {
+            cb({ id, data: () => structuredClone(data) });
+          }
+        },
+      };
+    };
+    return {
+      doc: (docId: string) => this.docRef(colName, docId),
+      limit: (n: number) => ({
+        get: async () => buildSnap(n),
+      }),
+      get: async () => buildSnap(),
+    };
+  }
+
+  public batch() {
+    const ops: Array<() => void> = [];
+    return {
+      set: (
+        ref: ReturnType<GateBMockFirestore['docRef']>,
+        data: Record<string, unknown>,
+        opts?: { merge?: boolean }
+      ) => {
+        ops.push(() => {
+          const [col, id] = ref.path.split('/');
+          const map = this.getCol(col);
+          const prev = opts?.merge ? map.get(id) ?? {} : {};
+          map.set(id, structuredClone({ ...prev, ...data }));
+        });
+      },
+      delete: (ref: ReturnType<GateBMockFirestore['docRef']>) => {
+        ops.push(() => {
+          const [col, id] = ref.path.split('/');
+          this.getCol(col).delete(id);
+        });
+      },
+      commit: async () => {
+        for (const op of ops) op();
+      },
+    };
+  }
+}
+
+test('Gate B Task 1-3: Cookie-backed reload restoration, CSRF enforcement, and server-session cloudSync/hasActiveApiSession without Firebase client auth', async () => {
+  const store = new SecurityStore();
+  const phase03Store = new Phase03Store();
+  const erpStore = new ErpStore(store, phase03Store);
+  const phase08Store = new Phase08Store();
+
+  const adm = store.findUserByUserId('MC2627110001')!;
+  adm.passwordHash = hashPassword('GateBAdmin!2026');
+  adm.mustChangePassword = false;
+  adm.passwordMigrationRequired = false;
+  adm.isFirstLogin = false;
+
+  const app = createApp(store, { phase03Store, erpStore, phase08Store, enableRateLimit: false });
+  const srv = http.createServer(app);
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+
+  try {
+    const login = await performFourLayerLogin(baseUrl, store, 'MC2627110001', 'GateBAdmin!2026', {
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/131.0',
+      deviceName: 'GateB Primary Counter',
+    });
+    const cookieHeader = `mun_session=${encodeURIComponent(login.cookies.mun_session)}; mun_csrf=${encodeURIComponent(login.cookies.mun_csrf)}`;
+
+    // 1. Cookie-only reload restoration (no Bearer token, no Firebase Client Auth)
+    const statusRes = await fetch(`${baseUrl}/api/auth/session-status`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(statusRes.status, 200);
+    const statusBody = (await statusRes.json()) as any;
+    assert.equal(statusBody.data.authenticated, true);
+    assert.equal(statusBody.data.user.userId, 'MC2627110001');
+    assert.equal(statusBody.data.accessToken, null, 'HttpOnly session token must never leak on session-status');
+    assert.ok(statusBody.data.csrfToken, 'session-status must restore csrfToken for cookie sessions');
+
+    // 2. Protected GET route works with cookie only
+    const custListRes = await fetch(`${baseUrl}/api/customers`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(custListRes.status, 200);
+
+    // 3. CSRF enforcement on cookie-backed state-changing requests
+    const missingCsrfRes = await fetch(`${baseUrl}/api/customers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookieHeader,
+      },
+      body: JSON.stringify({
+        fullName: 'CSRF Check Customer',
+        mobile: '9830011223',
+        village: 'Domkal',
+        district: 'Murshidabad',
+        pinCode: '742406',
+      }),
+    });
+    assert.equal(missingCsrfRes.status, 403);
+
+    const unauthCustRes = await fetch(`${baseUrl}/api/customers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fullName: 'Blocked', mobile: '9830011223', village: 'Domkal' }),
+    });
+    assert.equal(unauthCustRes.status, 401);
+
+    // 4. Frontend hasActiveApiSession() and initCloudSyncMonitor() work with null bearer token & null Firebase Client Auth
+    setAuthToken(null);
+    setActiveServerApiSession({ authenticated: false });
+    assert.equal(hasActiveApiSession(), false);
+    assert.throws(() => assertAuthenticatedApiSession('save record'), /\[unauthenticated\]/);
+
+    const profile = makeUserProfile({ userId: 'MC2627110001', firebaseUid: undefined });
+    initCloudSyncMonitor(profile);
+    assert.equal(hasActiveApiSession(), true);
+    assert.equal(getAuthToken(), null);
+
+    const snap = getCloudSyncSnapshot();
+    assert.equal(snap.appAuthenticated, true);
+    assert.equal(snap.sessionUserId, 'MC2627110001');
+    assert.equal(snap.userUid, 'MC2627110001');
+    assert.equal(snap.emailVerified, true);
+    assert.equal(snap.authMode, 'verified');
+    assert.equal(resolveCloudSessionUid(snap, profile), 'MC2627110001');
+
+    // connectCloudDatabaseInteractive with unconfigured/absent client auth must NOT wipe active server session UID
+    await connectCloudDatabaseInteractive(profile).catch(() => null);
+    const snapAfterProbe = getCloudSyncSnapshot();
+    assert.equal(snapAfterProbe.sessionUserId, 'MC2627110001');
+    assert.equal(snapAfterProbe.userUid, 'MC2627110001');
+
+    // Explicit logout resets session state cleanly
+    initCloudSyncMonitor(null);
+    assert.equal(hasActiveApiSession(), false);
+    assert.equal(getCloudSyncSnapshot().sessionUserId, null);
+  } finally {
+    initCloudSyncMonitor(null);
+    setActiveServerApiSession({ authenticated: false });
+    setAuthToken(null);
+    setCsrfToken(null);
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test('Gate B Task 4-5: Non-blocking PENDING_VERIFICATION device handling vs enforced REVOKED/SUSPICIOUS lock and preserved 3-layer login + TOTP status', async () => {
+  const store = new SecurityStore();
+  const phase03Store = new Phase03Store();
+  const erpStore = new ErpStore(store, phase03Store);
+  const phase08Store = new Phase08Store();
+
+  const adm = store.findUserByUserId('MC2627110001')!;
+  adm.passwordHash = hashPassword('GateBDevice!2026');
+  adm.mustChangePassword = false;
+  adm.passwordMigrationRequired = false;
+  adm.isFirstLogin = false;
+
+  const app = createApp(store, { phase03Store, erpStore, phase08Store, enableRateLimit: false });
+  const srv = http.createServer(app);
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+
+  try {
+    const cfgRes = await fetch(`${baseUrl}/api/auth/session-config`);
+    assert.equal(cfgRes.status, 200);
+    const cfgBody = (await cfgRes.json()) as any;
+    assert.equal(cfgBody.data.authMode, '4-layer-sequential');
+
+    const login = await performFourLayerLogin(baseUrl, store, 'MC2627110001', 'GateBDevice!2026', {
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/131.0',
+      deviceName: 'Device Policy PC',
+    });
+    const cookieHeader = `mun_session=${encodeURIComponent(login.cookies.mun_session)}; mun_csrf=${encodeURIComponent(login.cookies.mun_csrf)}`;
+    const deviceId = login.verifyData.device.deviceId as string;
+    const regDevice = phase08Store.registeredDevices.get(deviceId)!;
+
+    // 1. Legacy PENDING_VERIFICATION status MUST NOT block session-status, refresh, or protected routes
+    regDevice.verificationStatus = 'PENDING_VERIFICATION';
+    const pendingStatusRes = await fetch(`${baseUrl}/api/auth/session-status`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(pendingStatusRes.status, 200);
+    const pendingStatusBody = (await pendingStatusRes.json()) as any;
+    assert.equal(pendingStatusBody.data.authenticated, true);
+
+    const pendingCustRes = await fetch(`${baseUrl}/api/customers`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(pendingCustRes.status, 200);
+
+    // TOTP management status remains reachable post-login
+    const totpStatusRes = await fetch(`${baseUrl}/api/auth/totp/status`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(totpStatusRes.status, 200);
+
+    // 2. Re-touch auto-trusts PENDING_VERIFICATION without clobbering REVOKED
+    phase08Store.registerOrTouchDevice({
+      userId: 'MC2627110001',
+      userRole: 'ADMIN',
+      deviceName: 'Device Policy PC',
+      browserInfo: 'Chrome 131',
+      osInfo: 'Windows',
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/131.0',
+      ipAddress: '127.0.0.1',
+      existingDeviceId: deviceId,
+    });
+    assert.equal(regDevice.verificationStatus, 'TRUSTED');
+
+    // 3. Explicit REVOKED lock remains strictly enforced on session-status, protected routes, and re-touch
+    regDevice.verificationStatus = 'REVOKED';
+    phase08Store.registerOrTouchDevice({
+      userId: 'MC2627110001',
+      userRole: 'ADMIN',
+      deviceName: 'Device Policy PC',
+      browserInfo: 'Chrome 131',
+      osInfo: 'Windows',
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/131.0',
+      ipAddress: '127.0.0.1',
+      existingDeviceId: deviceId,
+    });
+    assert.equal(regDevice.verificationStatus, 'REVOKED');
+
+    const revokedStatusRes = await fetch(`${baseUrl}/api/auth/session-status`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(revokedStatusRes.status, 200);
+    const revokedStatusBody = (await revokedStatusRes.json()) as any;
+    assert.equal(revokedStatusBody.data.authenticated, false);
+    assert.equal(revokedStatusBody.data.reason, 'REVOKED_DEVICE');
+
+    const revokedCustRes = await fetch(`${baseUrl}/api/customers`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(revokedCustRes.status, 401);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test('Gate B Task 6-8: Non-blocking health endpoints, bounded deferred/lazy Firestore hydration without deleting deferred archives, and visible Promise.allSettled/ERP session wiring', async () => {
+  const mockDb = new GateBMockFirestore();
+  setFirestoreTestAdapter(mockDb as unknown as Firestore);
+
+  const root = process.cwd();
+  const store = new SecurityStore();
+  const phase03Store = new Phase03Store();
+  const erpStore = new ErpStore(store, phase03Store);
+  const cscStore = new CscStore(erpStore);
+  const annapurnaStore = new AnnapurnaStore();
+  const financeStore = new FinanceStore();
+  const reportStore = new ReportStore(erpStore, financeStore);
+  const phase08Store = new Phase08Store();
+  const qaStore = new QaStore();
+  const bundle: StoreBundle = {
+    securityStore: store,
+    phase03Store,
+    erpStore,
+    cscStore,
+    annapurnaStore,
+    financeStore,
+    reportStore,
+    phase08Store,
+    qaStore,
+  };
+
+  // Seed core customer record + deferred lazy records in mock Firestore
+  mockDb.setDocRaw('erp_customers', 'MCC-2026-27-000901', {
+    id: 901,
+    customerId: 'MCC-2026-27-000901',
+    fullName: 'Hydrated Citizen',
+    mobile: '9830099887',
+    village: 'Juginda',
+    district: 'Murshidabad',
+    pinCode: '742406',
+    status: 'Active',
+    createdBy: 'MC2627110001',
+    createdAt: '2026-12-01T10:00:00.000Z',
+    updatedAt: '2026-12-01T10:00:00.000Z',
+  });
+  mockDb.setDocRaw('reportArchiveBlobs', 'ARC-BLOB-1', {
+    archiveCode: 'ARC-1',
+    mimeType: 'application/pdf',
+    base64: Buffer.from('PDF-ARCHIVE').toString('base64'),
+  });
+  mockDb.setDocRaw('phase08_backup_bundles', 'BAK-1', {
+    backupCode: 'BAK-1',
+    sha256: 'abc123',
+    bundleJson: '{}',
+  });
+  mockDb.setDocRaw('qaChecklists', 'CHK-1', {
+    id: 'CHK-1',
+    title: 'Sample QA Item',
+  });
+
+  try {
+    // 1. Health endpoints respond immediately without waiting for cold-start Firestore reads
+    const app = createApp(store, {
+      phase03Store,
+      erpStore,
+      cscStore,
+      annapurnaStore,
+      financeStore,
+      reportStore,
+      phase08Store,
+      qaStore,
+      enableRateLimit: false,
+    });
+    const srv = http.createServer(app);
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+
+    try {
+      const readsBeforeHealth = mockDb.readCounts.size;
+      for (const healthPath of ['/api/health', '/api/v1/health', '/api/system/health']) {
+        const res = await fetch(`${baseUrl}${healthPath}`);
+        assert.equal(res.status, 200, `${healthPath} must return 200`);
+      }
+      assert.equal(
+        mockDb.readCounts.get('erp_customers') || 0,
+        readsBeforeHealth,
+        'Health probes must not trigger 93-collection hydration'
+      );
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+
+    // 2. Eager hydration with includeDeferredArchives: false loads core ERP data and skips lazy groups
+    const eagerOk = await hydrateAllStoresFromFirestore(bundle, {
+      includeDeferredArchives: false,
+      concurrency: 6,
+    });
+    assert.equal(eagerOk, true);
+    assert.ok(erpStore.customers.some((c) => c.customerId === 'MCC-2026-27-000901'));
+    assert.equal(isLazyGroupHydrated(bundle, 'report_blobs'), false);
+    assert.equal(isLazyGroupHydrated(bundle, 'backup_bundles'), false);
+    assert.equal(isLazyGroupHydrated(bundle, 'qa_registry'), false);
+    assert.equal(mockDb.readCounts.get('reportArchiveBlobs') || 0, 0);
+    assert.equal(mockDb.readCounts.get('phase08_backup_bundles') || 0, 0);
+    assert.equal(mockDb.readCounts.get('qaChecklists') || 0, 0);
+
+    // Committing reports/phase08 domains before lazy hydration MUST NOT delete deferred archive/backup collections
+    await commitDomainToFirestore('reports', bundle);
+    await commitDomainToFirestore('phase08', bundle);
+    assert.equal(mockDb.countDocs('reportArchiveBlobs'), 1);
+    assert.equal(mockDb.countDocs('phase08_backup_bundles'), 1);
+
+    // 3. On-demand lazy hydration loads each deferred group cleanly and caches completion
+    await hydrateLazyGroupFromFirestore(bundle, 'report_blobs', { maxDocsPerCollection: 10 });
+    await hydrateLazyGroupFromFirestore(bundle, 'backup_bundles', { maxDocsPerCollection: 10 });
+    await hydrateLazyGroupFromFirestore(bundle, 'qa_registry', { maxDocsPerCollection: 10 });
+    assert.equal(isLazyGroupHydrated(bundle, 'report_blobs'), true);
+    assert.equal(isLazyGroupHydrated(bundle, 'backup_bundles'), true);
+    assert.equal(isLazyGroupHydrated(bundle, 'qa_registry'), true);
+    assert.ok((mockDb.readCounts.get('reportArchiveBlobs') || 0) >= 1);
+    assert.ok((mockDb.readCounts.get('phase08_backup_bundles') || 0) >= 1);
+    assert.ok((mockDb.readCounts.get('qaChecklists') || 0) >= 1);
+
+    // 4. Frontend source checks: App.tsx surfaces Promise.allSettled failures visibly, and no ERP module gates on cloudSync.userUid
+    const appSrc = fs.readFileSync(path.join(root, 'frontend/App.tsx'), 'utf8');
+    assert.ok(appSrc.includes('workspaceLoadError'));
+    assert.ok(appSrc.includes('role="alert"'));
+    assert.ok(appSrc.includes('Workspace Data Sync Partial Error'));
+
+    const erpPages = [
+      'frontend/pages/erp/CustomersCrmPage.tsx',
+      'frontend/pages/erp/ServicesCatalogPage.tsx',
+      'frontend/pages/erp/ApplicationsWorkspacePage.tsx',
+      'frontend/pages/erp/FinancialLedgerPage.tsx',
+      'frontend/pages/erp/ProductsInventoryPage.tsx',
+      'frontend/pages/erp/PayrollEmployeesPage.tsx',
+      'frontend/pages/erp/BillsReceiptsPage.tsx',
+      'frontend/pages/erp/AppointmentsWorkspacePage.tsx',
+      'frontend/pages/master-settings/MasterSettingsHub.tsx',
+      'frontend/pages/ReportsPage.tsx',
+    ];
+    for (const rel of erpPages) {
+      const content = fs.readFileSync(path.join(root, rel), 'utf8');
+      assert.equal(
+        content.includes('cloudSync.userUid'),
+        false,
+        `${rel} must not depend on cloudSync.userUid`
+      );
+    }
+  } finally {
+    setFirestoreTestAdapter(null);
+  }
 });

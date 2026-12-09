@@ -530,9 +530,15 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
     };
   }, [servicesProp, customersProp]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId ||
+    currentUser.firebaseUid ||
+    currentUser.userId ||
+    null;
+
   // Real-time Firestore customers subscription for operator autocomplete & lookup
   useEffect(() => {
-    if (!cloudSync.userUid || cloudSync.isAnonymous || currentUser.role === 'CUSTOMER') {
+    if (!activeSessionUid || cloudSync.isAnonymous || currentUser.role === 'CUSTOMER') {
       return;
     }
     const unsub = subscribeCustomersFromFirestore(
@@ -549,18 +555,17 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
       {
         role: currentUser.role,
         status: currentUser.status,
-        uid: cloudSync.userUid,
+        uid: activeSessionUid,
       }
     );
     return () => unsub();
-  }, [cloudSync.userUid, cloudSync.isAnonymous, currentUser.role, currentUser.status]);
+  }, [activeSessionUid, cloudSync.isAnonymous, currentUser.role, currentUser.status]);
 
   // Real-time Firestore appointments subscription so cold starts or server restarts never lose appointments
   useEffect(() => {
     if (
-      !cloudSync.userUid ||
+      !activeSessionUid ||
       cloudSync.isAnonymous ||
-      !cloudSync.emailVerified ||
       currentUser.role === 'CUSTOMER'
     ) {
       return;
@@ -575,11 +580,11 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
       {
         role: currentUser.role,
         status: currentUser.status,
-        uid: cloudSync.userUid,
+        uid: activeSessionUid,
       }
     );
     return () => unsub();
-  }, [cloudSync.userUid, cloudSync.isAnonymous, cloudSync.emailVerified, currentUser.role, currentUser.status]);
+  }, [activeSessionUid, cloudSync.isAnonymous, currentUser.role, currentUser.status]);
 
   // Keep customer lookup list fresh when CRM dispatches updates or modals open
   useEffect(() => {
@@ -605,7 +610,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
     if (currentUser.role !== 'CUSTOMER') {
       setCachedCustomers(loadCachedCustomers());
     }
-    if (cloudSync.userUid && !cloudSync.isAnonymous && fsCustomers.length === 0) {
+    if (activeSessionUid && !cloudSync.isAnonymous && fsCustomers.length === 0) {
       setLoadingCustomers(true);
       void fetchCustomersFromFirestore()
         .then((list) => {
@@ -616,7 +621,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
         .catch(() => {})
         .finally(() => setLoadingCustomers(false));
     }
-  }, [createOpen, editTarget, cloudSync.userUid, cloudSync.isAnonymous, currentUser.role, fsCustomers.length]);
+  }, [createOpen, editTarget, activeSessionUid, cloudSync.isAnonymous, currentUser.role, fsCustomers.length]);
 
   useEffect(() => {
     if (!shareOpen) return;

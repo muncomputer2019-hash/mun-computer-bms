@@ -470,26 +470,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       if (res.data.csrfToken) setCsrfToken(res.data.csrfToken);
       if (res.data.accessToken) setAuthToken(res.data.accessToken);
 
-      const errData = res.data as {
-        code?: string;
-        approvalRequired?: boolean;
-        quotaExceeded?: boolean;
-        approvedDeviceCount?: number;
-        maxApprovedDevices?: number;
-        device?: PendingDeviceInfo;
-      } | undefined;
-
-      if (errData?.code === 'DEVICE_APPROVAL_REQUIRED' && errData.device) {
-        setPendingDevice({
-          ...errData.device,
-          quotaExceeded: errData.quotaExceeded,
-          approvedDeviceCount: errData.approvedDeviceCount,
-          maxApprovedDevices: errData.maxApprovedDevices,
-        });
-        setStep('DEVICE_PENDING');
-        return;
-      }
-
       if (res.data.user) {
         onShowToast?.('success', 'Signed In', `Welcome back, ${res.data.user.fullName}`);
         onLoginSuccess(res.data.user, res.data.permissions || {}, {
@@ -571,24 +551,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       });
     } catch (err) {
       if (err instanceof SecurityApiError) {
-        const errData = err.data as {
-          code?: string;
-          approvalRequired?: boolean;
-          quotaExceeded?: boolean;
-          approvedDeviceCount?: number;
-          maxApprovedDevices?: number;
-          device?: PendingDeviceInfo;
-        } | undefined;
-        if (errData?.code === 'DEVICE_APPROVAL_REQUIRED' && errData.device) {
-          setPendingDevice({
-            ...errData.device,
-            quotaExceeded: errData.quotaExceeded,
-            approvedDeviceCount: errData.approvedDeviceCount,
-            maxApprovedDevices: errData.maxApprovedDevices,
-          });
-          setStep('DEVICE_PENDING');
-          return;
-        }
         setErrorMsg(err.message);
       } else {
         setErrorMsg(

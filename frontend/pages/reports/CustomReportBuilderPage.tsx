@@ -89,8 +89,10 @@ export const CustomReportBuilderPage: React.FC<CustomReportBuilderPageProps> = (
     loadInitial();
   }, [loadInitial]);
 
+  const activeSessionUid = cloudSync.sessionUserId || null;
+
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     let lastErrorAt = 0;
     return subscribeReportTemplatesFromFirestore(
       (items) => setCloudTemplates(items),
@@ -102,7 +104,7 @@ export const CustomReportBuilderPage: React.FC<CustomReportBuilderPageProps> = (
         }
       }
     );
-  }, [cloudSync.userUid, onShowToast]);
+  }, [activeSessionUid, onShowToast]);
 
   const templates = useMemo(() => {
     const map = new Map<string, CustomReportTemplate>();
@@ -189,7 +191,7 @@ export const CustomReportBuilderPage: React.FC<CustomReportBuilderPageProps> = (
           includeSubtotals,
           includeGrandTotal,
         });
-        if (cloudSync.userUid) {
+        if (activeSessionUid) {
           await saveReportTemplateToFirestore(res.data);
         }
         onShowToast('success', 'Template Updated', `${res.data.templateCode} v${res.data.versionNo}`);

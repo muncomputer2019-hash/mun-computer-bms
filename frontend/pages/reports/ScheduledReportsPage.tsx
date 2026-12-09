@@ -56,8 +56,10 @@ export const ScheduledReportsPage: React.FC<ScheduledReportsPageProps> = ({ onSh
     loadAll();
   }, [loadAll]);
 
+  const activeSessionUid = cloudSync.sessionUserId || null;
+
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     let lastErrorAt = 0;
     const notifyError = (label: string, err: unknown) => {
       const now = Date.now();
@@ -78,7 +80,7 @@ export const ScheduledReportsPage: React.FC<ScheduledReportsPageProps> = ({ onSh
       unsubSchedules();
       unsubRuns();
     };
-  }, [cloudSync.userUid, onShowToast]);
+  }, [activeSessionUid, onShowToast]);
 
   const schedules = useMemo(() => {
     const map = new Map<string, ScheduledReportItem>();
@@ -119,7 +121,7 @@ export const ScheduledReportsPage: React.FC<ScheduledReportsPageProps> = ({ onSh
           .filter(Boolean),
         enabled: true,
       });
-      if (cloudSync.userUid) {
+      if (activeSessionUid) {
         await saveReportScheduleToFirestore(res.data);
       }
       setName('');

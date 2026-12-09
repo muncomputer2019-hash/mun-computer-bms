@@ -129,6 +129,9 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
   const { companyProfile, printSettings, paymentQrSettings, maxDiscountPercent } = useCompanyBranding();
   const cloudSync = useCloudSync();
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   const loadFinance = useCallback(async () => {
     setLoading(true);
     try {
@@ -143,24 +146,22 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
       setBaseIncome(incRes.data);
       setBaseApplications(appsRes.data);
     } catch (err) {
-      if (!cloudSync.userUid) {
-        onShowToast('error', 'Finance Load Failed', extractFriendlyErrorMessage(err));
-      }
+      onShowToast('error', 'Finance Load Failed', extractFriendlyErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [cloudSync.userUid, onShowToast]);
+  }, [onShowToast]);
 
   useEffect(() => {
     void loadFinance();
   }, [loadFinance]);
 
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     const accessOpts = {
       role: currentUser.role,
       status: currentUser.status,
-      uid: cloudSync.userUid,
+      uid: activeSessionUid,
     };
     const onSubError = (label: string) => (err: unknown) => {
       onShowToast('error', `${label} Sync Error`, extractFriendlyErrorMessage(err));
@@ -181,7 +182,7 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
       unsubInc();
       unsubApps();
     };
-  }, [cloudSync.userUid, currentUser.role, currentUser.status, onShowToast]);
+  }, [activeSessionUid, currentUser.role, currentUser.status, onShowToast]);
 
   const payments = useMemo(() => {
     const map = new Map<string, ErpPaymentItem>();

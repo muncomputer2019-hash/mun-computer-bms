@@ -76,12 +76,15 @@ export const CustomerFeedbackPage: React.FC<CustomerFeedbackPageProps> = ({
       .catch(() => {});
   }, []);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     const accessOpts = {
       role: currentUser.role,
       status: currentUser.status,
-      uid: cloudSync.userUid,
+      uid: activeSessionUid,
     };
     const unsubFeedbacks = subscribeFeedbacksFromFirestore(
       (docs) => setCloudFeedbacks(docs),
@@ -99,7 +102,7 @@ export const CustomerFeedbackPage: React.FC<CustomerFeedbackPageProps> = ({
       unsubScratchCards();
       unsubRewardLedger();
     };
-  }, [cloudSync.userUid, currentUser.role, currentUser.status, onShowToast]);
+  }, [activeSessionUid, currentUser.role, currentUser.status, onShowToast]);
 
   const feedbacks = useMemo(() => {
     const map = new Map<string, FeedbackRecord>();

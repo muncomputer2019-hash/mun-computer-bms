@@ -40,10 +40,7 @@ import { Button } from '../../components/Button';
 import { Modal } from '../../components/Modal';
 import { MobileNumberInput } from '../../components/MobileNumberInput';
 import { formatCurrency } from '../../services/apiClient';
-import {
-  extractFriendlyErrorMessage,
-  isFirebaseConfigured,
-} from '../../services/firebase';
+import { extractFriendlyErrorMessage } from '../../services/firebase';
 import { saveNewCustomerToFirestore } from '../../services/customerFirestore';
 import { saveApplicationToFirestore } from '../../services/erpFirestore';
 import {
@@ -191,9 +188,13 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
     currentUser.role === 'ADMIN' || Boolean(currentUser.isMasterAdmin);
   const canSyncCatalog = canManageServices || currentUser.role === 'MANAGER';
 
-  // Cloud / Firebase Auth & Realtime Mirror state
+  // Cloud / Server-session Auth & Realtime Mirror state
   const cloudSync = useCloudSync();
-  const firebaseUser = cloudSync.user;
+  const activeSessionUid =
+    cloudSync.sessionUserId ||
+    currentUser.firebaseUid ||
+    currentUser.userId ||
+    null;
 
   const [apiServices, setApiServices] = useState<ErpServiceItem[]>([]);
   const [apiCategories, setApiCategories] = useState<ServiceCategoryItem[]>([]);
@@ -268,8 +269,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
   ]);
 
   const firestoreAuthoritative = Boolean(
-    firebaseUser &&
-      isFirebaseConfigured() &&
+    activeSessionUid &&
       (fsCatalogMeta?.seeded || (fsLoaded && (fsServices.length > 0 || fsCategories.length > 0)))
   );
 
@@ -281,7 +281,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
     for (const c of apiCategories) {
       if (filterCat(c)) map.set(c.code, c);
     }
-    if (firebaseUser && (firestoreAuthoritative || fsCategories.length > 0)) {
+    if (activeSessionUid && (firestoreAuthoritative || fsCategories.length > 0)) {
       for (const fc of fsCategories) {
         if (!filterCat(fc)) continue;
         const existing = map.get(fc.code);
@@ -299,7 +299,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
     return Array.from(map.values()).sort(
       (a, b) => (a.displayOrder ?? a.id) - (b.displayOrder ?? b.id) || a.id - b.id
     );
-  }, [apiCategories, fsCategories, firebaseUser, firestoreAuthoritative, tombstones.deletedCategoryCodes]);
+  }, [apiCategories, fsCategories, activeSessionUid, firestoreAuthoritative, tombstones.deletedCategoryCodes]);
 
   const subcategories = useMemo(() => {
     const activeCatIds = new Set(categories.map((c) => c.id));
@@ -311,7 +311,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
     for (const sc of apiSubcategories) {
       if (filterSub(sc)) map.set(sc.code, sc);
     }
-    if (firebaseUser && (firestoreAuthoritative || fsSubcategories.length > 0)) {
+    if (activeSessionUid && (firestoreAuthoritative || fsSubcategories.length > 0)) {
       for (const fsc of fsSubcategories) {
         if (!filterSub(fsc)) continue;
         const existing = map.get(fsc.code);
@@ -333,7 +333,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
     apiSubcategories,
     fsSubcategories,
     categories,
-    firebaseUser,
+    activeSessionUid,
     firestoreAuthoritative,
     tombstones.deletedSubcategoryCodes,
   ]);
@@ -348,7 +348,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
     for (const s of apiServices) {
       if (filterSvc(s)) map.set(s.serviceId, s);
     }
-    if (firebaseUser && (firestoreAuthoritative || fsServices.length > 0)) {
+    if (activeSessionUid && (firestoreAuthoritative || fsServices.length > 0)) {
       for (const fs of fsServices) {
         if (!filterSvc(fs)) continue;
         const existing = map.get(fs.serviceId);
@@ -386,7 +386,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
   }, [
     apiServices,
     fsServices,
-    firebaseUser,
+    activeSessionUid,
     firestoreAuthoritative,
     tombstones.deletedServiceIds,
     tombstones.deletedServiceCodes,
@@ -677,9 +677,9 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
     [populateDetailBuffers]
   );
 
-  // Firestore real-time catalog subscription when connected
+  // Realtime catalog subscription when server session is active
   useEffect(() => {
-    if (!cloudSync.userUid || !isFirebaseConfigured()) {
+    if (!activeSessionUid) {
       setFsCategories([]);
       setFsSubcategories([]);
       setFsServices([]);
@@ -700,7 +700,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       },
     });
     return () => unsub();
-  }, [cloudSync.userUid]);
+  }, [activeSessionUid]);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -774,9 +774,9 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
 
   const autoCloudAdditiveSyncUidRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!canSyncCatalog || !firebaseUser || !isFirebaseConfigured() || !fsLoaded) return;
+    if (!canSyncCatalog || !activeSessionUid || !fsLoaded) return;
     if (apiCategories.length === 0 || apiServices.length === 0) return;
-    if (autoCloudAdditiveSyncUidRef.current === firebaseUser.uid) return;
+    if (autoCloudAdditiveSyncUidRef.current === activeSessionUid) return;
 
     const needsAgriCat =
       !tombstones.deletedCategoryCodes.has('CAT-22') &&
@@ -796,11 +796,11 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       });
 
     if (!needsAgriCat && !needsAgriServicesOrRehome) {
-      autoCloudAdditiveSyncUidRef.current = firebaseUser.uid;
+      autoCloudAdditiveSyncUidRef.current = activeSessionUid;
       return;
     }
 
-    autoCloudAdditiveSyncUidRef.current = firebaseUser.uid;
+    autoCloudAdditiveSyncUidRef.current = activeSessionUid;
     syncMissingCatalogToFirestore({
       categories: apiCategories,
       subcategories: apiSubcategories,
@@ -826,7 +826,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       });
   }, [
     canSyncCatalog,
-    firebaseUser,
+    activeSessionUid,
     fsLoaded,
     apiCategories,
     apiSubcategories,
@@ -921,7 +921,7 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       setApiSubcategories(subRes.data);
 
       let cloudNote = '';
-      if (firebaseUser && isFirebaseConfigured()) {
+      if (activeSessionUid) {
         const fsRes = await syncMissingCatalogToFirestore({
           categories: cRes.data,
           subcategories: subRes.data,

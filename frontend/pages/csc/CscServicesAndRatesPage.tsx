@@ -224,6 +224,9 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
   const [savingSvc, setSavingSvc] = useState(false);
   const [svcError, setSvcError] = useState<string | null>(null);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
@@ -236,20 +239,18 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
       setBaseServices(svcRes.data);
       setBaseRateHistory(histRes.data);
     } catch (err) {
-      if (!cloudSync.userUid) {
-        onShowToast('error', 'Failed to load CSC Catalog', extractFriendlyErrorMessage(err));
-      }
+      onShowToast('error', 'Failed to load CSC Catalog', extractFriendlyErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [cloudSync.userUid, onShowToast]);
+  }, [onShowToast]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
 
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     const unsubCatalog = subscribeCscOverridesFromFirestore(
       (cats) => setCloudCategories(cats),
       (svcs) => setCloudServiceOverrides(svcs)
@@ -261,7 +262,7 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
       unsubCatalog();
       unsubHistory();
     };
-  }, [cloudSync.userUid]);
+  }, [activeSessionUid]);
 
   const filteredCategories = useMemo(() => {
     const q = categorySearch.trim().toLowerCase();

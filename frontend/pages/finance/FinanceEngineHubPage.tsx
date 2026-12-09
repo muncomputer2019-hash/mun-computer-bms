@@ -214,8 +214,11 @@ export const FinanceEngineHubPage: React.FC<FinanceEngineHubPageProps> = ({
     loadOverview();
   }, [loadOverview]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     let lastErrorAt = 0;
     const notifySyncError = (label: string, err: unknown) => {
       const now = Date.now();
@@ -256,7 +259,7 @@ export const FinanceEngineHubPage: React.FC<FinanceEngineHubPageProps> = ({
       uTasks();
       uFraud();
     };
-  }, [cloudSync.userUid, onShowToast]);
+  }, [activeSessionUid, onShowToast]);
 
   const data = useMemo<FinanceOverviewPayload | null>(() => {
     if (!baseData) return null;

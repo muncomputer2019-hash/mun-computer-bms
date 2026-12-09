@@ -32,10 +32,7 @@ import { SIDEBAR_NAV_ITEMS } from '../modules/navigation';
 import { QuickCreateMode } from '../components/QuickCreateModal';
 import { formatCurrency } from '../services/apiClient';
 import { LanguageCode, useLanguage } from '../i18n/translations';
-import {
-  connectCloudDatabaseInteractive,
-  useCloudSync,
-} from '../services/cloudSync';
+import { useCloudSync } from '../services/cloudSync';
 
 interface TopNavbarProps {
   activePage: PageKey;
@@ -340,23 +337,28 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
 
       {/* Right: Cloud Sync Status, Language Switcher, Theme Toggle, Quick Action, Notifications, User Dropdown */}
       <div className="flex items-center gap-2 shrink-0">
-        {cloudSync.appAuthenticated && (
+        {cloudSync.appAuthenticated && (() => {
+          const activeSyncUid = cloudSync.sessionUserId || user.firebaseUid || user.userId;
+          const isHealthySync = cloudSync.status === 'connected' && Boolean(activeSyncUid);
+          return (
           <button
             type="button"
             onClick={() => {
-              if (cloudSync.status === 'error' || !cloudSync.userUid) {
-                void connectCloudDatabaseInteractive(user).catch(() => {});
+              if (cloudSync.status === 'error' || !activeSyncUid) {
+                if (typeof window !== 'undefined') {
+                  window.dispatchEvent(new CustomEvent('mun:cloud-reconnected'));
+                }
               }
             }}
             title={
-              cloudSync.status === 'connected' && cloudSync.userUid
+              isHealthySync
                 ? 'Cloud Auth Active — Real-time Cloud Firestore synchronization connected'
                 : cloudSync.status === 'syncing'
                   ? 'Synchronizing changes with Cloud Firestore'
                   : cloudSync.errorMessage || 'Connecting to Cloud Firestore'
             }
             className={`h-8 px-2.5 inline-flex items-center gap-1.5 rounded-md border text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-              cloudSync.status === 'connected' && cloudSync.userUid
+              isHealthySync
                 ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
                 : cloudSync.status === 'syncing' || cloudSync.status === 'connecting'
                   ? 'border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
@@ -383,12 +385,13 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
                       ? 'Config Needed'
                       : cloudSync.status === 'error'
                         ? 'Sync Error'
-                        : cloudSync.userUid
+                        : activeSyncUid
                           ? 'Cloud Auth Active'
                           : 'Connecting...'}
             </span>
           </button>
-        )}
+          );
+        })()}
 
         {/* Language Switcher */}
         <div

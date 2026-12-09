@@ -69,8 +69,11 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
     loadFinance();
   }, [loadFinance]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     let lastErrorAt = 0;
     const notifySyncError = (label: string, err: unknown) => {
       const now = Date.now();
@@ -99,7 +102,7 @@ export const ChartOfAccountsPage: React.FC<ChartOfAccountsPageProps> = ({
       unsubVouchers();
       unsubPeriods();
     };
-  }, [cloudSync.userUid, onShowToast]);
+  }, [activeSessionUid, onShowToast]);
 
   const data = useMemo<FinanceOverviewPayload | null>(() => {
     if (!baseData) return null;

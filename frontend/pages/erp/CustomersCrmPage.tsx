@@ -39,7 +39,6 @@ import {
   auth,
   extractFriendlyErrorMessage,
   hasVerifiedFirebaseUser,
-  isFirebaseConfigured,
   waitForFirebaseAuthReady,
 } from '../../services/firebase';
 
@@ -148,11 +147,10 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
   );
   const cloudSync = useCloudSync();
   const activeFirebaseUid =
-    cloudSync.userUid && !cloudSync.isAnonymous && cloudSync.emailVerified
-      ? cloudSync.userUid
-      : hasVerifiedFirebaseUser()
-        ? auth?.currentUser?.uid ?? null
-        : null;
+    cloudSync.sessionUserId ||
+    currentUser.firebaseUid ||
+    currentUser.userId ||
+    (hasVerifiedFirebaseUser() ? auth?.currentUser?.uid ?? null : null);
   const [loading, setLoading] = useState(() => loadCachedCustomers().length === 0);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
@@ -358,7 +356,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
   }, [loadCustomers]);
 
   useEffect(() => {
-    if (!activeFirebaseUid || !isFirebaseConfigured()) {
+    if (!activeFirebaseUid) {
       setFirestoreCustomers([]);
       setFirestoreApps([]);
       setFirestorePayments([]);
@@ -626,7 +624,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
 
       let recoveredCloudList: ErpCustomerItem[] = [];
       let recoveredFromAppsCount = 0;
-      if (activeFirebaseUid && isFirebaseConfigured()) {
+      if (activeFirebaseUid) {
         const cloudRes = await recoverAllCustomersFromCloud({
           persistMissingToFirestore: canManageRecovery,
         });
@@ -2337,7 +2335,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
         </div>
       </div>
 
-      {!activeFirebaseUid && isFirebaseConfigured() && (cloudSync.status === 'error' || cloudSync.status === 'offline') && (
+      {!activeFirebaseUid && (cloudSync.status === 'error' || cloudSync.status === 'offline') && (
         <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded-lg px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
           <span>
             {cloudSync.errorMessage || 'Cloud database connection interrupted. Authenticated ERP server records remain protected.'}

@@ -504,20 +504,21 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
         setDraftLines([{ cardTypeId: ctRes.data[0].id, quantity: 1 }]);
       }
     } catch (err) {
-      if (!cloudSync.userUid) {
-        onShowToast('error', 'Failed to load PVC module', extractFriendlyErrorMessage(err));
-      }
+      onShowToast('error', 'Failed to load PVC module', extractFriendlyErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [cloudSync.userUid, onShowToast]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [onShowToast]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     const unsubSlabs = subscribePvcSlabsFromFirestore((items) => setCloudSlabs(items));
     const unsubShops = subscribeWholesaleShopsFromFirestore((items) => setCloudShops(items));
     const unsubOrders = subscribePvcOrdersFromFirestore((items) => setCloudOrders(items));
@@ -534,7 +535,7 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
       unsubHistory();
       unsubCustomers();
     };
-  }, [cloudSync.userUid]);
+  }, [activeSessionUid]);
 
   // Ensure Main Customer Profile cache is also hydrated from API
   useEffect(() => {

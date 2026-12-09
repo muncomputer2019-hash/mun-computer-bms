@@ -1455,26 +1455,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             if (blockedRevoked) {
               return { result, shouldPersist: false };
             }
-            const secLogs =
-              result.device.verificationStatus === 'PENDING_VERIFICATION'
-                ? [
-                    store.addSecurityLog(
-                      {
-                        actorUserId: user.userId,
-                        eventType: 'UNAUTHORIZED_ACCESS',
-                        result: 'BLOCKED',
-                        ipAddress: clientIpForDevice,
-                        deviceInfo: deviceInfoForLog,
-                        summary: `Blocked login on unapproved device ${result.device.deviceId} (${result.approvedDeviceCount}/${result.maxApprovedDevices} global approved devices used).`,
-                      },
-                      { skipFirebaseSync: true }
-                    ),
-                  ]
-                : [];
             return {
               result,
               shouldPersist: true,
-              securityLogs: secLogs,
+              securityLogs: [],
             };
           },
         });
@@ -1514,8 +1498,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return null;
       });
       if (!regOutcome) return;
-      const { device, isNewDevice, quotaExceeded, approvedDeviceCount, maxApprovedDevices } =
-        regOutcome;
+      const { device } = regOutcome;
 
       if (device.verificationStatus === 'REVOKED' || device.verificationStatus === 'SUSPICIOUS') {
         phase08Store.registeredDevices.clear();
@@ -1533,34 +1516,6 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           `Device ${device.deviceId} is marked ${device.verificationStatus}. Contact Master Admin to restore device access.`,
           403
         );
-      }
-
-      if (device.verificationStatus === 'PENDING_VERIFICATION') {
-        Object.assign(user, prevUserSnap);
-        Object.assign(challenge, prevChallengeSnap);
-        persistSecurityState?.();
-        appendDeviceBindingCookie(req, res, device.deviceId);
-        return res.status(403).json({
-          success: false,
-          message: quotaExceeded
-            ? `Global approved device limit (${approvedDeviceCount}/${maxApprovedDevices}) reached. Master Admin approval is required before signing in from this device.`
-            : `Unrecognized device ${device.deviceName} (${device.deviceId}) requires Master Admin approval before signing in.`,
-          data: {
-            code: 'DEVICE_APPROVAL_REQUIRED',
-            approvalRequired: true,
-            quotaExceeded,
-            approvedDeviceCount,
-            maxApprovedDevices,
-            device: {
-              deviceId: device.deviceId,
-              deviceName: device.deviceName,
-              browserInfo: device.browserInfo,
-              osInfo: device.osInfo,
-              verificationStatus: device.verificationStatus,
-            },
-          },
-          meta: { timestamp: new Date().toISOString() },
-        });
       }
 
       const prevSessionsSnap = new Map(
@@ -1945,26 +1900,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             if (blockedRevoked) {
               return { result, shouldPersist: false };
             }
-            const secLogs =
-              result.device.verificationStatus === 'PENDING_VERIFICATION'
-                ? [
-                    store.addSecurityLog(
-                      {
-                        actorUserId: user.userId,
-                        eventType: 'UNAUTHORIZED_ACCESS',
-                        result: 'BLOCKED',
-                        ipAddress: clientIpForDevice,
-                        deviceInfo: deviceInfoForLog,
-                        summary: `Blocked login on unapproved device ${result.device.deviceId} (${result.approvedDeviceCount}/${result.maxApprovedDevices} global approved devices used).`,
-                      },
-                      { skipFirebaseSync: true }
-                    ),
-                  ]
-                : [];
             return {
               result,
               shouldPersist: true,
-              securityLogs: secLogs,
+              securityLogs: [],
             };
           },
         });
@@ -2004,8 +1943,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return null;
       });
       if (!regOutcome) return;
-      const { device, isNewDevice, quotaExceeded, approvedDeviceCount, maxApprovedDevices } =
-        regOutcome;
+      const { device, isNewDevice } = regOutcome;
 
       if (device.verificationStatus === 'REVOKED' || device.verificationStatus === 'SUSPICIOUS') {
         phase08Store.registeredDevices.clear();
@@ -2023,34 +1961,6 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           `Device ${device.deviceId} is marked ${device.verificationStatus}. Contact Master Admin to restore device access.`,
           403
         );
-      }
-
-      if (device.verificationStatus === 'PENDING_VERIFICATION') {
-        Object.assign(user, prevUserSnap);
-        Object.assign(challenge, prevChallengeSnap);
-        persistSecurityState?.();
-        appendDeviceBindingCookie(req, res, device.deviceId);
-        return res.status(403).json({
-          success: false,
-          message: quotaExceeded
-            ? `Global approved device limit (${approvedDeviceCount}/${maxApprovedDevices}) reached. Master Admin approval is required before signing in from this device.`
-            : `Unrecognized device ${device.deviceName} (${device.deviceId}) requires Master Admin approval before signing in.`,
-          data: {
-            code: 'DEVICE_APPROVAL_REQUIRED',
-            approvalRequired: true,
-            quotaExceeded,
-            approvedDeviceCount,
-            maxApprovedDevices,
-            device: {
-              deviceId: device.deviceId,
-              deviceName: device.deviceName,
-              browserInfo: device.browserInfo,
-              osInfo: device.osInfo,
-              verificationStatus: device.verificationStatus,
-            },
-          },
-          meta: { timestamp: new Date().toISOString() },
-        });
       }
 
       const prevSessionsSnap = new Map(
@@ -3569,11 +3479,15 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       const { user, session, rawToken, cookies } = resolved;
 
-      // Local device trust enforcement even when remote Firestore check is unavailable (SL-21)
+      // Local device revocation enforcement even when remote Firestore check is unavailable (SL-21)
       const localDeviceRec = session.deviceId
         ? phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`)
         : undefined;
-      if (localDeviceRec && localDeviceRec.verificationStatus !== 'TRUSTED') {
+      if (
+        localDeviceRec &&
+        (localDeviceRec.verificationStatus === 'REVOKED' ||
+          localDeviceRec.verificationStatus === 'SUSPICIOUS')
+      ) {
         session.status = 'REVOKED';
         store.revokedTokenHashes.add(session.tokenHash);
         store.revokedTokenHashes.add(sha256(rawToken));
@@ -3583,7 +3497,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return apiSuccess(
           res,
           unauthenticatedPayload('REVOKED_DEVICE'),
-          `Device ${localDeviceRec.deviceId} is ${localDeviceRec.verificationStatus}. Sign in again after Master Admin approval.`
+          `Device ${localDeviceRec.deviceId} is ${localDeviceRec.verificationStatus}. Sign in again after Master Admin restores device access.`
         );
       }
 
@@ -3743,7 +3657,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       if (session.deviceId) {
         const devRec = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
-        if (devRec && devRec.verificationStatus !== 'TRUSTED') {
+        if (
+          devRec &&
+          (devRec.verificationStatus === 'REVOKED' ||
+            devRec.verificationStatus === 'SUSPICIOUS')
+        ) {
           session.status = 'REVOKED';
           store.revokedTokenHashes.add(session.tokenHash);
           store.revokedTokenHashes.add(sha256(rawToken));

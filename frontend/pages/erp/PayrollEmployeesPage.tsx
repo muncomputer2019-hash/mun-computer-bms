@@ -71,6 +71,9 @@ export const PayrollEmployeesPage: React.FC<PayrollEmployeesPageProps> = ({
     onShowToastRef.current = onShowToast;
   }, [onShowToast]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
@@ -82,24 +85,22 @@ export const PayrollEmployeesPage: React.FC<PayrollEmployeesPageProps> = ({
       setBasePayrollRuns(res.data.payrollRuns);
       setBaseAttendance(attRes.data);
     } catch (err) {
-      if (!cloudSync.userUid) {
-        onShowToastRef.current('error', 'Failed to load Payroll Master', extractFriendlyErrorMessage(err));
-      }
+      onShowToastRef.current('error', 'Failed to load Payroll Master', extractFriendlyErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [cloudSync.userUid]);
+  }, []);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     const accessOpts = {
       role: currentUser.role,
       status: currentUser.status,
-      uid: cloudSync.userUid,
+      uid: activeSessionUid,
     };
     const onSubError = (label: string) => (err: unknown) => {
       onShowToastRef.current('error', `${label} Sync Error`, extractFriendlyErrorMessage(err));
@@ -112,7 +113,7 @@ export const PayrollEmployeesPage: React.FC<PayrollEmployeesPageProps> = ({
       unsubRuns();
       unsubAtt();
     };
-  }, [cloudSync.userUid, currentUser.role, currentUser.status]);
+  }, [activeSessionUid, currentUser.role, currentUser.status]);
 
   useEffect(() => {
     return () => {

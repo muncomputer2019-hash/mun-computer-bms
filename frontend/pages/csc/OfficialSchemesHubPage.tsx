@@ -66,6 +66,9 @@ export const OfficialSchemesHubPage: React.FC<OfficialSchemesHubPageProps> = ({
     return Array.from(map.values());
   }, [activeTab, baseOrders, cloudOrders]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
@@ -76,20 +79,18 @@ export const OfficialSchemesHubPage: React.FC<OfficialSchemesHubPageProps> = ({
       setBaseServices(svcRes.data);
       setBaseOrders(ordRes.data);
     } catch (err) {
-      if (!cloudSync.userUid) {
-        onShowToast('error', 'Failed to load scheme module', err instanceof Error ? err.message : undefined);
-      }
+      onShowToast('error', 'Failed to load scheme module', err instanceof Error ? err.message : undefined);
     } finally {
       setLoading(false);
     }
-  }, [activeTab, cloudSync.userUid, onShowToast]);
+  }, [activeTab, onShowToast]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
 
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     const unsubCatalog = subscribeCscOverridesFromFirestore(
       () => {},
       (svcs) => setCloudServiceOverrides(svcs)
@@ -99,7 +100,7 @@ export const OfficialSchemesHubPage: React.FC<OfficialSchemesHubPageProps> = ({
       unsubCatalog();
       unsubOrders();
     };
-  }, [cloudSync.userUid]);
+  }, [activeSessionUid]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();

@@ -75,9 +75,11 @@ import {
   commitDomainToFirestore,
   getLastMultiBatchFailure,
   hydrateAllStoresFromFirestore,
+  hydrateLazyGroupFromFirestore,
   resolveDomainsForApiPath,
   resolveSseTopicsForDomains,
   restoreDomainSnapshots,
+  type LazyHydrationGroup,
   type StoreBundle,
 } from './firestoreRepo.js';
 import {
@@ -336,6 +338,7 @@ export function createApp(
     };
     saveRuntimeStoresToDisk(erpStore, phase03Store, extraOpts);
   };
+  let ensureLazyGroupHydrated: (group: LazyHydrationGroup) => Promise<void> = async () => {};
   ensureColdHydratedFn = async () => {
     await preloadFirebaseAdminModules();
     if (!isFirebaseAdminActive() || isTestRuntimeWithoutEmulator()) return;
@@ -348,7 +351,9 @@ export function createApp(
               hydrateAuthStateFromFirebase(store),
               hydratePhase03IntegrationsFromFirebase(phase03Store),
             ]);
-            const hydrated = await hydrateAllStoresFromFirestore(storeBundle);
+            const hydrated = await hydrateAllStoresFromFirestore(storeBundle, {
+              includeDeferredArchives: false,
+            });
             firebaseRuntimeHydrationAttempted = true;
             coldHydrationStatus = 'ready';
             if (hydrated) {
@@ -373,6 +378,29 @@ export function createApp(
       ]);
     }
   };
+  ensureLazyGroupHydrated = async (group: LazyHydrationGroup) => {
+    await preloadFirebaseAdminModules();
+    if (!isFirebaseAdminActive() || isTestRuntimeWithoutEmulator()) return;
+    await ensureColdHydratedFn();
+    await hydrateLazyGroupFromFirestore(storeBundle, group);
+  };
+  const createLazyHydrationMiddleware =
+    (group: LazyHydrationGroup) => async (_req: Request, res: Response, next: NextFunction) => {
+      try {
+        await ensureLazyGroupHydrated(group);
+        return next();
+      } catch (err) {
+        logSafeFirestoreSyncError(`Lazy Hydration (${group})`, err);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        const code =
+          err instanceof FirestorePersistenceError ? err.code : 'FIRESTORE_LAZY_HYDRATION_FAILED';
+        const msg =
+          err instanceof Error
+            ? err.message
+            : `On-demand ${group} hydration failed. Retry shortly.`;
+        return apiError(res, msg, status, { code: [code] });
+      }
+    };
   persistAndCommitDomainFn = async (domain: 'reports' | 'phase08') => {
     persistRuntimeState();
     if (domain === 'phase08') {
@@ -383,7 +411,10 @@ export function createApp(
     }
   };
   const backupScheduler = new BackupSchedulerService(phase08Store, {
-    onBeforeTick: () => ensureColdHydratedFn(),
+    onBeforeTick: async () => {
+      await ensureColdHydratedFn();
+      await ensureLazyGroupHydrated('backup_bundles');
+    },
     onAfterCommit: () => persistAndCommitDomainFn('phase08'),
   });
   app.locals.cscStore = cscStore;
@@ -675,6 +706,7 @@ export function createApp(
       cleanPath === '/auth/captcha' ||
       cleanPath === '/version' ||
       cleanPath === '/health' ||
+      cleanPath === '/v1/health' ||
       cleanPath === '/system/health'
     ) {
       return next();
@@ -974,10 +1006,14 @@ export function createApp(
       return { ok: false, status: 401, message: 'Session invalidated after password change.' };
     }
 
-    // Enforce registered device trust status across active sessions (instant lock on revocation)
+    // Enforce registered device revocation status across active sessions (instant lock on revocation)
     if (session.deviceId) {
       const regDevice = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
-      if (regDevice && regDevice.verificationStatus !== 'TRUSTED') {
+      if (
+        regDevice &&
+        (regDevice.verificationStatus === 'REVOKED' ||
+          regDevice.verificationStatus === 'SUSPICIOUS')
+      ) {
         session.status = 'REVOKED';
         store.revokedTokenHashes.add(tokenHash);
         store.revokedTokenHashes.add(session.tokenHash);
@@ -1157,10 +1193,14 @@ export function createApp(
       }
     }
 
-    // Enforce registered device trust status across active sessions (instant lock on revocation)
+    // Enforce registered device revocation status across active sessions (instant lock on revocation)
     if (session.deviceId) {
       const regDevice = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
-      if (regDevice && regDevice.verificationStatus !== 'TRUSTED') {
+      if (
+        regDevice &&
+        (regDevice.verificationStatus === 'REVOKED' ||
+          regDevice.verificationStatus === 'SUSPICIOUS')
+      ) {
         session.status = 'REVOKED';
         store.revokedTokenHashes.add(session.tokenHash);
         store.revokedTokenHashes.add(sha256(rawToken));
@@ -1363,7 +1403,7 @@ export function createApp(
     apiSuccess(res, readLiveBuildManifest());
   });
 
-  app.get('/api/health', async (_req, res) => {
+  app.get(['/api/health', '/api/v1/health', '/api/system/health'], async (_req, res) => {
     await preloadFirebaseAdminModules();
     await hydratePhase03IntegrationsFromFirebase(phase03Store);
     const smsCfg = phase03Store.getSmsGatewayConfig();
@@ -4050,6 +4090,17 @@ export function createApp(
   // ==========================================================================
   // PHASE 07: ADVANCED REPORTS, PDF, EXCEL, ANALYTICS & PRINTING
   // ==========================================================================
+  app.use(
+    [
+      '/api/reports/archives/:archiveCode/download',
+      '/api/reports/archives/:archiveCode/reprint',
+      '/api/reports/generate',
+      '/api/v1/reports/archives/:archiveCode/download',
+      '/api/v1/reports/archives/:archiveCode/reprint',
+      '/api/v1/reports/generate',
+    ],
+    createLazyHydrationMiddleware('report_blobs')
+  );
   registerReportRoutes(
     app,
     store,
@@ -4089,6 +4140,27 @@ export function createApp(
   // ==========================================================================
   // PHASE 08: ENTERPRISE SECURITY, BACKUP, DISASTER RECOVERY & DATA PROTECTION
   // ==========================================================================
+  app.use(
+    [
+      '/api/security/backups/create',
+      '/api/security/backups/compare',
+      '/api/security/backups/schedules/:scheduleCode/run',
+      '/api/security/backups/:backupCode/download',
+      '/api/security/backups/:backupCode/verify',
+      '/api/security/restore/preview',
+      '/api/security/restore/execute',
+      '/api/v1/security/backups/create',
+      '/api/v1/security/backups/compare',
+      '/api/v1/security/backups/schedules/:scheduleCode/run',
+      '/api/v1/security/backups/:backupCode/download',
+      '/api/v1/security/backups/:backupCode/verify',
+      '/api/v1/security/restore/preview',
+      '/api/v1/security/restore/execute',
+      '/api/phase08/restore/preview',
+      '/api/phase08/restore/execute',
+    ],
+    createLazyHydrationMiddleware('backup_bundles')
+  );
   registerPhase08Routes(
     app,
     store,
@@ -4111,6 +4183,7 @@ export function createApp(
   // ==========================================================================
   // PHASE 09: ENTERPRISE TESTING, QA, SECURITY AUDIT, BUGS & RELEASE GATE
   // ==========================================================================
+  app.use(['/api/qa', '/api/v1/qa'], createLazyHydrationMiddleware('qa_registry'));
   registerQaRoutes(
     app,
     store,

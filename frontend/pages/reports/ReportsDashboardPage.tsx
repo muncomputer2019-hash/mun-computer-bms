@@ -63,12 +63,15 @@ export const ReportsDashboardPage: React.FC<ReportsDashboardPageProps> = ({
     loadDashboard();
   }, [loadDashboard]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   useEffect(() => {
     const canListAudit =
       currentUser.role === 'ADMIN' ||
       currentUser.role === 'MANAGER' ||
       currentUser.role === 'AUDITOR';
-    if (!cloudSync.userUid || !canListAudit) return;
+    if (!activeSessionUid || !canListAudit) return;
     let lastErrorAt = 0;
     return subscribeReportAuditLogsFromFirestore(
       (logs) => setCloudAuditLogs(logs),
@@ -80,7 +83,7 @@ export const ReportsDashboardPage: React.FC<ReportsDashboardPageProps> = ({
         }
       }
     );
-  }, [cloudSync.userUid, currentUser.role, onShowToast]);
+  }, [activeSessionUid, currentUser.role, onShowToast]);
 
   const recentActivity = useMemo(() => {
     const base = data?.recentReportsActivity ?? [];

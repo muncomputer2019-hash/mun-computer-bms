@@ -49,6 +49,9 @@ export const BillsReceiptsPage: React.FC<BillsReceiptsPageProps> = ({
   const [printAppNo, setPrintAppNo] = useState<string | null>(null);
   const [printInitialTab, setPrintInitialTab] = useState<'print' | 'overview'>('print');
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
@@ -63,20 +66,18 @@ export const BillsReceiptsPage: React.FC<BillsReceiptsPageProps> = ({
         setDeletedAppNos((prev) => Array.from(new Set([...prev, ...tombRes.data.deletedApplicationNos])));
       }
     } catch (err) {
-      if (!cloudSync.userUid) {
-        onShowToast('error', 'Failed to load Bills & Receipts', extractFriendlyErrorMessage(err));
-      }
+      onShowToast('error', 'Failed to load Bills & Receipts', extractFriendlyErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [cloudSync.userUid, onShowToast]);
+  }, [onShowToast]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
   useEffect(() => {
-    if (!cloudSync.userUid) {
+    if (!activeSessionUid) {
       setFsApplications([]);
       setFsPayments([]);
       return;
@@ -84,7 +85,7 @@ export const BillsReceiptsPage: React.FC<BillsReceiptsPageProps> = ({
     const accessOpts = {
       role: currentUser.role,
       status: currentUser.status,
-      uid: cloudSync.userUid,
+      uid: activeSessionUid,
     };
     const unsubApps = subscribeApplicationsFromFirestore(
       (docs) => setFsApplications(docs),
@@ -100,7 +101,7 @@ export const BillsReceiptsPage: React.FC<BillsReceiptsPageProps> = ({
       unsubApps();
       unsubPay();
     };
-  }, [cloudSync.userUid, currentUser.role, currentUser.status, onShowToast]);
+  }, [activeSessionUid, currentUser.role, currentUser.status, onShowToast]);
 
   const mergedApplications = useMemo(() => {
     const deletedSet = new Set(deletedAppNos);

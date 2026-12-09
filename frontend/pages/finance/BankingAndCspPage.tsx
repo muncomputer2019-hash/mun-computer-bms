@@ -62,8 +62,11 @@ export const BankingAndCspPage: React.FC<BankingAndCspPageProps> = ({
     loadData();
   }, [loadData]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     let lastErrorAt = 0;
     const notifySyncError = (label: string, err: unknown) => {
       const now = Date.now();
@@ -86,7 +89,7 @@ export const BankingAndCspPage: React.FC<BankingAndCspPageProps> = ({
       unsubCsp();
       unsubBrs();
     };
-  }, [cloudSync.userUid, onShowToast]);
+  }, [activeSessionUid, onShowToast]);
 
   const data = useMemo<FinanceOverviewPayload | null>(() => {
     if (!baseData) return null;

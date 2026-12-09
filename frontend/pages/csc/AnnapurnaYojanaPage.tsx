@@ -119,33 +119,34 @@ export const AnnapurnaYojanaPage: React.FC<AnnapurnaYojanaPageProps> = ({
     setTrancheKg(String(selectedCase.entitlementKgPerMonth || 10));
   }, [selectedCase]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
       const res = await annapurnaApi.listCases();
       setBaseCases(res.data);
     } catch (err) {
-      if (!cloudSync.userUid) {
-        onShowToast('error', 'Failed to load Annapurna cases', extractFriendlyErrorMessage(err));
-      }
+      onShowToast('error', 'Failed to load Annapurna cases', extractFriendlyErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [cloudSync.userUid, onShowToast]);
+  }, [onShowToast]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
 
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     const unsub = subscribeAnnapurnaCasesFromFirestore(
       (items) => setCloudCases(items),
       () => {},
-      { uid: cloudSync.userUid, role: currentUser.role, status: currentUser.status }
+      { uid: activeSessionUid, role: currentUser.role, status: currentUser.status }
     );
     return () => unsub();
-  }, [cloudSync.userUid, currentUser.role, currentUser.status]);
+  }, [activeSessionUid, currentUser.role, currentUser.status]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();

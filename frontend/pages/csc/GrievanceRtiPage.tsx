@@ -78,6 +78,9 @@ export const GrievanceRtiPage: React.FC<GrievanceRtiPageProps> = ({ currentUser,
   const [followUpNote, setFollowUpNote] = useState('');
   const [paymentAdd, setPaymentAdd] = useState('');
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
@@ -95,22 +98,20 @@ export const GrievanceRtiPage: React.FC<GrievanceRtiPageProps> = ({ currentUser,
         if (ref) setSelected(ref);
       }
     } catch (err) {
-      if (!cloudSync.userUid) {
-        onShowToast('error', 'Failed to load Grievances', extractFriendlyErrorMessage(err));
-      }
+      onShowToast('error', 'Failed to load Grievances', extractFriendlyErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [cloudSync.userUid, onShowToast]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [onShowToast]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     loadData();
   }, [loadData]);
 
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     return subscribeCscGrievancesFromFirestore((items) => setCloudGrievances(items));
-  }, [cloudSync.userUid]);
+  }, [activeSessionUid]);
 
   useEffect(() => {
     if (!selected) return;

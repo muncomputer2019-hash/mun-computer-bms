@@ -367,13 +367,11 @@ export const MasterSettingsHub: React.FC<MasterSettingsHubProps> = ({
         setBaseIntegrations(intRes.data);
       }
     } catch (err) {
-      if (!cloudSync.userUid) {
-        onShowToast('error', 'Failed to load Master Settings', extractFriendlyErrorMessage(err));
-      }
+      onShowToast('error', 'Failed to load Master Settings', extractFriendlyErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [cloudSync.userUid, isAdmin, isStaff, onShowToast]);
+  }, [isAdmin, isStaff, onShowToast]);
 
   useEffect(() => {
     if (overview) {
@@ -389,12 +387,15 @@ export const MasterSettingsHub: React.FC<MasterSettingsHubProps> = ({
     }
   }, [isStaff, loadAll]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   useEffect(() => {
-    if (isStaff || !cloudSync.userUid) return;
+    if (isStaff || !activeSessionUid) return;
     const accessOpts = {
       role: currentUser.role,
       status: currentUser.status,
-      uid: cloudSync.userUid,
+      uid: activeSessionUid,
     };
     let lastErrorAt = 0;
     const notifySyncError = (label: string, err: unknown) => {
@@ -454,7 +455,7 @@ export const MasterSettingsHub: React.FC<MasterSettingsHubProps> = ({
       unsubDocs();
       unsubIntegrations();
     };
-  }, [cloudSync.userUid, currentUser.role, currentUser.status, isAdmin, isStaff, onShowToast]);
+  }, [activeSessionUid, currentUser.role, currentUser.status, isAdmin, isStaff, onShowToast]);
 
   const visibleSections = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -557,7 +558,7 @@ export const MasterSettingsHub: React.FC<MasterSettingsHubProps> = ({
     if (!pendingDeleteDocUuid) return;
     try {
       await securityRequest(`/api/documents/${pendingDeleteDocUuid}`, { method: 'DELETE' });
-      if (cloudSync.userUid) {
+      if (activeSessionUid) {
         await deleteUploadedDocumentMetaFromFirestore(pendingDeleteDocUuid);
       }
       onShowToast('success', 'Document Deleted', 'Removed from cloud & private document registry.');

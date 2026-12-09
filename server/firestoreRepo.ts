@@ -681,8 +681,51 @@ const quarantinedCustomerDocs = new WeakMap<object, CustomerQuarantineRecord[]>(
 const quarantinedDocIdsByAnchor = new WeakMap<object, Map<string, Set<string>>>();
 const lastMultiBatchFailures = new WeakMap<object, MultiBatchFailureInfo>();
 const hydratedAnchors = new WeakSet<object>();
+export type LazyHydrationGroup = 'report_blobs' | 'backup_bundles' | 'qa_registry';
+const LAZY_GROUP_COLLECTIONS: Record<LazyHydrationGroup, readonly string[]> = {
+  report_blobs: ['reportArchiveBlobs', 'reportArchiveBlobChunks'],
+  backup_bundles: ['phase08_backup_bundles', 'phase08_backup_bundle_chunks'],
+  qa_registry: [
+    'qaTestCases',
+    'qaExecutions',
+    'qaBugs',
+    'qaReconciliations',
+    'qaBackupDrills',
+    'qaUatSessions',
+    'qaReleases',
+    'qaRegistry',
+    'qaRegistryShards',
+  ],
+};
+const ALL_DEFERRED_COLLECTIONS = new Set<string>(
+  Object.values(LAZY_GROUP_COLLECTIONS).flat()
+);
+const deferredCollectionsSkipped = new WeakMap<object, Set<string>>();
+const hydratedLazyGroups = new WeakMap<object, Set<LazyHydrationGroup>>();
+const lazyHydrationInFlight = new WeakMap<object, Map<LazyHydrationGroup, Promise<boolean>>>();
+
 const activeOperationLocks = new Map<string, Promise<unknown>>();
 const activeLocalJournals = new Set<string>();
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, idx: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results: R[] = new Array(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const cur = nextIdx++;
+        results[cur] = await worker(items[cur], cur);
+      }
+    })
+  );
+  return results;
+}
 
 export async function withOperationLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
   const cleanLock = sanitizeKey(lockKey || 'global');
@@ -706,6 +749,10 @@ export async function withOperationLock<T>(lockKey: string, fn: () => Promise<T>
 
 export function isStoreHydratedFromCloud(anchor: object): boolean {
   return hydratedAnchors.has(anchor);
+}
+
+export function isLazyGroupHydrated(anchor: object, group: LazyHydrationGroup): boolean {
+  return hydratedLazyGroups.get(anchor)?.has(group) ?? false;
 }
 
 export function getQuarantinedCustomerDocs(anchor: object): CustomerQuarantineRecord[] {
@@ -2791,6 +2838,7 @@ export async function commitDomainToFirestore(
     'phase08_backup_bundle_chunks',
   ]);
 
+  const skippedDeferredCols = deferredCollectionsSkipped.get(stores);
   const changedOps: PendingDocOp[] = [];
   const nextHashes = new Map<string, string>();
   const currentIdsByCol = new Map<string, Set<string>>();
@@ -2801,6 +2849,9 @@ export async function commitDomainToFirestore(
       continue;
     }
     if (!isHydrated && UNHYDRATED_SKIP_COLS.has(op.collection)) {
+      continue;
+    }
+    if (skippedDeferredCols?.has(op.collection)) {
       continue;
     }
     const cleanId = sanitizeKey(op.id);
@@ -2979,9 +3030,18 @@ export async function removeServiceDeletionTombstones(
 
 async function readCollectionDocs(
   firestore: Firestore,
-  collection: string
+  collection: string,
+  maxDocs?: number
 ): Promise<Array<{ id: string; data: Record<string, unknown> }>> {
-  const snap = await firestore.collection(collection).get();
+  const colRef = firestore.collection(collection);
+  const queryRef =
+    typeof maxDocs === 'number' &&
+    Number.isFinite(maxDocs) &&
+    maxDocs > 0 &&
+    typeof colRef.limit === 'function'
+      ? colRef.limit(Math.floor(maxDocs))
+      : colRef;
+  const snap = await queryRef.get();
   const list: Array<{ id: string; data: Record<string, unknown> }> = [];
   snap.forEach((d) => {
     list.push({ id: d.id, data: (d.data() || {}) as Record<string, unknown> });
@@ -2989,12 +3049,24 @@ async function readCollectionDocs(
   return list;
 }
 
-export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promise<boolean> {
+const EAGER_HYDRATION_CONCURRENCY = 10;
+const LAZY_HYDRATION_CONCURRENCY = 4;
+
+export async function hydrateAllStoresFromFirestore(
+  stores: StoreBundle,
+  opts?: { includeDeferredArchives?: boolean; concurrency?: number }
+): Promise<boolean> {
   if (isTestRuntimeWithoutEmulator()) return false;
   await preloadFirebaseAdminModules();
   if (!isFirebaseAdminActive()) return false;
   const firestore = getFirebaseAdminFirestore();
   if (!firestore) return false;
+
+  const includeDeferredArchives = opts?.includeDeferredArchives !== false;
+  const concurrency = Math.max(
+    1,
+    Math.min(24, Number(opts?.concurrency ?? EAGER_HYDRATION_CONCURRENCY))
+  );
 
   // Detect and recover any interrupted multi-batch Firestore operations before reading domain state.
   let batchRecoveryReport: MultiBatchRecoveryReport = {
@@ -3041,195 +3113,111 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     }
   };
 
-  const [
-    departments,
-    managerAssignments,
-    staffRequests,
-    staffPerms,
-    serviceApprovalLogs,
-    masterSettingsDocs,
-    serviceRates,
-    branches,
-    counters,
-    settingsProposals,
-    dailyCashClosings,
-    uploadedDocs,
-    sequencesDocs,
-    erpCustomers,
-    legacyCustomers,
-    custTombstones,
-    serviceCats,
-    serviceSubcats,
-    servicesDocs,
-    deletedServicesDocs,
-    applicationsDocs,
-    deliveriesDocs,
-    paymentsDocs,
-    refundsDocs,
-    expensesDocs,
-    incomeDocs,
-    feedbacksDocs,
-    notificationsDocs,
-    appointmentsDocs,
-    appSettingsDocs,
-    rewardSettingsDocs,
-    rewardCardsDocs,
-    rewardRefDocs,
-    rewardLedgerDocs,
-    rewardAuditDocs,
-    cscCatsDocs,
-    cscSvcsDocs,
-    cscRateHistDocs,
-    pvcSlabsDocs,
-    pvcRateHistDocs,
-    wholesaleDocs,
-    pvcOrdersDocs,
-    cscOrdersDocs,
-    cscGrievancesDocs,
-    cscDocsDocs,
-    annapurnaDocs,
-    finAcctsDocs,
-    finConfigDocs,
-    finConfigChunkDocs,
-    finVouchersDocs,
-    finPeriodsDocs,
-    pnbCspDocs,
-    finSuppliersDocs,
-    finBillsDocs,
-    finBankDocs,
-    finAssetsLoansDocs,
-    finVaultDocs,
-    finTasksDocs,
-    finFraudDocs,
-    employeesDocs,
-    attendanceDocs,
-    payrollDocs,
-    productsDocs,
-    repTemplatesDocs,
-    repArchivesDocs,
-    repBlobsDocs,
-    repBlobChunksDocs,
-    repSchedDocs,
-    repRunsDocs,
-    repAuditDocs,
-    auditLogsDocs,
-    regDevicesDocs,
-    deletedRecordsDocs,
-    secAlertsDocs,
-    secIncidentsDocs,
-    sysBackupsDocs,
-    sysRestoreDocs,
-    p8BundlesDocs,
-    p8BundleChunksDocs,
-    sysSecurityDocs,
-    sysSecurityConfigDocs,
-    sysSecurityChunkDocs,
-    qaCasesDocs,
-    qaExecDocs,
-    qaBugsDocs,
-    qaReconDocs,
-    qaDrillDocs,
-    qaUatDocs,
-    qaRelDocs,
-    qaRegDocs,
-    qaRegShardDocs,
-    securityLogsDocs,
-    authAuditLogsDocs,
-  ] = await Promise.all([
-    loadCol('departments'),
-    loadCol('managerServiceAssignments'),
-    loadCol('staffServiceRequests'),
-    loadCol('staffServicePermissions'),
-    loadCol('serviceApprovalLogs'),
-    loadCol('masterSettings'),
-    loadCol('serviceRates'),
-    loadCol('branches'),
-    loadCol('counters'),
-    loadCol('settingsProposals'),
-    loadCol('dailyCashClosings'),
-    loadCol('uploadedDocuments'),
-    loadCol('sequences'),
-    loadCol('erp_customers'),
-    loadCol('customers'),
-    loadCol('erp_customer_tombstones'),
-    loadCol('serviceCategories'),
-    loadCol('serviceSubcategories'),
-    loadCol('services'),
-    loadCol('deleted_services'),
-    loadCol('applications'),
-    loadCol('deliveryRecords'),
-    loadCol('payments'),
-    loadCol('refunds'),
-    loadCol('expenses'),
-    loadCol('income'),
-    loadCol('feedbacks'),
-    loadCol('notifications'),
-    loadCol('appointments'),
-    loadCol('settings'),
-    loadCol('rewardSettings'),
-    loadCol('rewardScratchCards'),
-    loadCol('rewardReferralEarnings'),
-    loadCol('rewardLedger'),
-    loadCol('rewardAuditLogs'),
-    loadCol('cscCustomCategories'),
-    loadCol('cscServiceOverrides'),
-    loadCol('cscRateHistory'),
-    loadCol('pvcSlabs'),
-    loadCol('pvcRateHistory'),
-    loadCol('wholesaleShops'),
-    loadCol('pvcOrders'),
-    loadCol('cscOrders'),
-    loadCol('cscGrievances'),
-    loadCol('cscDocuments'),
-    loadCol('annapurnaCases'),
-    loadCol('financeAccounts'),
-    loadCol('financeConfig'),
-    loadCol('financeConfigChunks'),
-    loadCol('financeVouchers'),
-    loadCol('financePeriods'),
-    loadCol('pnbCspLedger'),
-    loadCol('financeSuppliers'),
-    loadCol('financeSupplierBills'),
-    loadCol('financeBankStatements'),
-    loadCol('financeAssetsLoans'),
-    loadCol('financeVaultDocs'),
-    loadCol('financeTasks'),
-    loadCol('financeFraudAlerts'),
-    loadCol('employees'),
-    loadCol('attendance'),
-    loadCol('payrollRuns'),
-    loadCol('products'),
-    loadCol('reportTemplates'),
-    loadCol('reportArchives'),
-    loadCol('reportArchiveBlobs'),
-    loadCol('reportArchiveBlobChunks'),
-    loadCol('reportSchedules'),
-    loadCol('reportScheduleRuns'),
-    loadCol('reportAuditLogs'),
-    loadCol('auditLogs'),
-    loadCol('registeredDevices'),
-    loadCol('deletedRecords'),
-    loadCol('securityAlerts'),
-    loadCol('securityIncidents'),
-    loadCol('systemBackups'),
-    loadCol('systemRestoreHistory'),
-    loadCol('phase08_backup_bundles'),
-    loadCol('phase08_backup_bundle_chunks'),
-    loadCol('systemSecurity'),
-    loadCol('systemSecurityConfig'),
-    loadCol('systemSecurityChunks'),
-    loadCol('qaTestCases'),
-    loadCol('qaExecutions'),
-    loadCol('qaBugs'),
-    loadCol('qaReconciliations'),
-    loadCol('qaBackupDrills'),
-    loadCol('qaUatSessions'),
-    loadCol('qaReleases'),
-    loadCol('qaRegistry'),
-    loadCol('qaRegistryShards'),
-    loadCol('securityLogs'),
-    loadCol('auth_audit_logs'),
-  ]);
+  const allCollectionNames = [
+    'departments',
+    'managerServiceAssignments',
+    'staffServiceRequests',
+    'staffServicePermissions',
+    'serviceApprovalLogs',
+    'masterSettings',
+    'serviceRates',
+    'branches',
+    'counters',
+    'settingsProposals',
+    'dailyCashClosings',
+    'uploadedDocuments',
+    'sequences',
+    'erp_customers',
+    'customers',
+    'erp_customer_tombstones',
+    'serviceCategories',
+    'serviceSubcategories',
+    'services',
+    'deleted_services',
+    'applications',
+    'deliveryRecords',
+    'payments',
+    'refunds',
+    'expenses',
+    'income',
+    'feedbacks',
+    'notifications',
+    'appointments',
+    'settings',
+    'rewardSettings',
+    'rewardScratchCards',
+    'rewardReferralEarnings',
+    'rewardLedger',
+    'rewardAuditLogs',
+    'cscCustomCategories',
+    'cscServiceOverrides',
+    'cscRateHistory',
+    'pvcSlabs',
+    'pvcRateHistory',
+    'wholesaleShops',
+    'pvcOrders',
+    'cscOrders',
+    'cscGrievances',
+    'cscDocuments',
+    'annapurnaCases',
+    'financeAccounts',
+    'financeConfig',
+    'financeConfigChunks',
+    'financeVouchers',
+    'financePeriods',
+    'pnbCspLedger',
+    'financeSuppliers',
+    'financeSupplierBills',
+    'financeBankStatements',
+    'financeAssetsLoans',
+    'financeVaultDocs',
+    'financeTasks',
+    'financeFraudAlerts',
+    'employees',
+    'attendance',
+    'payrollRuns',
+    'products',
+    'reportTemplates',
+    'reportArchives',
+    'reportArchiveBlobs',
+    'reportArchiveBlobChunks',
+    'reportSchedules',
+    'reportScheduleRuns',
+    'reportAuditLogs',
+    'auditLogs',
+    'registeredDevices',
+    'deletedRecords',
+    'securityAlerts',
+    'securityIncidents',
+    'systemBackups',
+    'systemRestoreHistory',
+    'phase08_backup_bundles',
+    'phase08_backup_bundle_chunks',
+    'systemSecurity',
+    'systemSecurityConfig',
+    'systemSecurityChunks',
+    'qaTestCases',
+    'qaExecutions',
+    'qaBugs',
+    'qaReconciliations',
+    'qaBackupDrills',
+    'qaUatSessions',
+    'qaReleases',
+    'qaRegistry',
+    'qaRegistryShards',
+    'securityLogs',
+    'auth_audit_logs',
+  ] as const;
+
+  const activeCollections = includeDeferredArchives
+    ? [...allCollectionNames]
+    : allCollectionNames.filter((col) => !ALL_DEFERRED_COLLECTIONS.has(col));
+
+  const loadedByCol = new Map<string, Array<{ id: string; data: Record<string, unknown> }>>();
+  await mapWithConcurrency(activeCollections, concurrency, async (col) => {
+    const docs = await loadCol(col);
+    loadedByCol.set(col, docs);
+  });
 
   if (failedCols.length > 0) {
     throw new FirestorePersistenceError(
@@ -3239,11 +3227,116 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     );
   }
 
+  const getCol = (col: string) => loadedByCol.get(col) ?? [];
+  const departments = getCol('departments');
+  const managerAssignments = getCol('managerServiceAssignments');
+  const staffRequests = getCol('staffServiceRequests');
+  const staffPerms = getCol('staffServicePermissions');
+  const serviceApprovalLogs = getCol('serviceApprovalLogs');
+  const masterSettingsDocs = getCol('masterSettings');
+  const serviceRates = getCol('serviceRates');
+  const branches = getCol('branches');
+  const counters = getCol('counters');
+  const settingsProposals = getCol('settingsProposals');
+  const dailyCashClosings = getCol('dailyCashClosings');
+  const uploadedDocs = getCol('uploadedDocuments');
+  const sequencesDocs = getCol('sequences');
+  const erpCustomers = getCol('erp_customers');
+  const legacyCustomers = getCol('customers');
+  const custTombstones = getCol('erp_customer_tombstones');
+  const serviceCats = getCol('serviceCategories');
+  const serviceSubcats = getCol('serviceSubcategories');
+  const servicesDocs = getCol('services');
+  const deletedServicesDocs = getCol('deleted_services');
+  const applicationsDocs = getCol('applications');
+  const deliveriesDocs = getCol('deliveryRecords');
+  const paymentsDocs = getCol('payments');
+  const refundsDocs = getCol('refunds');
+  const expensesDocs = getCol('expenses');
+  const incomeDocs = getCol('income');
+  const feedbacksDocs = getCol('feedbacks');
+  const notificationsDocs = getCol('notifications');
+  const appointmentsDocs = getCol('appointments');
+  const appSettingsDocs = getCol('settings');
+  const rewardSettingsDocs = getCol('rewardSettings');
+  const rewardCardsDocs = getCol('rewardScratchCards');
+  const rewardRefDocs = getCol('rewardReferralEarnings');
+  const rewardLedgerDocs = getCol('rewardLedger');
+  const rewardAuditDocs = getCol('rewardAuditLogs');
+  const cscCatsDocs = getCol('cscCustomCategories');
+  const cscSvcsDocs = getCol('cscServiceOverrides');
+  const cscRateHistDocs = getCol('cscRateHistory');
+  const pvcSlabsDocs = getCol('pvcSlabs');
+  const pvcRateHistDocs = getCol('pvcRateHistory');
+  const wholesaleDocs = getCol('wholesaleShops');
+  const pvcOrdersDocs = getCol('pvcOrders');
+  const cscOrdersDocs = getCol('cscOrders');
+  const cscGrievancesDocs = getCol('cscGrievances');
+  const cscDocsDocs = getCol('cscDocuments');
+  const annapurnaDocs = getCol('annapurnaCases');
+  const finAcctsDocs = getCol('financeAccounts');
+  const finConfigDocs = getCol('financeConfig');
+  const finConfigChunkDocs = getCol('financeConfigChunks');
+  const finVouchersDocs = getCol('financeVouchers');
+  const finPeriodsDocs = getCol('financePeriods');
+  const pnbCspDocs = getCol('pnbCspLedger');
+  const finSuppliersDocs = getCol('financeSuppliers');
+  const finBillsDocs = getCol('financeSupplierBills');
+  const finBankDocs = getCol('financeBankStatements');
+  const finAssetsLoansDocs = getCol('financeAssetsLoans');
+  const finVaultDocs = getCol('financeVaultDocs');
+  const finTasksDocs = getCol('financeTasks');
+  const finFraudDocs = getCol('financeFraudAlerts');
+  const employeesDocs = getCol('employees');
+  const attendanceDocs = getCol('attendance');
+  const payrollDocs = getCol('payrollRuns');
+  const productsDocs = getCol('products');
+  const repTemplatesDocs = getCol('reportTemplates');
+  const repArchivesDocs = getCol('reportArchives');
+  const repBlobsDocs = getCol('reportArchiveBlobs');
+  const repBlobChunksDocs = getCol('reportArchiveBlobChunks');
+  const repSchedDocs = getCol('reportSchedules');
+  const repRunsDocs = getCol('reportScheduleRuns');
+  const repAuditDocs = getCol('reportAuditLogs');
+  const auditLogsDocs = getCol('auditLogs');
+  const regDevicesDocs = getCol('registeredDevices');
+  const deletedRecordsDocs = getCol('deletedRecords');
+  const secAlertsDocs = getCol('securityAlerts');
+  const secIncidentsDocs = getCol('securityIncidents');
+  const sysBackupsDocs = getCol('systemBackups');
+  const sysRestoreDocs = getCol('systemRestoreHistory');
+  const p8BundlesDocs = getCol('phase08_backup_bundles');
+  const p8BundleChunksDocs = getCol('phase08_backup_bundle_chunks');
+  const sysSecurityDocs = getCol('systemSecurity');
+  const sysSecurityConfigDocs = getCol('systemSecurityConfig');
+  const sysSecurityChunkDocs = getCol('systemSecurityChunks');
+  const qaCasesDocs = getCol('qaTestCases');
+  const qaExecDocs = getCol('qaExecutions');
+  const qaBugsDocs = getCol('qaBugs');
+  const qaReconDocs = getCol('qaReconciliations');
+  const qaDrillDocs = getCol('qaBackupDrills');
+  const qaUatDocs = getCol('qaUatSessions');
+  const qaRelDocs = getCol('qaReleases');
+  const qaRegDocs = getCol('qaRegistry');
+  const qaRegShardDocs = getCol('qaRegistryShards');
+  const securityLogsDocs = getCol('securityLogs');
+  const authAuditLogsDocs = getCol('auth_audit_logs');
+
   for (const [k, h] of stagedHashes.entries()) {
     hashMap.set(k, h);
   }
   for (const [col, ids] of stagedColIds.entries()) {
     colIdMap.set(col, ids);
+  }
+  if (includeDeferredArchives) {
+    deferredCollectionsSkipped.delete(stores);
+    hydratedLazyGroups.set(
+      stores,
+      new Set<LazyHydrationGroup>(['report_blobs', 'backup_bundles', 'qa_registry'])
+    );
+  } else {
+    deferredCollectionsSkipped.set(stores, new Set<string>(ALL_DEFERRED_COLLECTIONS));
+    hydratedLazyGroups.set(stores, new Set<LazyHydrationGroup>());
   }
   const cscCustIds = getCscCustomerIdSet(stores);
   cscCustIds.clear();
@@ -3847,22 +3940,24 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     stores.phase03Store.lastSuccessfulBackupAt = latestP8Success.completedAt;
   }
 
-  // Hydrate Phase 09 QA (sharded bundle + legacy qaRegistryState fallback)
-  const legacyQaReg = qaRegDocs.find((d) => d.id === 'qaRegistryState')?.data;
-  const qaRegManifest = qaRegShardDocs.find((d) => d.id === 'qaRegistryState')?.data;
-  const qaReg = reconstructShardedBundle(legacyQaReg, qaRegManifest, qaRegShardDocs);
-  stores.qaStore.hydrateSnapshot({
-    ...qaReg,
-    ...(qaCasesDocs.length > 0 ? { testCases: qaCasesDocs.map((d) => d.data as never) } : {}),
-    ...(qaExecDocs.length > 0 ? { executions: qaExecDocs.map((d) => d.data as never) } : {}),
-    ...(qaBugsDocs.length > 0 ? { bugs: qaBugsDocs.map((d) => d.data as never) } : {}),
-    ...(qaReconDocs.length > 0
-      ? { financialReconciliations: qaReconDocs.map((d) => d.data as never) }
-      : {}),
-    ...(qaDrillDocs.length > 0 ? { backupDrills: qaDrillDocs.map((d) => d.data as never) } : {}),
-    ...(qaUatDocs.length > 0 ? { uatSessions: qaUatDocs.map((d) => d.data as never) } : {}),
-    ...(qaRelDocs.length > 0 ? { releaseHistory: qaRelDocs.map((d) => d.data as never) } : {}),
-  } as never);
+  // Hydrate Phase 09 QA (skipped cleanly when deferred on cold start)
+  if (includeDeferredArchives) {
+    const legacyQaReg = qaRegDocs.find((d) => d.id === 'qaRegistryState')?.data;
+    const qaRegManifest = qaRegShardDocs.find((d) => d.id === 'qaRegistryState')?.data;
+    const qaReg = reconstructShardedBundle(legacyQaReg, qaRegManifest, qaRegShardDocs);
+    stores.qaStore.hydrateSnapshot({
+      ...qaReg,
+      ...(qaCasesDocs.length > 0 ? { testCases: qaCasesDocs.map((d) => d.data as never) } : {}),
+      ...(qaExecDocs.length > 0 ? { executions: qaExecDocs.map((d) => d.data as never) } : {}),
+      ...(qaBugsDocs.length > 0 ? { bugs: qaBugsDocs.map((d) => d.data as never) } : {}),
+      ...(qaReconDocs.length > 0
+        ? { financialReconciliations: qaReconDocs.map((d) => d.data as never) }
+        : {}),
+      ...(qaDrillDocs.length > 0 ? { backupDrills: qaDrillDocs.map((d) => d.data as never) } : {}),
+      ...(qaUatDocs.length > 0 ? { uatSessions: qaUatDocs.map((d) => d.data as never) } : {}),
+      ...(qaRelDocs.length > 0 ? { releaseHistory: qaRelDocs.map((d) => d.data as never) } : {}),
+    } as never);
+  }
 
   // Report quarantined legacy/malformed customer documents via Phase 08 security alerts & audit trail
   if (quarantineList.length > 0) {
@@ -3914,6 +4009,179 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
   }
 
   return hydratedAny;
+}
+
+export async function hydrateLazyGroupFromFirestore(
+  stores: StoreBundle,
+  group: LazyHydrationGroup,
+  opts?: { maxDocsPerCollection?: number; concurrency?: number }
+): Promise<boolean> {
+  if (isTestRuntimeWithoutEmulator()) return false;
+  await preloadFirebaseAdminModules();
+  if (!isFirebaseAdminActive()) return false;
+  const firestore = getFirebaseAdminFirestore();
+  if (!firestore) return false;
+
+  const doneSet = hydratedLazyGroups.get(stores) ?? new Set<LazyHydrationGroup>();
+  if (doneSet.has(group)) {
+    return true;
+  }
+
+  let groupMap = lazyHydrationInFlight.get(stores);
+  if (!groupMap) {
+    groupMap = new Map<LazyHydrationGroup, Promise<boolean>>();
+    lazyHydrationInFlight.set(stores, groupMap);
+  }
+  const existingPromise = groupMap.get(group);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const runPromise = (async (): Promise<boolean> => {
+    const collections = LAZY_GROUP_COLLECTIONS[group];
+    const hashMap = getHashMap(stores);
+    const colIdMap = getCollectionIdMap(stores);
+    const stagedHashes = new Map<string, string>();
+    const stagedColIds = new Map<string, Set<string>>();
+    const failedCols: Array<{ col: string; message: string }> = [];
+    const loadedByCol = new Map<string, Array<{ id: string; data: Record<string, unknown> }>>();
+    const maxDocs =
+      typeof opts?.maxDocsPerCollection === 'number' &&
+      Number.isFinite(opts.maxDocsPerCollection) &&
+      opts.maxDocsPerCollection > 0
+        ? Math.floor(opts.maxDocsPerCollection)
+        : undefined;
+    const concurrency = Math.max(
+      1,
+      Math.min(8, Number(opts?.concurrency ?? LAZY_HYDRATION_CONCURRENCY))
+    );
+
+    await mapWithConcurrency(collections, concurrency, async (col) => {
+      try {
+        const docs = await readCollectionDocs(firestore, col, maxDocs);
+        loadedByCol.set(col, docs);
+        for (const d of docs) {
+          const cleanId = sanitizeKey(d.id);
+          stagedHashes.set(makeDocKey(col, cleanId), stableHash(stripUndefinedDeep(d.data)));
+          recordCommittedId(stagedColIds, col, cleanId);
+        }
+      } catch (err) {
+        const formatted = formatAdminFirestoreError(col, err);
+        console.error(`[FirestoreRepo LazyHydrate:${group}] ${col}:`, formatted.message);
+        failedCols.push({ col, message: formatted.message });
+      }
+    });
+
+    if (failedCols.length > 0) {
+      throw new FirestorePersistenceError(
+        `On-demand ${group} hydration failed on ${failedCols.length} collection(s) (${failedCols.map((f) => f.col).join(', ')}): ${failedCols[0].message}`,
+        503,
+        'FIRESTORE_LAZY_HYDRATION_FAILED'
+      );
+    }
+
+    for (const [k, h] of stagedHashes.entries()) {
+      hashMap.set(k, h);
+    }
+    for (const [col, ids] of stagedColIds.entries()) {
+      colIdMap.set(col, ids);
+    }
+    const skippedSet = deferredCollectionsSkipped.get(stores);
+    if (skippedSet) {
+      for (const col of collections) skippedSet.delete(col);
+    }
+
+    if (group === 'report_blobs') {
+      const repBlobsDocs = loadedByCol.get('reportArchiveBlobs') ?? [];
+      const repBlobChunksDocs = loadedByCol.get('reportArchiveBlobChunks') ?? [];
+      const repBlobChunkMap = new Map<string, Record<string, unknown>>(
+        repBlobChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
+      );
+      const repBlobMap: Record<string, string> = {
+        ...stores.reportStore.exportSnapshot().encryptedArchiveBlobs,
+      };
+      for (const b of repBlobsDocs) {
+        const fname = String(b.data.storageFileName || b.id);
+        const reconstructed = reconstructChunkedBlobFromDocs({
+          parentCollection: 'reportArchiveBlobs',
+          parentId: fname,
+          manifest: b.data,
+          blobFieldName: 'encryptedBlob',
+          chunkDocsById: repBlobChunkMap,
+        });
+        if (reconstructed) {
+          repBlobMap[fname] = reconstructed;
+        }
+      }
+      if (Object.keys(repBlobMap).length > 0) {
+        stores.reportStore.hydrateSnapshot({
+          encryptedArchiveBlobs: repBlobMap,
+        } as never);
+      }
+    } else if (group === 'backup_bundles') {
+      const p8BundlesDocs = loadedByCol.get('phase08_backup_bundles') ?? [];
+      const p8BundleChunksDocs = loadedByCol.get('phase08_backup_bundle_chunks') ?? [];
+      const p8ChunkMap = new Map<string, Record<string, unknown>>(
+        p8BundleChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
+      );
+      const mergedPayloads = new Map<string, string>(
+        stores.phase08Store.exportSnapshot().encryptedBackupPayloads
+      );
+      for (const d of p8BundlesDocs) {
+        const code = String(d.data.backupCode || d.id);
+        const reconstructed = reconstructChunkedBlobFromDocs({
+          parentCollection: 'phase08_backup_bundles',
+          parentId: code,
+          manifest: d.data,
+          blobFieldName: 'serializedBundle',
+          chunkDocsById: p8ChunkMap,
+        });
+        if (reconstructed) {
+          mergedPayloads.set(code, reconstructed);
+        }
+      }
+      if (mergedPayloads.size > 0) {
+        stores.phase08Store.hydrateSnapshot({
+          encryptedBackupPayloads: Array.from(mergedPayloads.entries()),
+        } as never);
+      }
+    } else if (group === 'qa_registry') {
+      const qaCasesDocs = loadedByCol.get('qaTestCases') ?? [];
+      const qaExecDocs = loadedByCol.get('qaExecutions') ?? [];
+      const qaBugsDocs = loadedByCol.get('qaBugs') ?? [];
+      const qaReconDocs = loadedByCol.get('qaReconciliations') ?? [];
+      const qaDrillDocs = loadedByCol.get('qaBackupDrills') ?? [];
+      const qaUatDocs = loadedByCol.get('qaUatSessions') ?? [];
+      const qaRelDocs = loadedByCol.get('qaReleases') ?? [];
+      const qaRegDocs = loadedByCol.get('qaRegistry') ?? [];
+      const qaRegShardDocs = loadedByCol.get('qaRegistryShards') ?? [];
+      const legacyQaReg = qaRegDocs.find((d) => d.id === 'qaRegistryState')?.data;
+      const qaRegManifest = qaRegShardDocs.find((d) => d.id === 'qaRegistryState')?.data;
+      const qaReg = reconstructShardedBundle(legacyQaReg, qaRegManifest, qaRegShardDocs);
+      stores.qaStore.hydrateSnapshot({
+        ...qaReg,
+        ...(qaCasesDocs.length > 0 ? { testCases: qaCasesDocs.map((d) => d.data as never) } : {}),
+        ...(qaExecDocs.length > 0 ? { executions: qaExecDocs.map((d) => d.data as never) } : {}),
+        ...(qaBugsDocs.length > 0 ? { bugs: qaBugsDocs.map((d) => d.data as never) } : {}),
+        ...(qaReconDocs.length > 0
+          ? { financialReconciliations: qaReconDocs.map((d) => d.data as never) }
+          : {}),
+        ...(qaDrillDocs.length > 0 ? { backupDrills: qaDrillDocs.map((d) => d.data as never) } : {}),
+        ...(qaUatDocs.length > 0 ? { uatSessions: qaUatDocs.map((d) => d.data as never) } : {}),
+        ...(qaRelDocs.length > 0 ? { releaseHistory: qaRelDocs.map((d) => d.data as never) } : {}),
+      } as never);
+    }
+
+    const updatedSet = hydratedLazyGroups.get(stores) ?? new Set<LazyHydrationGroup>();
+    updatedSet.add(group);
+    hydratedLazyGroups.set(stores, updatedSet);
+    return true;
+  })().finally(() => {
+    lazyHydrationInFlight.get(stores)?.delete(group);
+  });
+
+  groupMap.set(group, runPromise);
+  return runPromise;
 }
 
 export interface CapturedDomainSnapshots {

@@ -10,6 +10,7 @@ import { securityRequest } from './securityApi';
 import { subscribeMasterSettingsFromFirestore } from './erpFirestore';
 import { hasVerifiedFirebaseUser } from './firebase';
 import { getActiveCloudUserContext, resolveFirestoreListenerScope } from './firestoreAccess';
+import { hasActiveApiSession } from './realtimeApiSync';
 
 export const DEFAULT_COMPANY_PROFILE: CompanyProfileSettings = {
   companyName: BRAND.name,
@@ -219,7 +220,7 @@ export function useCompanyBranding(
     }
 
     let unsub = () => {};
-    if (hasVerifiedFirebaseUser() && canReadSettings) {
+    if ((hasVerifiedFirebaseUser() || hasActiveApiSession()) && canReadSettings) {
       unsub = subscribeMasterSettingsFromFirestore(
         (overview) => {
           if (!active || !overview) return;

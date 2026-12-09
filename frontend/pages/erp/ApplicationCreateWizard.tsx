@@ -574,12 +574,15 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
       );
   }, [onShowToast]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     const accessOpts = {
       role: currentUser.role,
       status: currentUser.status,
-      uid: cloudSync.userUid,
+      uid: activeSessionUid,
     };
     const unsubCust = subscribeCustomersFromFirestore(
       (docs) => {
@@ -611,7 +614,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
       unsubCust();
       unsubSvc();
     };
-  }, [cloudSync.userUid, currentUser.role, currentUser.status]);
+  }, [activeSessionUid, currentUser.role, currentUser.status]);
 
   // Keep non-manually-edited service rows automatically populated with the latest configured catalog rate
   useEffect(() => {

@@ -35,8 +35,49 @@ export const API_SYNC_TOPICS = {
   users: 'mun:users-changed',
 } as const;
 
+interface ServerApiSessionState {
+  authenticated: boolean;
+  userId: string | null;
+  role: string | null;
+}
+
+let activeServerApiSession: ServerApiSessionState = {
+  authenticated: false,
+  userId: null,
+  role: null,
+};
+
+export function setActiveServerApiSession(next: {
+  authenticated: boolean;
+  userId?: string | null;
+  role?: string | null;
+}): void {
+  const wasAuthenticated = activeServerApiSession.authenticated;
+  const prevUserId = activeServerApiSession.userId;
+  activeServerApiSession = {
+    authenticated: Boolean(next.authenticated),
+    userId: next.authenticated ? next.userId ?? null : null,
+    role: next.authenticated ? next.role ?? null : null,
+  };
+  if (!activeServerApiSession.authenticated) {
+    sseConsecutiveErrors = 0;
+    sseReconnectAttempts = 0;
+    closeSharedEventSource();
+  } else if (
+    sseSubscribers.size > 0 &&
+    (!wasAuthenticated || prevUserId !== activeServerApiSession.userId)
+  ) {
+    ensureSharedEventSource();
+  }
+}
+
+export function getActiveServerApiSession(): ServerApiSessionState {
+  return { ...activeServerApiSession };
+}
+
 export function hasActiveApiSession(): boolean {
   if (getAuthToken()) return true;
+  if (activeServerApiSession.authenticated) return true;
   const fbUser = auth?.currentUser ?? null;
   return Boolean(fbUser && !fbUser.isAnonymous);
 }
@@ -103,11 +144,22 @@ function unbindSubscriberFromSource(source: EventSource, sub: SseSubscriber): vo
   source.removeEventListener('runtime_updated', sub.handler);
 }
 
+if (typeof window !== 'undefined' && !authExpiredListenerBound) {
+  authExpiredListenerBound = true;
+  window.addEventListener('mun:auth-expired', () => {
+    activeServerApiSession = { authenticated: false, userId: null, role: null };
+    sseConsecutiveErrors = 0;
+    sseReconnectAttempts = 0;
+    closeSharedEventSource();
+  });
+}
+
 function ensureSharedEventSource(): void {
   if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
   if (!authExpiredListenerBound) {
     authExpiredListenerBound = true;
     window.addEventListener('mun:auth-expired', () => {
+      activeServerApiSession = { authenticated: false, userId: null, role: null };
       sseConsecutiveErrors = 0;
       sseReconnectAttempts = 0;
       closeSharedEventSource();
@@ -122,7 +174,11 @@ function ensureSharedEventSource(): void {
     closeSharedEventSource();
     return;
   }
-  const sessionKey = getAuthToken() || 'cookie-session';
+  const sessionKey =
+    getAuthToken() ||
+    (activeServerApiSession.authenticated
+      ? `cookie-session:${activeServerApiSession.userId || 'active'}`
+      : 'cookie-session');
   if (
     sharedEventSource &&
     sharedEventSource.readyState !== EventSource.CLOSED &&
@@ -185,7 +241,11 @@ function retainSseConnection(
     handler: () => onSignal(),
   };
   sseSubscribers.add(sub);
-  const sessionKey = getAuthToken() || 'cookie-session';
+  const sessionKey =
+    getAuthToken() ||
+    (activeServerApiSession.authenticated
+      ? `cookie-session:${activeServerApiSession.userId || 'active'}`
+      : 'cookie-session');
   if (
     sharedEventSource &&
     sharedEventSource.readyState !== EventSource.CLOSED &&

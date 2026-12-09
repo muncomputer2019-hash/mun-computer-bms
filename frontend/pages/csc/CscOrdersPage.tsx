@@ -160,8 +160,11 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
     loadData();
   }, [loadData]);
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     const unsubOrders = subscribeCscOrdersFromFirestore((items) => setCloudOrders(items));
     const unsubCatalog = subscribeCscOverridesFromFirestore(
       () => {},
@@ -180,7 +183,7 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
       unsubCatalog();
       unsubDocs();
     };
-  }, [cloudSync.userUid]);
+  }, [activeSessionUid]);
 
   useEffect(() => {
     if (!selectedOrder) return;

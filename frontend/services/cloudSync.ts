@@ -22,7 +22,11 @@ import {
   clearActiveCloudUserContext,
   setActiveCloudUserContext,
 } from './firestoreAccess';
-import { API_SYNC_TOPICS, emitApiSyncTopic } from './realtimeApiSync';
+import {
+  API_SYNC_TOPICS,
+  emitApiSyncTopic,
+  setActiveServerApiSession,
+} from './realtimeApiSync';
 
 export type CloudSyncStatus =
   | 'disabled'
@@ -56,6 +60,7 @@ export interface CloudSyncSnapshot {
   status: CloudSyncStatus;
   user: User | null;
   userUid: string | null;
+  sessionUserId: string | null;
   userEmail: string | null;
   lastSyncedAt: string | null;
   lastCloudSkipReason: CloudWriteSkipReason | null;
@@ -144,6 +149,7 @@ let snapshot: CloudSyncSnapshot = {
   status: !initialOnline ? 'offline' : initialFbUser ? 'connected' : 'connecting',
   user: initialFbUser,
   userUid: initialFbUser ? initialFbUser.uid : null,
+  sessionUserId: null,
   userEmail: initialFbUser ? initialFbUser.email ?? null : null,
   lastSyncedAt: null,
   lastCloudSkipReason: null,
@@ -256,9 +262,9 @@ function resolveAuthMode(
   configured: boolean,
   online: boolean,
   firebaseUser: User | null,
-  hasError?: boolean
+  hasError?: boolean,
+  appAuth?: boolean
 ): CloudAuthMode {
-  if (!configured) return 'disabled';
   if (!online) return 'offline';
   if (hasError) return 'error';
   if (firebaseUser && !firebaseUser.isAnonymous) {
@@ -267,6 +273,10 @@ function resolveAuthMode(
     }
     return 'unverified';
   }
+  if (appAuth) {
+    return 'verified';
+  }
+  if (!configured) return 'disabled';
   return 'unauthenticated';
 }
 
@@ -299,6 +309,19 @@ export function subscribeCloudSync(listener: () => void): () => void {
 
 export function useCloudSync(): CloudSyncSnapshot {
   return useSyncExternalStore(subscribeCloudSync, getCloudSyncSnapshot, getCloudSyncSnapshot);
+}
+
+export function resolveCloudSessionUid(
+  cloudSyncSnapshot: Pick<CloudSyncSnapshot, 'sessionUserId' | 'userUid'>,
+  currentUser?: Pick<UserProfile, 'userId' | 'firebaseUid'> | null
+): string | null {
+  return (
+    cloudSyncSnapshot.sessionUserId ||
+    cloudSyncSnapshot.userUid ||
+    currentUser?.firebaseUid ||
+    currentUser?.userId ||
+    null
+  );
 }
 
 export function markCloudSyncActivity(active: boolean): void {
@@ -500,31 +523,43 @@ export function initCloudSyncMonitor(appUser?: UserProfile | null): () => void {
     currentAppUser = appUser;
     const activeFbUser = auth?.currentUser ?? snapshot.user;
     if (appUser) {
+      const effectiveUid = activeFbUser?.uid || appUser.firebaseUid || appUser.userId;
+      setActiveServerApiSession({
+        authenticated: true,
+        userId: appUser.userId,
+        role: appUser.role,
+      });
       setActiveCloudUserContext({
         role: appUser.role,
         status: appUser.status,
-        uid: activeFbUser?.uid || appUser.firebaseUid || null,
+        uid: effectiveUid,
         userId: appUser.userId,
       });
       updateSnapshot({
         appAuthenticated: true,
         isAnonymous: Boolean(activeFbUser?.isAnonymous),
-        emailVerified: Boolean(activeFbUser?.emailVerified),
-        userUid: activeFbUser ? activeFbUser.uid : snapshot.userUid,
-        authMode: resolveAuthMode(snapshot.configured, snapshot.online, activeFbUser),
+        emailVerified: Boolean(activeFbUser ? activeFbUser.emailVerified : true),
+        userUid: effectiveUid,
+        sessionUserId: appUser.userId,
+        userEmail: activeFbUser?.email ?? appUser.email ?? null,
+        authMode: resolveAuthMode(snapshot.configured, snapshot.online, activeFbUser, false, true),
         status: resolveAutoStatus(snapshot.online, snapshot.activeWrites, true, activeFbUser),
-        lastSyncedAt: activeFbUser ? snapshot.lastSyncedAt || new Date().toISOString() : snapshot.lastSyncedAt,
+        lastSyncedAt: snapshot.lastSyncedAt || new Date().toISOString(),
         errorMessage: resolveDisconnectedMessage(true, activeFbUser),
       });
       if (hasVerifiedFirebaseUser(activeFbUser) && !activeFbUser.isAnonymous) {
         void ensureFirestoreUserProfile(activeFbUser, appUser);
       }
     } else {
+      setActiveServerApiSession({ authenticated: false });
       clearActiveCloudUserContext();
       updateSnapshot({
         appAuthenticated: false,
         emailVerified: Boolean(activeFbUser?.emailVerified),
-        userUid: activeFbUser ? activeFbUser.uid : snapshot.userUid,
+        userUid: activeFbUser ? activeFbUser.uid : null,
+        sessionUserId: null,
+        userEmail: activeFbUser ? activeFbUser.email ?? null : null,
+        authMode: resolveAuthMode(snapshot.configured, snapshot.online, activeFbUser, false, false),
         status: resolveAutoStatus(snapshot.online, snapshot.activeWrites, false, activeFbUser),
         errorMessage: null,
       });
@@ -538,11 +573,16 @@ export function initCloudSyncMonitor(appUser?: UserProfile | null): () => void {
 
   if (!isFirebaseConfigured() || !auth) {
     authResolved = true;
+    const hasSession = Boolean(currentAppUser);
     updateSnapshot({
       configured: false,
-      authMode: 'disabled',
-      status: 'disabled',
-      errorMessage: firebaseInitError || 'Firebase client SDK is not configured.',
+      authMode: resolveAuthMode(false, snapshot.online, null, false, hasSession),
+      status: hasSession
+        ? resolveAutoStatus(snapshot.online, snapshot.activeWrites, true, null)
+        : 'disabled',
+      errorMessage: hasSession
+        ? null
+        : firebaseInitError || 'Firebase client SDK is not configured.',
     });
     return () => {};
   }
@@ -551,13 +591,17 @@ export function initCloudSyncMonitor(appUser?: UserProfile | null): () => void {
 
   const handleOnline = () => {
     const activeFbUser = auth?.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser : snapshot.user;
+    const hasSession = Boolean(currentAppUser);
     updateSnapshot({
       online: true,
-      authMode: resolveAuthMode(snapshot.configured, true, activeFbUser),
-      status: resolveAutoStatus(true, snapshot.activeWrites, Boolean(currentAppUser), activeFbUser),
-      errorMessage: resolveDisconnectedMessage(Boolean(currentAppUser), activeFbUser),
+      authMode: resolveAuthMode(snapshot.configured, true, activeFbUser, false, hasSession),
+      status: resolveAutoStatus(true, snapshot.activeWrites, hasSession, activeFbUser),
+      errorMessage: resolveDisconnectedMessage(hasSession, activeFbUser),
     });
     if (!activeFbUser) {
+      if (hasSession && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('mun:cloud-reconnected'));
+      }
       return;
     }
     void testConnection().then((res) => {
@@ -606,21 +650,38 @@ export function initCloudSyncMonitor(appUser?: UserProfile | null): () => void {
 
     if (!user) {
       profileEnsuredForUid = null;
-      clearActiveCloudUserContext();
-      moduleStates.clear();
-      notifyModules();
-      if (hadUser && typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('mun:auth-lost'));
+      const appSessUser = currentAppUser;
+      if (!appSessUser) {
+        clearActiveCloudUserContext();
+        moduleStates.clear();
+        notifyModules();
+        if (hadUser && typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('mun:auth-lost'));
+        }
+      }
+      const fallbackUid = appSessUser ? (appSessUser.firebaseUid || appSessUser.userId) : null;
+      if (appSessUser) {
+        setActiveCloudUserContext({
+          role: appSessUser.role,
+          status: appSessUser.status,
+          uid: fallbackUid,
+          userId: appSessUser.userId,
+        });
       }
       updateSnapshot({
         user: null,
         isAnonymous: false,
-        emailVerified: false,
-        userUid: null,
-        userEmail: null,
-        authMode: resolveAuthMode(snapshot.configured, snapshot.online, null),
-        status: snapshot.online ? 'connecting' : 'offline',
-        errorMessage: resolveDisconnectedMessage(Boolean(currentAppUser), null),
+        emailVerified: Boolean(appSessUser),
+        userUid: fallbackUid,
+        sessionUserId: appSessUser ? appSessUser.userId : null,
+        userEmail: appSessUser?.email ?? null,
+        authMode: resolveAuthMode(snapshot.configured, snapshot.online, null, false, Boolean(appSessUser)),
+        status: appSessUser
+          ? resolveAutoStatus(snapshot.online, snapshot.activeWrites, true, null)
+          : snapshot.online
+            ? 'connecting'
+            : 'offline',
+        errorMessage: appSessUser ? null : resolveDisconnectedMessage(false, null),
       });
       return;
     }
@@ -630,8 +691,9 @@ export function initCloudSyncMonitor(appUser?: UserProfile | null): () => void {
       isAnonymous: false,
       emailVerified: Boolean(user.emailVerified),
       userUid: user.uid,
+      sessionUserId: currentAppUser?.userId ?? snapshot.sessionUserId,
       userEmail: user.email ?? null,
-      authMode: resolveAuthMode(snapshot.configured, snapshot.online, user),
+      authMode: resolveAuthMode(snapshot.configured, snapshot.online, user, false, Boolean(currentAppUser)),
       status: snapshot.online ? 'connecting' : 'offline',
       lastCloudSkipReason: null,
       errorMessage: null,
@@ -719,15 +781,22 @@ export async function connectCloudDatabaseInteractive(
     return readyUser;
   }
 
+  const appSessUser = currentAppUser;
+  const fallbackUid = appSessUser ? (appSessUser.firebaseUid || appSessUser.userId) : null;
   updateSnapshot({
     user: null,
     isAnonymous: false,
-    emailVerified: false,
-    userUid: null,
-    userEmail: null,
-    authMode: 'unauthenticated',
-    status: 'connecting',
-    lastCloudSkipReason: 'not-signed-in',
+    emailVerified: Boolean(appSessUser),
+    userUid: fallbackUid,
+    sessionUserId: appSessUser ? appSessUser.userId : null,
+    userEmail: appSessUser?.email ?? null,
+    authMode: appSessUser ? (snapshot.online ? 'verified' : 'offline') : 'unauthenticated',
+    status: appSessUser
+      ? resolveAutoStatus(snapshot.online, snapshot.activeWrites, true, null)
+      : snapshot.online
+        ? 'connecting'
+        : 'offline',
+    lastCloudSkipReason: appSessUser ? null : 'not-signed-in',
     errorMessage: null,
   });
   return null;

@@ -62,6 +62,9 @@ export const ProductsInventoryPage: React.FC<ProductsInventoryPageProps> = ({
 
   const cloudSync = useCloudSync();
 
+  const activeSessionUid =
+    cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;
+
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
@@ -73,20 +76,18 @@ export const ProductsInventoryPage: React.FC<ProductsInventoryPageProps> = ({
         setPurchaseForm((p) => ({ ...p, sku: res.data.products[0].sku }));
       }
     } catch (err) {
-      if (!cloudSync.userUid) {
-        onShowToast('error', 'Failed to load Inventory', extractFriendlyErrorMessage(err));
-      }
+      onShowToast('error', 'Failed to load Inventory', extractFriendlyErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [cloudSync.userUid, onShowToast, posForm.sku]);
+  }, [onShowToast, posForm.sku]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
   useEffect(() => {
-    if (!cloudSync.userUid) return;
+    if (!activeSessionUid) return;
     const unsub = subscribeProductsFromFirestore(
       (docs) => {
         setCloudItems(docs);
@@ -101,11 +102,11 @@ export const ProductsInventoryPage: React.FC<ProductsInventoryPageProps> = ({
       {
         role: currentUser.role,
         status: currentUser.status,
-        uid: cloudSync.userUid,
+        uid: activeSessionUid,
       }
     );
     return () => unsub();
-  }, [cloudSync.userUid, currentUser.role, currentUser.status, onShowToast]);
+  }, [activeSessionUid, currentUser.role, currentUser.status, onShowToast]);
 
   const items = useMemo(() => {
     const map = new Map<string, any>();
