@@ -23,8 +23,15 @@ import {
 import {
   assertRequiredAdminFirestoreWrite,
   FirestorePersistenceError,
+  isFirebaseStorageInitialized,
   syncUserRecordToFirebase,
+  uploadBufferToFirebaseStorage,
 } from './firebaseAdminDb.js';
+import {
+  buildPrivateStorageFileUrl,
+  detectDocumentOrImageMimeFromBytes,
+  MAX_DOCUMENT_STORAGE_BYTES,
+} from '../shared/photoPolicy.js';
 import { validateStrongPassword } from '../shared/passwordPolicy.js';
 import { commitRecordRevision, executeIdempotentMutation, withOperationLock } from './firestoreRepo.js';
 import { getClientIp } from './clientIp.js';
@@ -1323,7 +1330,7 @@ export function registerCscRoutes(
     return ok(res, list);
   });
 
-  app.post('/api/csc/documents', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/csc/documents', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const rawBody = req.body ?? {};
     const requestedCustomerId = typeof rawBody.customerId === 'string' ? rawBody.customerId.trim() : '';
@@ -1368,18 +1375,79 @@ export function registerCscRoutes(
     }
 
     const rawBase64 = String(rawBody.contentBase64 ?? '').replace(/^data:[^;]+;base64,/, '').trim();
+    const docBody = { ...rawBody } as Record<string, unknown>;
+    delete docBody.contentBase64;
     if (rawBase64.length > 0) {
-      return res.status(503).json({
-        success: false,
-        message:
-          'Binary or Base64 uploads are disabled because Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Record file metadata only.',
-        data: { code: 'STORAGE_NOT_ENABLED' },
-        meta: { timestamp: new Date().toISOString() },
-      });
+      if (!isFirebaseStorageInitialized()) {
+        return res.status(503).json({
+          success: false,
+          message:
+            'Binary or Base64 uploads are disabled because Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Record file metadata only.',
+          data: { code: 'STORAGE_NOT_ENABLED' },
+          meta: { timestamp: new Date().toISOString() },
+        });
+      }
+      const buffer = Buffer.from(rawBase64, 'base64');
+      if (buffer.length <= 0 || buffer.length > MAX_DOCUMENT_STORAGE_BYTES) {
+        return fail(res, 'Document size must be between 1 byte and 10 MB.', 422);
+      }
+      const safeName =
+        String(rawBody.docName || rawBody.fileName || 'document.pdf')
+          .replace(/[^a-zA-Z0-9._-]+/g, '_')
+          .slice(0, 80) || 'document.pdf';
+      const declaredMime = String(rawBody.mimeType || rawBody.contentType || 'application/pdf').toLowerCase();
+      const detectedMime = detectDocumentOrImageMimeFromBytes(buffer);
+      const allowedSpreadsheetMimes = new Set([
+        'text/csv',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      ]);
+      const resolvedMime =
+        detectedMime || (allowedSpreadsheetMimes.has(declaredMime) ? declaredMime : '');
+      if (!resolvedMime) {
+        return fail(res, 'Unsupported or invalid document binary signature.', 422);
+      }
+      const ownerFolder = requestedCustomerId
+        ? requestedCustomerId.replace(/[^a-zA-Z0-9_-]/g, '')
+        : 'general';
+      const targetPath = `documents/csc/${ownerFolder}/${Date.now()}_${safeName}`;
+      try {
+        const uploaded = await uploadBufferToFirebaseStorage({
+          storagePath: targetPath,
+          buffer,
+          contentType: resolvedMime,
+          originalName: safeName,
+          uploadedByUserId: actor.userId,
+          customMetadata: {
+            customerId: requestedCustomerId || '',
+          },
+        });
+        docBody.storagePath = uploaded.storagePath;
+        docBody.storageUrl = buildPrivateStorageFileUrl(uploaded.storagePath);
+        docBody.fileSizeBytes = uploaded.fileSizeBytes;
+        docBody.mimeType = uploaded.contentType;
+      } catch (storageErr) {
+        const code =
+          storageErr && typeof storageErr === 'object' && 'code' in storageErr
+            ? String((storageErr as { code?: unknown }).code || 'STORAGE_UNAVAILABLE')
+            : 'STORAGE_UNAVAILABLE';
+        const statusCode =
+          storageErr && typeof storageErr === 'object' && 'statusCode' in storageErr
+            ? Number((storageErr as { statusCode?: unknown }).statusCode || 503)
+            : 503;
+        return res.status(statusCode).json({
+          success: false,
+          message: storageErr instanceof Error ? storageErr.message : 'Firebase Storage upload unavailable.',
+          data: { code },
+          meta: { timestamp: new Date().toISOString() },
+        });
+      }
     }
     try {
-      const doc = cscStore.uploadDocument(rawBody, actor.userId);
-      return ok(res, doc, 'Document metadata recorded.', 201);
+      const doc = cscStore.uploadDocument(
+        docBody as Parameters<typeof cscStore.uploadDocument>[0],
+        actor.userId
+      );
+      return ok(res, doc, 'Document uploaded & metadata recorded.', 201);
     } catch (err) {
       return fail(res, err instanceof Error ? err.message : 'Document metadata save failed.', 422);
     }

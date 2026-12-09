@@ -26,11 +26,20 @@ import {
 } from './erpStore.js';
 import { AuthChallenge, OtpChallenge, SecurityLogRecord, ServerSession, ServerUser } from './types.js';
 import { redactSensitiveErrorText } from './captchaCrypto.js';
+import {
+  ALLOWED_STORAGE_ROOTS,
+  buildPrivateStorageFileUrl,
+  isSafeCustomerPhotoUrl,
+  isSafeStorageRelativePath,
+  TARGET_FIREBASE_STORAGE_BUCKET,
+} from '../shared/photoPolicy.js';
 
-export const ENABLE_FIREBASE_STORAGE = false;
+export { TARGET_FIREBASE_STORAGE_BUCKET };
+export let ENABLE_FIREBASE_STORAGE = false;
 
 type FirebaseAppModule = typeof import('firebase-admin/app');
 type FirebaseFirestoreModule = typeof import('firebase-admin/firestore');
+type FirebaseStorageModule = typeof import('firebase-admin/storage');
 type GoogleAuthLibraryModule = typeof import('google-auth-library');
 
 export const SINGLE_DESIGNATED_ADMIN_EMAIL = 'sarminakhatun482@gmail.com';
@@ -54,7 +63,44 @@ export class FirestorePersistenceError extends Error {
   }
 }
 
+export interface FirebaseStorageFileLike {
+  name: string;
+  save(
+    data: Buffer | Uint8Array | string,
+    options?: {
+      contentType?: string;
+      resumable?: boolean;
+      metadata?: Record<string, unknown>;
+    }
+  ): Promise<void>;
+  download(): Promise<[Buffer]>;
+  exists(): Promise<[boolean]>;
+  getMetadata(): Promise<[Record<string, unknown>]>;
+  delete(options?: { ignoreNotFound?: boolean }): Promise<unknown>;
+}
+
+export interface FirebaseStorageBucketLike {
+  name: string;
+  exists(): Promise<[boolean]>;
+  file(objectPath: string): FirebaseStorageFileLike;
+  getFiles?(options?: {
+    prefix?: string;
+    autoPaginate?: boolean;
+  }): Promise<[Array<{ name: string; metadata?: Record<string, unknown> }>]>;
+}
+
+export interface FirebaseStorageTestAdapter {
+  bucket(name?: string): FirebaseStorageBucketLike;
+}
+
 let testFirestoreAdapter: Firestore | null = null;
+let testStorageAdapter: FirebaseStorageTestAdapter | null = null;
+let lastStorageVerifyCache: {
+  bucketName: string;
+  verified: boolean;
+  error: string | null;
+  checkedAt: number;
+} | null = null;
 
 export function setFirestoreTestAdapter(adapter: Firestore | null): void {
   testFirestoreAdapter = adapter;
@@ -62,6 +108,28 @@ export function setFirestoreTestAdapter(adapter: Firestore | null): void {
 
 export function getFirestoreTestAdapter(): Firestore | null {
   return testFirestoreAdapter;
+}
+
+export function setStorageTestAdapter(adapter: FirebaseStorageTestAdapter | null): void {
+  testStorageAdapter = adapter;
+  lastStorageVerifyCache = null;
+  ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(adapter || storageInstance);
+}
+
+export function getStorageTestAdapter(): FirebaseStorageTestAdapter | null {
+  return testStorageAdapter;
+}
+
+export function resetFirebaseStorageHealthCache(): void {
+  lastStorageVerifyCache = null;
+}
+
+export function isBackendStoragePolicyEnabled(): boolean {
+  const raw = (process.env.ENABLE_FIREBASE_STORAGE || '').trim().toLowerCase();
+  if (raw === 'false' || raw === '0' || raw === 'off') {
+    return false;
+  }
+  return true;
 }
 
 export function isTestRuntimeWithoutEmulator(): boolean {
@@ -77,6 +145,7 @@ export function isTestRuntimeWithoutEmulator(): boolean {
 const preloadedRuntimeModules: {
   app?: FirebaseAppModule;
   firestore?: FirebaseFirestoreModule;
+  storage?: FirebaseStorageModule;
   googleAuth?: GoogleAuthLibraryModule;
 } = {};
 
@@ -95,6 +164,11 @@ export async function preloadFirebaseAdminModules(): Promise<void> {
       import('firebase-admin/firestore')
         .then((mod) => {
           preloadedRuntimeModules.firestore = mod;
+        })
+        .catch(() => {}),
+      import('firebase-admin/storage')
+        .then((mod) => {
+          preloadedRuntimeModules.storage = mod;
         })
         .catch(() => {}),
       import('google-auth-library')
@@ -124,6 +198,9 @@ function loadRuntimeModule<T>(specifier: string): T {
   }
   if (specifier === 'firebase-admin/firestore' && preloadedRuntimeModules.firestore) {
     return preloadedRuntimeModules.firestore as unknown as T;
+  }
+  if (specifier === 'firebase-admin/storage' && preloadedRuntimeModules.storage) {
+    return preloadedRuntimeModules.storage as unknown as T;
   }
   if (specifier === 'google-auth-library' && preloadedRuntimeModules.googleAuth) {
     return preloadedRuntimeModules.googleAuth as unknown as T;
@@ -209,10 +286,13 @@ function resolveDefaultStorageBucket(serviceProjectId?: string): string {
   if (envBucket) return envBucket;
   const parsed = readValidAppletConfig();
   const pid = (serviceProjectId || resolveDefaultProjectId()).trim();
+  if (pid === 'appmuncomputerorg') {
+    return TARGET_FIREBASE_STORAGE_BUCKET;
+  }
   if (parsed.projectId && pid === parsed.projectId && parsed.storageBucket) {
     return parsed.storageBucket;
   }
-  return pid ? `${pid}.firebasestorage.app` : '';
+  return pid ? `${pid}.firebasestorage.app` : TARGET_FIREBASE_STORAGE_BUCKET;
 }
 
 let initialized = false;
@@ -470,14 +550,16 @@ export function ensureFirebaseAdminInitialized(): {
   storage: Storage | null;
 } {
   if (testFirestoreAdapter) {
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter || storageInstance);
     return {
       enabled: true,
       app: adminAppInstance,
       firestore: testFirestoreAdapter,
-      storage: null,
+      storage: (testStorageAdapter as unknown as Storage) ?? storageInstance,
     };
   }
   if (initAttempted) {
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter || storageInstance);
     return {
       enabled: initialized,
       app: adminAppInstance,
@@ -511,6 +593,8 @@ export function ensureFirebaseAdminInitialized(): {
     resolvedDbId = resolveFirestoreDatabaseId(resolvedProjectId) || '(default)';
     lastInitError = alignmentCheck.error || 'Mismatched Firebase Admin project configuration.';
     initialized = false;
+    storageInstance = null;
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter);
     return { enabled: false, app: null, firestore: null, storage: null };
   }
 
@@ -523,12 +607,15 @@ export function ensureFirebaseAdminInitialized(): {
 
   if (!serviceAccount && !useAdc) {
     resolvedAuthMode = 'unconfigured';
+    storageInstance = null;
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter);
     return { enabled: false, app: null, firestore: null, storage: null };
   }
 
   try {
     const fbApp = loadRuntimeModule<typeof import('firebase-admin/app')>('firebase-admin/app');
     const fbFirestore = loadRuntimeModule<typeof import('firebase-admin/firestore')>('firebase-admin/firestore');
+    const fbStorage = loadRuntimeModule<typeof import('firebase-admin/storage')>('firebase-admin/storage');
 
     const existingApps = fbApp.getApps();
     const defaultApp = existingApps.find((a) => a.name === '[DEFAULT]');
@@ -538,12 +625,14 @@ export function ensureFirebaseAdminInitialized(): {
       adminAppInstance = fbApp.initializeApp({
         credential: fbApp.cert(serviceAccount),
         ...(candidateProjectId ? { projectId: candidateProjectId } : {}),
+        ...(resolvedStorageBucket ? { storageBucket: resolvedStorageBucket } : {}),
       });
     } else {
       resolvedAuthMode = 'application_default';
       adminAppInstance = fbApp.initializeApp({
         credential: fbApp.applicationDefault(),
         ...(candidateProjectId ? { projectId: candidateProjectId } : {}),
+        ...(resolvedStorageBucket ? { storageBucket: resolvedStorageBucket } : {}),
       });
     }
 
@@ -558,14 +647,20 @@ export function ensureFirebaseAdminInitialized(): {
         // Ignore if Firestore settings were already frozen on an existing default instance
       }
     }
-    // Firebase Storage remains explicitly disabled (ENABLE_FIREBASE_STORAGE = false)
-    storageInstance = null;
+    if (isBackendStoragePolicyEnabled() && resolvedStorageBucket) {
+      storageInstance = fbStorage.getStorage(adminAppInstance);
+    } else {
+      storageInstance = null;
+    }
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter || storageInstance);
     initialized = true;
     lastInitError = null;
   } catch (err) {
     lastInitError = redactSensitiveErrorText(err);
     console.warn('Firebase Admin initialization warning:', lastInitError);
     initialized = false;
+    storageInstance = null;
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter);
   }
 
   return {
@@ -705,8 +800,15 @@ export function getFirebaseAdminFirestore(): Firestore | null {
 }
 
 export function getFirebaseAdminStorage(): Storage | null {
-  if (!ENABLE_FIREBASE_STORAGE) return null;
+  if (!isBackendStoragePolicyEnabled()) return null;
+  if (testStorageAdapter) return testStorageAdapter as unknown as Storage;
   return ensureFirebaseAdminInitialized().storage;
+}
+
+export function isFirebaseStorageInitialized(): boolean {
+  if (!isBackendStoragePolicyEnabled()) return false;
+  if (testStorageAdapter) return true;
+  return Boolean(ensureFirebaseAdminInitialized().storage);
 }
 
 const TOKEN_VERIFIER_APP_NAME = 'mun-firebase-idtoken-verifier';
@@ -858,9 +960,326 @@ export async function fetchFirestoreUserDocWithIdToken(
   }
 }
 
-export function getFirebaseAdminBucket(_bucketName?: string) {
-  if (!ENABLE_FIREBASE_STORAGE) return null;
-  return null;
+export function getFirebaseAdminBucket(bucketName?: string): FirebaseStorageBucketLike | null {
+  if (!isBackendStoragePolicyEnabled()) return null;
+  if (testStorageAdapter) {
+    const cleanTarget = (bucketName || TARGET_FIREBASE_STORAGE_BUCKET).replace(/^gs:\/\//i, '').trim();
+    return testStorageAdapter.bucket(cleanTarget);
+  }
+  const init = ensureFirebaseAdminInitialized();
+  if (!init.enabled || !init.storage) return null;
+  const target = (bucketName || resolvedStorageBucket || TARGET_FIREBASE_STORAGE_BUCKET)
+    .replace(/^gs:\/\//i, '')
+    .trim();
+  if (!target) return null;
+  return init.storage.bucket(target) as unknown as FirebaseStorageBucketLike;
+}
+
+const STORAGE_VERIFY_CACHE_TTL_MS = 30_000;
+
+export async function verifyFirebaseStorageBucket(
+  forceRefresh = false
+): Promise<{ verified: boolean; bucketName: string; error: string | null }> {
+  const configuredBucket = resolvedStorageBucket || resolveDefaultStorageBucket();
+  const targetBucket = configuredBucket || TARGET_FIREBASE_STORAGE_BUCKET;
+
+  if (!isBackendStoragePolicyEnabled()) {
+    return {
+      verified: false,
+      bucketName: targetBucket,
+      error: 'Firebase Storage is disabled by server configuration (ENABLE_FIREBASE_STORAGE=false).',
+    };
+  }
+
+  if (testStorageAdapter) {
+    try {
+      const b = testStorageAdapter.bucket(targetBucket);
+      const [exists] = await b.exists();
+      if (!exists) {
+        return {
+          verified: false,
+          bucketName: b.name || targetBucket,
+          error: `Firebase Storage bucket "${b.name || targetBucket}" does not exist or is unavailable.`,
+        };
+      }
+      return {
+        verified: true,
+        bucketName: b.name || targetBucket,
+        error: null,
+      };
+    } catch (err) {
+      return {
+        verified: false,
+        bucketName: targetBucket,
+        error: redactSensitiveErrorText(err) || 'Firebase Storage bucket check failed.',
+      };
+    }
+  }
+
+  await preloadFirebaseAdminModules();
+  const init = ensureFirebaseAdminInitialized();
+  if (!init.enabled || !init.storage) {
+    return {
+      verified: false,
+      bucketName: targetBucket,
+      error:
+        lastInitError ||
+        'Firebase Admin Storage SDK is not initialized on this runtime (missing credentials/ADC).',
+    };
+  }
+
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    lastStorageVerifyCache &&
+    lastStorageVerifyCache.bucketName === targetBucket &&
+    now - lastStorageVerifyCache.checkedAt < STORAGE_VERIFY_CACHE_TTL_MS
+  ) {
+    return {
+      verified: lastStorageVerifyCache.verified,
+      bucketName: targetBucket,
+      error: lastStorageVerifyCache.error,
+    };
+  }
+
+  try {
+    const bucket = init.storage.bucket(targetBucket);
+    const [exists] = await Promise.race([
+      bucket.exists(),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Firebase Storage bucket probe timed out after 5000ms.')), 5000)
+      ),
+    ]);
+    const result = {
+      verified: Boolean(exists),
+      bucketName: targetBucket,
+      error: exists ? null : `Firebase Storage bucket "${targetBucket}" was not found.`,
+      checkedAt: Date.now(),
+    };
+    lastStorageVerifyCache = result;
+    return { verified: result.verified, bucketName: result.bucketName, error: result.error };
+  } catch (err) {
+    const safeErr = redactSensitiveErrorText(err) || 'Firebase Storage bucket check failed.';
+    lastStorageVerifyCache = {
+      bucketName: targetBucket,
+      verified: false,
+      error: safeErr,
+      checkedAt: Date.now(),
+    };
+    return { verified: false, bucketName: targetBucket, error: safeErr };
+  }
+}
+
+export async function requireAdminStorageBucket(
+  area = 'storage operation'
+): Promise<FirebaseStorageBucketLike> {
+  if (!isBackendStoragePolicyEnabled()) {
+    throw new FirestorePersistenceError(
+      `Firebase Storage is disabled by server configuration (${area}).`,
+      503,
+      'STORAGE_NOT_ENABLED'
+    );
+  }
+  if (testStorageAdapter) {
+    const verification = await verifyFirebaseStorageBucket(true);
+    if (!verification.verified) {
+      throw new FirestorePersistenceError(
+        verification.error || `Firebase Storage bucket unavailable (${area}).`,
+        503,
+        'STORAGE_UNAVAILABLE'
+      );
+    }
+    return testStorageAdapter.bucket(verification.bucketName);
+  }
+
+  await preloadFirebaseAdminModules();
+  const init = ensureFirebaseAdminInitialized();
+  if (!init.enabled || !init.storage) {
+    throw new FirestorePersistenceError(
+      lastInitError ||
+        `Firebase Storage is not initialized (${area}). Configure Firebase Admin credentials and bucket ${TARGET_FIREBASE_STORAGE_BUCKET}.`,
+      503,
+      'STORAGE_NOT_ENABLED'
+    );
+  }
+
+  const verification = await verifyFirebaseStorageBucket(false);
+  if (!verification.verified) {
+    throw new FirestorePersistenceError(
+      verification.error || `Firebase Storage bucket ${verification.bucketName} is unreachable (${area}).`,
+      503,
+      'STORAGE_UNAVAILABLE'
+    );
+  }
+
+  return init.storage.bucket(verification.bucketName) as unknown as FirebaseStorageBucketLike;
+}
+
+export async function uploadBufferToFirebaseStorage(params: {
+  storagePath: string;
+  buffer: Buffer;
+  contentType: string;
+  originalName: string;
+  uploadedByUserId: string;
+  customMetadata?: Record<string, string>;
+}): Promise<{
+  storagePath: string;
+  bucketName: string;
+  contentType: string;
+  fileSizeBytes: number;
+  privateFileUrl: string;
+}> {
+  const cleanPath = String(params.storagePath || '').trim();
+  if (!isSafeStorageRelativePath(cleanPath, ALLOWED_STORAGE_ROOTS)) {
+    throw new FirestorePersistenceError(
+      'Invalid storagePath: path traversal or disallowed storage folder detected.',
+      422,
+      'INVALID_STORAGE_PATH'
+    );
+  }
+  if (!params.buffer || params.buffer.length <= 0) {
+    throw new FirestorePersistenceError('Cannot upload empty file buffer.', 422, 'EMPTY_FILE_BUFFER');
+  }
+
+  const bucket = await requireAdminStorageBucket('upload');
+  const file = bucket.file(cleanPath);
+  const nowIso = new Date().toISOString();
+  const metaMap: Record<string, string> = {
+    originalName: String(params.originalName || 'file').slice(0, 140),
+    uploadedBy: String(params.uploadedByUserId || 'SYSTEM').slice(0, 64),
+    uploadedAt: nowIso,
+    visibility: 'private',
+    ...(params.customMetadata || {}),
+  };
+
+  try {
+    await file.save(params.buffer, {
+      contentType: params.contentType,
+      resumable: false,
+      metadata: {
+        contentType: params.contentType,
+        cacheControl: 'private, no-store',
+        metadata: metaMap,
+      },
+    });
+    const [exists] = await file.exists();
+    if (!exists) {
+      throw new FirestorePersistenceError(
+        'Uploaded object could not be verified in Firebase Storage.',
+        503,
+        'STORAGE_UNAVAILABLE'
+      );
+    }
+    return {
+      storagePath: cleanPath,
+      bucketName: bucket.name || TARGET_FIREBASE_STORAGE_BUCKET,
+      contentType: params.contentType,
+      fileSizeBytes: params.buffer.length,
+      privateFileUrl: buildPrivateStorageFileUrl(cleanPath),
+    };
+  } catch (err) {
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw new FirestorePersistenceError(
+      redactSensitiveErrorText(err) || 'Firebase Storage upload failed.',
+      503,
+      'STORAGE_UNAVAILABLE'
+    );
+  }
+}
+
+export async function downloadFileFromFirebaseStorage(storagePath: string): Promise<{
+  buffer: Buffer;
+  contentType: string;
+  sizeBytes: number;
+  metadata: Record<string, unknown>;
+} | null> {
+  const cleanPath = String(storagePath || '').trim();
+  if (!isSafeStorageRelativePath(cleanPath, ALLOWED_STORAGE_ROOTS)) {
+    throw new FirestorePersistenceError(
+      'Invalid storagePath: path traversal or disallowed folder detected.',
+      422,
+      'INVALID_STORAGE_PATH'
+    );
+  }
+  const bucket = await requireAdminStorageBucket('download');
+  const file = bucket.file(cleanPath);
+  try {
+    const [exists] = await file.exists();
+    if (!exists) return null;
+    const [[meta], [buf]] = await Promise.all([file.getMetadata(), file.download()]);
+    const contentType =
+      typeof meta?.contentType === 'string' && meta.contentType.trim()
+        ? meta.contentType.trim()
+        : 'application/octet-stream';
+    const rawBuf = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    return {
+      buffer: rawBuf,
+      contentType,
+      sizeBytes: rawBuf.length,
+      metadata: meta || {},
+    };
+  } catch (err) {
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw new FirestorePersistenceError(
+      redactSensitiveErrorText(err) || 'Firebase Storage download failed.',
+      503,
+      'STORAGE_UNAVAILABLE'
+    );
+  }
+}
+
+export async function getFirebaseStorageFileMetadata(
+  storagePath: string
+): Promise<Record<string, unknown> | null> {
+  const cleanPath = String(storagePath || '').trim();
+  if (!isSafeStorageRelativePath(cleanPath, ALLOWED_STORAGE_ROOTS)) {
+    throw new FirestorePersistenceError(
+      'Invalid storagePath: path traversal or disallowed folder detected.',
+      422,
+      'INVALID_STORAGE_PATH'
+    );
+  }
+  const bucket = await requireAdminStorageBucket('metadata');
+  const file = bucket.file(cleanPath);
+  try {
+    const [exists] = await file.exists();
+    if (!exists) return null;
+    const [meta] = await file.getMetadata();
+    return meta || {};
+  } catch (err) {
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw new FirestorePersistenceError(
+      redactSensitiveErrorText(err) || 'Firebase Storage metadata lookup failed.',
+      503,
+      'STORAGE_UNAVAILABLE'
+    );
+  }
+}
+
+export async function deleteFileFromFirebaseStorage(storagePath: string): Promise<boolean> {
+  const cleanPath = String(storagePath || '').trim();
+  if (!isSafeStorageRelativePath(cleanPath, ALLOWED_STORAGE_ROOTS)) {
+    throw new FirestorePersistenceError(
+      'Invalid storagePath: path traversal or disallowed folder detected.',
+      422,
+      'INVALID_STORAGE_PATH'
+    );
+  }
+  const bucket = await requireAdminStorageBucket('delete');
+  const file = bucket.file(cleanPath);
+  try {
+    const [exists] = await file.exists();
+    if (!exists) return false;
+    await file.delete({ ignoreNotFound: true });
+    return true;
+  } catch (err) {
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw new FirestorePersistenceError(
+      redactSensitiveErrorText(err) || 'Firebase Storage delete failed.',
+      503,
+      'STORAGE_UNAVAILABLE'
+    );
+  }
 }
 
 export function getResolvedFirebaseAdminConfig(): ResolvedFirebaseAdminConfig {
@@ -956,10 +1375,15 @@ export async function checkFirebaseConnectionHealth(): Promise<{
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   const cfg = getResolvedFirebaseAdminConfig();
   if (!enabled) {
+    let storageConnected = false;
+    if (testStorageAdapter && isBackendStoragePolicyEnabled()) {
+      const v = await verifyFirebaseStorageBucket(true);
+      storageConnected = v.verified;
+    }
     return {
       adminInitialized: false,
       firestoreConnected: false,
-      storageConnected: false,
+      storageConnected,
       projectId: cfg.projectId,
       firestoreDatabaseId: cfg.firestoreDatabaseId,
       storageBucket: cfg.storageBucket,
@@ -990,7 +1414,13 @@ export async function checkFirebaseConnectionHealth(): Promise<{
     errMsg = formatted.message;
   }
 
-
+  if (isBackendStoragePolicyEnabled() && (testStorageAdapter || storageInstance)) {
+    const storageCheck = await verifyFirebaseStorageBucket(true);
+    storageConnected = storageCheck.verified;
+    if (!storageConnected && storageCheck.error && !errMsg) {
+      errMsg = storageCheck.error;
+    }
+  }
 
   return {
     adminInitialized: true,
@@ -2192,14 +2622,14 @@ export async function purgeDemoDataFromFirebaseAdmin(options?: {
   return { executed: true, deletedDocs };
 }
 
-function buildAdminCustomerRecord(c: ErpCustomer): Record<string, unknown> {
-  const cleanUrl =
-    typeof (c.photoDownloadURL || c.photoUrl) === 'string' &&
-    /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(
-      String(c.photoDownloadURL || c.photoUrl).trim()
-    )
-      ? String(c.photoDownloadURL || c.photoUrl).trim()
-      : '';
+export function buildAdminCustomerRecord(c: ErpCustomer): Record<string, unknown> {
+  const rawPhotoCandidate = String(c.photoDownloadURL || c.photoUrl || '').trim();
+  const cleanUrl = isSafeCustomerPhotoUrl(rawPhotoCandidate, {
+    allowLegacyBase64: true,
+    allowLocalAssets: true,
+  })
+    ? rawPhotoCandidate
+    : '';
   return {
     id: c.id,
     customerId: c.customerId,
@@ -3122,7 +3552,7 @@ export async function readPhase08BackupBundleFromFirebase(backupCode: string): P
   }
 }
 
-export async function saveStoredMediaFileToFirebase(_params: {
+export async function saveStoredMediaFileToFirebase(params: {
   storagePath: string;
   base64: string;
   contentType: string;
@@ -3131,22 +3561,28 @@ export async function saveStoredMediaFileToFirebase(_params: {
   uploadedByUserId: string;
   customMetadata: Record<string, string>;
 }): Promise<void> {
-  throw new FirestorePersistenceError(
-    'Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Base64 media storage in Firestore is disabled.',
-    503,
-    'STORAGE_NOT_ENABLED'
-  );
+  const cleanB64 = String(params.base64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+  const buffer = Buffer.from(cleanB64, 'base64');
+  await uploadBufferToFirebaseStorage({
+    storagePath: params.storagePath,
+    buffer,
+    contentType: params.contentType,
+    originalName: params.originalName,
+    uploadedByUserId: params.uploadedByUserId,
+    customMetadata: params.customMetadata,
+  });
 }
 
-export async function readStoredMediaFileFromFirebase(_storagePath: string): Promise<{
+export async function readStoredMediaFileFromFirebase(storagePath: string): Promise<{
   base64: string;
   contentType: string;
 } | null> {
-  throw new FirestorePersistenceError(
-    'Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
-    503,
-    'STORAGE_NOT_ENABLED'
-  );
+  const found = await downloadFileFromFirebaseStorage(storagePath);
+  if (!found) return null;
+  return {
+    base64: found.buffer.toString('base64'),
+    contentType: found.contentType,
+  };
 }
 
 export async function syncNotificationToFirebase(

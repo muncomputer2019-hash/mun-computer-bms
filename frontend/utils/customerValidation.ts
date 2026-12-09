@@ -1,13 +1,15 @@
-export const MAX_CUSTOMER_PHOTO_BYTES = 5 * 1024 * 1024; // 5 MB
+import {
+  ALLOWED_CUSTOMER_PHOTO_EXTS as SHARED_PHOTO_EXTS,
+  ALLOWED_CUSTOMER_PHOTO_MIMES as SHARED_PHOTO_MIMES,
+  isSafeCustomerPhotoUrl,
+  MAX_CUSTOMER_PHOTO_BYTES as SHARED_MAX_PHOTO_BYTES,
+} from '../../shared/photoPolicy';
 
-export const ALLOWED_CUSTOMER_PHOTO_MIMES = new Set([
-  'image/jpeg',
-  'image/jpg',
-  'image/png',
-  'image/webp',
-]);
+export const MAX_CUSTOMER_PHOTO_BYTES = SHARED_MAX_PHOTO_BYTES; // 5 MB
 
-export const ALLOWED_CUSTOMER_PHOTO_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp']);
+export const ALLOWED_CUSTOMER_PHOTO_MIMES = SHARED_PHOTO_MIMES;
+
+export const ALLOWED_CUSTOMER_PHOTO_EXTS = SHARED_PHOTO_EXTS;
 
 export interface SanitizedInputResult {
   value: string;
@@ -219,16 +221,12 @@ export function validateCustomerPhotoFile(file: {
 }
 
 export function isSafeRemotePhotoUrl(url: unknown): boolean {
-  if (typeof url !== 'string') return false;
-  const trimmed = url.trim();
-  if (!trimmed) return false;
-  if (/^(blob:|javascript:|vbscript:)/i.test(trimmed)) return false;
-  if (/^data:/i.test(trimmed)) {
-    return /^data:image\/(jpeg|jpg|png|webp|gif);base64,[a-z0-9+/=]+$/i.test(trimmed);
-  }
-  return /^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/|\/api\/erp\/storage\/files\/|\/api\/erp\/storage\/proxy-image\?|\/assets\/)[^\s]+$/i.test(
-    trimmed
-  );
+  return isSafeCustomerPhotoUrl(url, {
+    allowLegacyBase64: true,
+    allowLocalAssets: true,
+    allowHttpLocalhost: true,
+    allowProxyUrl: true,
+  });
 }
 
 export function resolveCustomerPhotoCandidate(

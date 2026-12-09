@@ -315,8 +315,9 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
             desc: 'This customer card has not completed OTP verification or verification is expired/rejected.',
           };
 
-  const safePhoto =
+  const rawSafePhoto =
     record?.photoUrl && isSafeRemotePhotoUrl(record.photoUrl) ? record.photoUrl : '';
+  const safePhoto = rawSafePhoto.startsWith('/api/') ? resolveApiUrl(rawSafePhoto) : rawSafePhoto;
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-neutral-950 flex flex-col">

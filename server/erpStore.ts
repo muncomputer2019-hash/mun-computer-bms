@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
 import {
+  buildPrivateStorageFileUrl,
+  isSafeCustomerPhotoUrl,
+  isSafeStorageRelativePath,
+} from '../shared/photoPolicy.js';
+import {
   ApplicationAssignmentEvent,
   ApplicationDeliveryRecord,
   ApplicationDocumentRecord,
@@ -626,12 +631,19 @@ export class ErpStore {
   public sanitizePublicCustomer(c: ErpCustomer, includeUnmaskedAadhaar = false) {
     const isSafeUrl = (u: unknown): u is string =>
       typeof u === 'string' &&
-      (/^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(u));
-    const safeDownloadUrl = isSafeUrl(c.photoDownloadURL)
+      isSafeCustomerPhotoUrl(u, { allowLegacyBase64: true, allowLocalAssets: true });
+    const rawCandidate = isSafeUrl(c.photoDownloadURL)
       ? c.photoDownloadURL
       : isSafeUrl(c.photoUrl)
       ? c.photoUrl
       : undefined;
+    const derivedPrivateUrl =
+      !rawCandidate &&
+      typeof c.photoStoragePath === 'string' &&
+      isSafeStorageRelativePath(c.photoStoragePath, new Set(['customers']))
+        ? buildPrivateStorageFileUrl(c.photoStoragePath)
+        : undefined;
+    const safeDownloadUrl = rawCandidate || derivedPrivateUrl;
     const base = isCustomerOtpConsentLocked(c) ? applyPermanentOtpConsentLockToCustomer(c) : c;
     const photoNicVerified =
       typeof base.photoNicVerified === 'boolean'

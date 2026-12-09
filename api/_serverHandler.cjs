@@ -34827,6 +34827,145 @@ var import_node_fs = __toESM(require("node:fs"), 1);
 var import_node_module = require("node:module");
 var import_node_path = __toESM(require("node:path"), 1);
 
+// shared/photoPolicy.ts
+var TARGET_FIREBASE_STORAGE_BUCKET = "appmuncomputerorg.firebasestorage.app";
+var MAX_CUSTOMER_PHOTO_BYTES = 5 * 1024 * 1024;
+var MAX_DOCUMENT_STORAGE_BYTES = 10 * 1024 * 1024;
+var MAX_LEGACY_BASE64_DATA_URL_LENGTH = 8 * 1024 * 1024;
+var ALLOWED_CUSTOMER_PHOTO_MIMES = /* @__PURE__ */ new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp"
+]);
+var ALLOWED_CUSTOMER_PHOTO_EXTS = /* @__PURE__ */ new Set(["jpg", "jpeg", "png", "webp"]);
+var ALLOWED_STORAGE_ROOTS = /* @__PURE__ */ new Set([
+  "customers",
+  "employees",
+  "companyAssets",
+  "applications",
+  "csc-documents",
+  "cscDocuments",
+  "documents",
+  "financeAttachments"
+]);
+function isSafeStorageRelativePath(raw, allowedRoots) {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 300) return false;
+  if (trimmed.includes("\0") || trimmed.includes("\\") || /%2e|%2f|%5c/i.test(trimmed)) {
+    return false;
+  }
+  if (trimmed.startsWith("/") || trimmed.endsWith("/")) return false;
+  const segments = trimmed.split("/");
+  if (segments.length < 2) return false;
+  if (segments.some((s2) => !s2 || s2 === "." || s2 === ".." || s2.includes(".."))) {
+    return false;
+  }
+  if (segments.some((s2) => s2.length > 140 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s2))) {
+    return false;
+  }
+  if (allowedRoots && !allowedRoots.has(segments[0])) {
+    return false;
+  }
+  return true;
+}
+function isPrivateBackendStorageUrl(url) {
+  if (typeof url !== "string") return false;
+  const trimmed = url.trim();
+  if (!trimmed.startsWith("/api/erp/storage/files/")) return false;
+  const relPath = trimmed.slice("/api/erp/storage/files/".length).split("?")[0];
+  let decoded = relPath;
+  try {
+    decoded = decodeURIComponent(relPath);
+  } catch {
+    return false;
+  }
+  return isSafeStorageRelativePath(decoded, ALLOWED_STORAGE_ROOTS);
+}
+function extractStoragePathFromPrivateUrl(url) {
+  if (!isPrivateBackendStorageUrl(url)) return null;
+  const trimmed = String(url).trim();
+  const relPath = trimmed.slice("/api/erp/storage/files/".length).split("?")[0];
+  try {
+    const decoded = decodeURIComponent(relPath).trim();
+    return isSafeStorageRelativePath(decoded, ALLOWED_STORAGE_ROOTS) ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+function buildPrivateStorageFileUrl(storagePath) {
+  const clean = String(storagePath || "").trim();
+  if (!isSafeStorageRelativePath(clean, ALLOWED_STORAGE_ROOTS)) {
+    throw new Error("Invalid storagePath for private file URL.");
+  }
+  const encoded = clean.split("/").map((seg) => encodeURIComponent(seg)).join("/");
+  return `/api/erp/storage/files/${encoded}`;
+}
+function isValidLegacyBase64ImageDataUrl(url) {
+  if (typeof url !== "string") return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > MAX_LEGACY_BASE64_DATA_URL_LENGTH) return false;
+  if (!/^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return false;
+  }
+  const commaIdx = trimmed.indexOf(",");
+  const b64Body = commaIdx >= 0 ? trimmed.slice(commaIdx + 1) : "";
+  return b64Body.length >= 8;
+}
+function isSafeExistingHttpsUrl(url) {
+  if (typeof url !== "string") return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > 2e3) return false;
+  if (/^(blob:|javascript:|data:|vbscript:)/i.test(trimmed)) return false;
+  return /^https:\/\/[^\s"'<>]+$/i.test(trimmed);
+}
+function isSafeCustomerPhotoUrl(url, options) {
+  if (typeof url !== "string") return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (/^(blob:|javascript:|vbscript:)/i.test(trimmed)) return false;
+  if (/^data:/i.test(trimmed)) {
+    return options?.allowLegacyBase64 === true && isValidLegacyBase64ImageDataUrl(trimmed);
+  }
+  if (isPrivateBackendStorageUrl(trimmed)) return true;
+  if (isSafeExistingHttpsUrl(trimmed)) return true;
+  if (options?.allowProxyUrl !== false && /^\/api\/erp\/storage\/proxy-image\?[^\s"'<>]+$/i.test(trimmed)) {
+    return true;
+  }
+  if (options?.allowLocalAssets !== false && /^\/assets\/[^\s"'<>]+$/i.test(trimmed)) {
+    return true;
+  }
+  if (options?.allowHttpLocalhost === true && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/[^\s"'<>]+$/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+function detectImageMimeFromBytes(bytes) {
+  if (!bytes || bytes.length < 4) return null;
+  if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) {
+    return "image/jpeg";
+  }
+  if (bytes.length >= 8 && bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71 && bytes[4] === 13 && bytes[5] === 10 && bytes[6] === 26 && bytes[7] === 10) {
+    return "image/png";
+  }
+  if (bytes.length >= 12 && bytes[0] === 82 && bytes[1] === 73 && bytes[2] === 70 && bytes[3] === 70 && bytes[8] === 87 && bytes[9] === 69 && bytes[10] === 66 && bytes[11] === 80) {
+    return "image/webp";
+  }
+  if (bytes.length >= 6 && bytes[0] === 71 && bytes[1] === 73 && bytes[2] === 70 && bytes[3] === 56 && (bytes[4] === 55 || bytes[4] === 57) && bytes[5] === 97) {
+    return "image/gif";
+  }
+  return null;
+}
+function detectDocumentOrImageMimeFromBytes(bytes) {
+  const imgMime = detectImageMimeFromBytes(bytes);
+  if (imgMime) return imgMime;
+  if (bytes.length >= 5 && bytes[0] === 37 && bytes[1] === 80 && bytes[2] === 68 && bytes[3] === 70 && bytes[4] === 45) {
+    return "application/pdf";
+  }
+  return null;
+}
+
 // server/customerIntegrity.ts
 function parseValidTimestampMs(val) {
   if (val === null || val === void 0 || typeof val === "boolean") return null;
@@ -37759,8 +37898,10 @@ var ErpStore = class {
     return item;
   }
   sanitizePublicCustomer(c, includeUnmaskedAadhaar = false) {
-    const isSafeUrl = (u) => typeof u === "string" && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(u);
-    const safeDownloadUrl = isSafeUrl(c.photoDownloadURL) ? c.photoDownloadURL : isSafeUrl(c.photoUrl) ? c.photoUrl : void 0;
+    const isSafeUrl = (u) => typeof u === "string" && isSafeCustomerPhotoUrl(u, { allowLegacyBase64: true, allowLocalAssets: true });
+    const rawCandidate = isSafeUrl(c.photoDownloadURL) ? c.photoDownloadURL : isSafeUrl(c.photoUrl) ? c.photoUrl : void 0;
+    const derivedPrivateUrl = !rawCandidate && typeof c.photoStoragePath === "string" && isSafeStorageRelativePath(c.photoStoragePath, /* @__PURE__ */ new Set(["customers"])) ? buildPrivateStorageFileUrl(c.photoStoragePath) : void 0;
+    const safeDownloadUrl = rawCandidate || derivedPrivateUrl;
     const base = isCustomerOtpConsentLocked(c) ? applyPermanentOtpConsentLockToCustomer(c) : c;
     const photoNicVerified = typeof base.photoNicVerified === "boolean" ? base.photoNicVerified : Boolean(safeDownloadUrl);
     return {
@@ -38780,6 +38921,15 @@ var FirestorePersistenceError = class extends Error {
   }
 };
 var testFirestoreAdapter = null;
+var testStorageAdapter = null;
+var lastStorageVerifyCache = null;
+function isBackendStoragePolicyEnabled() {
+  const raw = (process.env.ENABLE_FIREBASE_STORAGE || "").trim().toLowerCase();
+  if (raw === "false" || raw === "0" || raw === "off") {
+    return false;
+  }
+  return true;
+}
 function isTestRuntimeWithoutEmulator() {
   if (testFirestoreAdapter) {
     return false;
@@ -38799,6 +38949,10 @@ async function preloadFirebaseAdminModules() {
       }),
       import("firebase-admin/firestore").then((mod) => {
         preloadedRuntimeModules.firestore = mod;
+      }).catch(() => {
+      }),
+      import("firebase-admin/storage").then((mod) => {
+        preloadedRuntimeModules.storage = mod;
       }).catch(() => {
       }),
       import("google-auth-library").then((mod) => {
@@ -38825,6 +38979,9 @@ function loadRuntimeModule(specifier) {
   }
   if (specifier === "firebase-admin/firestore" && preloadedRuntimeModules.firestore) {
     return preloadedRuntimeModules.firestore;
+  }
+  if (specifier === "firebase-admin/storage" && preloadedRuntimeModules.storage) {
+    return preloadedRuntimeModules.storage;
   }
   if (specifier === "google-auth-library" && preloadedRuntimeModules.googleAuth) {
     return preloadedRuntimeModules.googleAuth;
@@ -38875,10 +39032,13 @@ function resolveDefaultStorageBucket(serviceProjectId) {
   if (envBucket) return envBucket;
   const parsed = readValidAppletConfig();
   const pid = (serviceProjectId || resolveDefaultProjectId()).trim();
+  if (pid === "appmuncomputerorg") {
+    return TARGET_FIREBASE_STORAGE_BUCKET;
+  }
   if (parsed.projectId && pid === parsed.projectId && parsed.storageBucket) {
     return parsed.storageBucket;
   }
-  return pid ? `${pid}.firebasestorage.app` : "";
+  return pid ? `${pid}.firebasestorage.app` : TARGET_FIREBASE_STORAGE_BUCKET;
 }
 var initialized = false;
 var initAttempted = false;
@@ -39074,14 +39234,16 @@ function shouldUseApplicationDefaultCredentials() {
 }
 function ensureFirebaseAdminInitialized() {
   if (testFirestoreAdapter) {
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter || storageInstance);
     return {
       enabled: true,
       app: adminAppInstance,
       firestore: testFirestoreAdapter,
-      storage: null
+      storage: testStorageAdapter ?? storageInstance
     };
   }
   if (initAttempted) {
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter || storageInstance);
     return {
       enabled: initialized,
       app: adminAppInstance,
@@ -39105,6 +39267,8 @@ function ensureFirebaseAdminInitialized() {
     resolvedDbId = resolveFirestoreDatabaseId(resolvedProjectId) || "(default)";
     lastInitError = alignmentCheck.error || "Mismatched Firebase Admin project configuration.";
     initialized = false;
+    storageInstance = null;
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter);
     return { enabled: false, app: null, firestore: null, storage: null };
   }
   const candidateProjectId = saProjectId || resolveDefaultProjectId();
@@ -39114,11 +39278,14 @@ function ensureFirebaseAdminInitialized() {
   resolvedDbId = firestoreDbId || "(default)";
   if (!serviceAccount && !useAdc) {
     resolvedAuthMode = "unconfigured";
+    storageInstance = null;
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter);
     return { enabled: false, app: null, firestore: null, storage: null };
   }
   try {
     const fbApp = loadRuntimeModule("firebase-admin/app");
     const fbFirestore = loadRuntimeModule("firebase-admin/firestore");
+    const fbStorage = loadRuntimeModule("firebase-admin/storage");
     const existingApps = fbApp.getApps();
     const defaultApp = existingApps.find((a) => a.name === "[DEFAULT]");
     if (defaultApp) {
@@ -39126,13 +39293,15 @@ function ensureFirebaseAdminInitialized() {
     } else if (serviceAccount) {
       adminAppInstance = fbApp.initializeApp({
         credential: fbApp.cert(serviceAccount),
-        ...candidateProjectId ? { projectId: candidateProjectId } : {}
+        ...candidateProjectId ? { projectId: candidateProjectId } : {},
+        ...resolvedStorageBucket ? { storageBucket: resolvedStorageBucket } : {}
       });
     } else {
       resolvedAuthMode = "application_default";
       adminAppInstance = fbApp.initializeApp({
         credential: fbApp.applicationDefault(),
-        ...candidateProjectId ? { projectId: candidateProjectId } : {}
+        ...candidateProjectId ? { projectId: candidateProjectId } : {},
+        ...resolvedStorageBucket ? { storageBucket: resolvedStorageBucket } : {}
       });
     }
     firestoreInstance = firestoreDbId ? fbFirestore.getFirestore(adminAppInstance, firestoreDbId) : fbFirestore.getFirestore(adminAppInstance);
@@ -39143,13 +39312,20 @@ function ensureFirebaseAdminInitialized() {
       } catch {
       }
     }
-    storageInstance = null;
+    if (isBackendStoragePolicyEnabled() && resolvedStorageBucket) {
+      storageInstance = fbStorage.getStorage(adminAppInstance);
+    } else {
+      storageInstance = null;
+    }
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter || storageInstance);
     initialized = true;
     lastInitError = null;
   } catch (err) {
     lastInitError = redactSensitiveErrorText(err);
     console.warn("Firebase Admin initialization warning:", lastInitError);
     initialized = false;
+    storageInstance = null;
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter);
   }
   return {
     enabled: initialized,
@@ -39239,8 +39415,14 @@ function getFirebaseAdminFirestore() {
   return ensureFirebaseAdminInitialized().firestore;
 }
 function getFirebaseAdminStorage() {
-  if (!ENABLE_FIREBASE_STORAGE) return null;
+  if (!isBackendStoragePolicyEnabled()) return null;
+  if (testStorageAdapter) return testStorageAdapter;
   return ensureFirebaseAdminInitialized().storage;
+}
+function isFirebaseStorageInitialized() {
+  if (!isBackendStoragePolicyEnabled()) return false;
+  if (testStorageAdapter) return true;
+  return Boolean(ensureFirebaseAdminInitialized().storage);
 }
 var TOKEN_VERIFIER_APP_NAME = "mun-firebase-idtoken-verifier";
 async function verifyFirebaseIdToken(idToken) {
@@ -39359,6 +39541,261 @@ async function fetchFirestoreUserDocWithIdToken(uid, idToken) {
     return null;
   }
 }
+var STORAGE_VERIFY_CACHE_TTL_MS = 3e4;
+async function verifyFirebaseStorageBucket(forceRefresh = false) {
+  const configuredBucket = resolvedStorageBucket || resolveDefaultStorageBucket();
+  const targetBucket = configuredBucket || TARGET_FIREBASE_STORAGE_BUCKET;
+  if (!isBackendStoragePolicyEnabled()) {
+    return {
+      verified: false,
+      bucketName: targetBucket,
+      error: "Firebase Storage is disabled by server configuration (ENABLE_FIREBASE_STORAGE=false)."
+    };
+  }
+  if (testStorageAdapter) {
+    try {
+      const b = testStorageAdapter.bucket(targetBucket);
+      const [exists] = await b.exists();
+      if (!exists) {
+        return {
+          verified: false,
+          bucketName: b.name || targetBucket,
+          error: `Firebase Storage bucket "${b.name || targetBucket}" does not exist or is unavailable.`
+        };
+      }
+      return {
+        verified: true,
+        bucketName: b.name || targetBucket,
+        error: null
+      };
+    } catch (err) {
+      return {
+        verified: false,
+        bucketName: targetBucket,
+        error: redactSensitiveErrorText(err) || "Firebase Storage bucket check failed."
+      };
+    }
+  }
+  await preloadFirebaseAdminModules();
+  const init = ensureFirebaseAdminInitialized();
+  if (!init.enabled || !init.storage) {
+    return {
+      verified: false,
+      bucketName: targetBucket,
+      error: lastInitError || "Firebase Admin Storage SDK is not initialized on this runtime (missing credentials/ADC)."
+    };
+  }
+  const now = Date.now();
+  if (!forceRefresh && lastStorageVerifyCache && lastStorageVerifyCache.bucketName === targetBucket && now - lastStorageVerifyCache.checkedAt < STORAGE_VERIFY_CACHE_TTL_MS) {
+    return {
+      verified: lastStorageVerifyCache.verified,
+      bucketName: targetBucket,
+      error: lastStorageVerifyCache.error
+    };
+  }
+  try {
+    const bucket = init.storage.bucket(targetBucket);
+    const [exists] = await Promise.race([
+      bucket.exists(),
+      new Promise(
+        (_, reject) => setTimeout(() => reject(new Error("Firebase Storage bucket probe timed out after 5000ms.")), 5e3)
+      )
+    ]);
+    const result = {
+      verified: Boolean(exists),
+      bucketName: targetBucket,
+      error: exists ? null : `Firebase Storage bucket "${targetBucket}" was not found.`,
+      checkedAt: Date.now()
+    };
+    lastStorageVerifyCache = result;
+    return { verified: result.verified, bucketName: result.bucketName, error: result.error };
+  } catch (err) {
+    const safeErr = redactSensitiveErrorText(err) || "Firebase Storage bucket check failed.";
+    lastStorageVerifyCache = {
+      bucketName: targetBucket,
+      verified: false,
+      error: safeErr,
+      checkedAt: Date.now()
+    };
+    return { verified: false, bucketName: targetBucket, error: safeErr };
+  }
+}
+async function requireAdminStorageBucket(area = "storage operation") {
+  if (!isBackendStoragePolicyEnabled()) {
+    throw new FirestorePersistenceError(
+      `Firebase Storage is disabled by server configuration (${area}).`,
+      503,
+      "STORAGE_NOT_ENABLED"
+    );
+  }
+  if (testStorageAdapter) {
+    const verification2 = await verifyFirebaseStorageBucket(true);
+    if (!verification2.verified) {
+      throw new FirestorePersistenceError(
+        verification2.error || `Firebase Storage bucket unavailable (${area}).`,
+        503,
+        "STORAGE_UNAVAILABLE"
+      );
+    }
+    return testStorageAdapter.bucket(verification2.bucketName);
+  }
+  await preloadFirebaseAdminModules();
+  const init = ensureFirebaseAdminInitialized();
+  if (!init.enabled || !init.storage) {
+    throw new FirestorePersistenceError(
+      lastInitError || `Firebase Storage is not initialized (${area}). Configure Firebase Admin credentials and bucket ${TARGET_FIREBASE_STORAGE_BUCKET}.`,
+      503,
+      "STORAGE_NOT_ENABLED"
+    );
+  }
+  const verification = await verifyFirebaseStorageBucket(false);
+  if (!verification.verified) {
+    throw new FirestorePersistenceError(
+      verification.error || `Firebase Storage bucket ${verification.bucketName} is unreachable (${area}).`,
+      503,
+      "STORAGE_UNAVAILABLE"
+    );
+  }
+  return init.storage.bucket(verification.bucketName);
+}
+async function uploadBufferToFirebaseStorage(params) {
+  const cleanPath = String(params.storagePath || "").trim();
+  if (!isSafeStorageRelativePath(cleanPath, ALLOWED_STORAGE_ROOTS)) {
+    throw new FirestorePersistenceError(
+      "Invalid storagePath: path traversal or disallowed storage folder detected.",
+      422,
+      "INVALID_STORAGE_PATH"
+    );
+  }
+  if (!params.buffer || params.buffer.length <= 0) {
+    throw new FirestorePersistenceError("Cannot upload empty file buffer.", 422, "EMPTY_FILE_BUFFER");
+  }
+  const bucket = await requireAdminStorageBucket("upload");
+  const file = bucket.file(cleanPath);
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const metaMap = {
+    originalName: String(params.originalName || "file").slice(0, 140),
+    uploadedBy: String(params.uploadedByUserId || "SYSTEM").slice(0, 64),
+    uploadedAt: nowIso,
+    visibility: "private",
+    ...params.customMetadata || {}
+  };
+  try {
+    await file.save(params.buffer, {
+      contentType: params.contentType,
+      resumable: false,
+      metadata: {
+        contentType: params.contentType,
+        cacheControl: "private, no-store",
+        metadata: metaMap
+      }
+    });
+    const [exists] = await file.exists();
+    if (!exists) {
+      throw new FirestorePersistenceError(
+        "Uploaded object could not be verified in Firebase Storage.",
+        503,
+        "STORAGE_UNAVAILABLE"
+      );
+    }
+    return {
+      storagePath: cleanPath,
+      bucketName: bucket.name || TARGET_FIREBASE_STORAGE_BUCKET,
+      contentType: params.contentType,
+      fileSizeBytes: params.buffer.length,
+      privateFileUrl: buildPrivateStorageFileUrl(cleanPath)
+    };
+  } catch (err) {
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw new FirestorePersistenceError(
+      redactSensitiveErrorText(err) || "Firebase Storage upload failed.",
+      503,
+      "STORAGE_UNAVAILABLE"
+    );
+  }
+}
+async function downloadFileFromFirebaseStorage(storagePath) {
+  const cleanPath = String(storagePath || "").trim();
+  if (!isSafeStorageRelativePath(cleanPath, ALLOWED_STORAGE_ROOTS)) {
+    throw new FirestorePersistenceError(
+      "Invalid storagePath: path traversal or disallowed folder detected.",
+      422,
+      "INVALID_STORAGE_PATH"
+    );
+  }
+  const bucket = await requireAdminStorageBucket("download");
+  const file = bucket.file(cleanPath);
+  try {
+    const [exists] = await file.exists();
+    if (!exists) return null;
+    const [[meta], [buf]] = await Promise.all([file.getMetadata(), file.download()]);
+    const contentType = typeof meta?.contentType === "string" && meta.contentType.trim() ? meta.contentType.trim() : "application/octet-stream";
+    const rawBuf = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    return {
+      buffer: rawBuf,
+      contentType,
+      sizeBytes: rawBuf.length,
+      metadata: meta || {}
+    };
+  } catch (err) {
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw new FirestorePersistenceError(
+      redactSensitiveErrorText(err) || "Firebase Storage download failed.",
+      503,
+      "STORAGE_UNAVAILABLE"
+    );
+  }
+}
+async function getFirebaseStorageFileMetadata(storagePath) {
+  const cleanPath = String(storagePath || "").trim();
+  if (!isSafeStorageRelativePath(cleanPath, ALLOWED_STORAGE_ROOTS)) {
+    throw new FirestorePersistenceError(
+      "Invalid storagePath: path traversal or disallowed folder detected.",
+      422,
+      "INVALID_STORAGE_PATH"
+    );
+  }
+  const bucket = await requireAdminStorageBucket("metadata");
+  const file = bucket.file(cleanPath);
+  try {
+    const [exists] = await file.exists();
+    if (!exists) return null;
+    const [meta] = await file.getMetadata();
+    return meta || {};
+  } catch (err) {
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw new FirestorePersistenceError(
+      redactSensitiveErrorText(err) || "Firebase Storage metadata lookup failed.",
+      503,
+      "STORAGE_UNAVAILABLE"
+    );
+  }
+}
+async function deleteFileFromFirebaseStorage(storagePath) {
+  const cleanPath = String(storagePath || "").trim();
+  if (!isSafeStorageRelativePath(cleanPath, ALLOWED_STORAGE_ROOTS)) {
+    throw new FirestorePersistenceError(
+      "Invalid storagePath: path traversal or disallowed folder detected.",
+      422,
+      "INVALID_STORAGE_PATH"
+    );
+  }
+  const bucket = await requireAdminStorageBucket("delete");
+  const file = bucket.file(cleanPath);
+  try {
+    const [exists] = await file.exists();
+    if (!exists) return false;
+    await file.delete({ ignoreNotFound: true });
+    return true;
+  } catch (err) {
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw new FirestorePersistenceError(
+      redactSensitiveErrorText(err) || "Firebase Storage delete failed.",
+      503,
+      "STORAGE_UNAVAILABLE"
+    );
+  }
+}
 function getResolvedFirebaseAdminConfig() {
   ensureFirebaseAdminInitialized();
   const fallbackPid = resolvedProjectId || resolveDefaultProjectId();
@@ -39425,10 +39862,15 @@ async function checkFirebaseConnectionHealth() {
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   const cfg = getResolvedFirebaseAdminConfig();
   if (!enabled) {
+    let storageConnected2 = false;
+    if (testStorageAdapter && isBackendStoragePolicyEnabled()) {
+      const v = await verifyFirebaseStorageBucket(true);
+      storageConnected2 = v.verified;
+    }
     return {
       adminInitialized: false,
       firestoreConnected: false,
-      storageConnected: false,
+      storageConnected: storageConnected2,
       projectId: cfg.projectId,
       firestoreDatabaseId: cfg.firestoreDatabaseId,
       storageBucket: cfg.storageBucket,
@@ -39453,6 +39895,13 @@ async function checkFirebaseConnectionHealth() {
   } catch (err) {
     const formatted = formatAdminFirestoreError("health check", err);
     errMsg = formatted.message;
+  }
+  if (isBackendStoragePolicyEnabled() && (testStorageAdapter || storageInstance)) {
+    const storageCheck = await verifyFirebaseStorageBucket(true);
+    storageConnected = storageCheck.verified;
+    if (!storageConnected && storageCheck.error && !errMsg) {
+      errMsg = storageCheck.error;
+    }
   }
   return {
     adminInitialized: true,
@@ -49259,7 +49708,7 @@ function registerAuthRoutes(deps) {
         otpLog.outcome = "VERIFIED";
         otpLog.verifiedAt = (/* @__PURE__ */ new Date()).toISOString();
       }
-      let requiresSetup = !(user.totpEnabled && user.totpSecretEncrypted);
+      let requiresSetup = !user.totpEnabled;
       let otpauthUri;
       let qrCodeDataUrl;
       let manualSecret;
@@ -55050,11 +55499,13 @@ function filterFeedbacksForActor(erp, actor, query = {}) {
 }
 
 // server/erpRoutes.ts
-var ALLOWED_MIME_TYPES = /* @__PURE__ */ new Set(["application/pdf", "image/jpeg", "image/png"]);
+var ALLOWED_MIME_TYPES = /* @__PURE__ */ new Set(["application/pdf", "image/jpeg", "image/png", "image/webp"]);
 var ALLOWED_EXT_MAP = {
   "application/pdf": ["pdf"],
   "image/jpeg": ["jpg", "jpeg"],
-  "image/png": ["png"]
+  "image/jpg": ["jpg", "jpeg"],
+  "image/png": ["png"],
+  "image/webp": ["webp"]
 };
 var BLOCKED_EXECUTABLE_EXTS = /* @__PURE__ */ new Set([
   "exe",
@@ -55069,7 +55520,10 @@ var BLOCKED_EXECUTABLE_EXTS = /* @__PURE__ */ new Set([
   "scr",
   "dll",
   "php",
-  "py"
+  "py",
+  "html",
+  "htm",
+  "svg"
 ]);
 var MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 function ok(res, data, message2 = "OK", status = 200) {
@@ -55119,11 +55573,7 @@ function validateCustomerMobileValue(raw) {
   return { valid: true, normalized: compact };
 }
 function isSafeRemoteHttpsUrl(val) {
-  if (typeof val !== "string") return false;
-  const trimmed = val.trim();
-  if (!trimmed) return false;
-  if (/^(blob:|javascript:|data:|vbscript:)/i.test(trimmed)) return false;
-  return /^https:\/\/[^\s]+$/i.test(trimmed);
+  return isSafeExistingHttpsUrl(val) || isPrivateBackendStorageUrl(val);
 }
 function round22(n) {
   return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
@@ -55278,24 +55728,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     );
   };
   const isSafeRelativeStoragePath = (raw, allowedRoots) => {
-    const trimmed = String(raw || "").trim();
-    if (!trimmed || trimmed.length > 300) return false;
-    if (trimmed.includes("\0") || trimmed.includes("\\") || /%2e|%2f|%5c/i.test(trimmed)) {
-      return false;
-    }
-    if (trimmed.startsWith("/") || trimmed.endsWith("/")) return false;
-    const segments = trimmed.split("/");
-    if (segments.length < 2) return false;
-    if (segments.some((s2) => !s2 || s2 === "." || s2 === ".." || s2.includes(".."))) {
-      return false;
-    }
-    if (segments.some((s2) => s2.length > 140 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s2))) {
-      return false;
-    }
-    if (allowedRoots && !allowedRoots.has(segments[0])) {
-      return false;
-    }
-    return true;
+    return isSafeStorageRelativePath(raw, allowedRoots);
   };
   const canAccessApplication = (actor, application) => {
     if (actor.role === "CUSTOMER") {
@@ -55550,7 +55983,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     const customerId = String(matched.customerId || rawId).trim();
     const rawPhoto = String(matched.photoDownloadURL ?? matched.photoUrl ?? "").trim();
-    const safePhotoUrl = isSafeRemoteHttpsUrl(rawPhoto) ? rawPhoto : null;
+    const safePhotoUrl = isSafeRemoteHttpsUrl(rawPhoto) ? rawPhoto : typeof matched.photoStoragePath === "string" && isSafeRelativeStoragePath(matched.photoStoragePath, /* @__PURE__ */ new Set(["customers"])) ? buildPrivateStorageFileUrl(matched.photoStoragePath) : null;
     const verificationStatus = String(matched.verificationStatus || "Unverified").trim();
     const mobileOtpVerifiedAt = typeof matched.mobileOtpVerifiedAt === "string" && matched.mobileOtpVerifiedAt.trim() ? matched.mobileOtpVerifiedAt.trim() : null;
     const verificationBadge = resolvePublicVerificationBadge(
@@ -55790,15 +56223,32 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (rawPan && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(rawPan)) {
       errors.panNumber = ["PAN must follow standard format AAAAA9999A (e.g., ABCDE1234F)."];
     }
-    const rawPhotoUrl = String(b.photoDownloadURL ?? b.photoUrl ?? "").trim();
+    const requestedReservedId = typeof b.reservedCustomerId === "string" ? b.reservedCustomerId.trim() : "";
+    const rawPhotoUrlInput = String(b.photoDownloadURL ?? b.photoUrl ?? "").trim();
     const rawPhotoStoragePathInput = String(b.photoStoragePath ?? "").trim();
     const rawPhotoStoragePath = rawPhotoStoragePathInput ? sanitizeText(rawPhotoStoragePathInput).slice(0, 300) : "";
     if (rawPhotoStoragePathInput && !isSafeRelativeStoragePath(rawPhotoStoragePathInput, /* @__PURE__ */ new Set(["customers"]))) {
       errors.photoStoragePath = ["Photograph storage path must be a valid path inside customers/ without traversal sequences."];
+    } else if (rawPhotoStoragePathInput) {
+      const pathOwner = rawPhotoStoragePathInput.split("/")[1] || "";
+      if (pathOwner !== "temp" && (requestedReservedId && pathOwner !== requestedReservedId || !requestedReservedId && erp.customers.some((c) => c.customerId === pathOwner))) {
+        return fail(res, "Forbidden: photoStoragePath belongs to another customer record.", 403);
+      }
     }
-    if (rawPhotoUrl && !isSafeRemoteHttpsUrl(rawPhotoUrl)) {
-      errors.photoDownloadURL = ["Photograph URL must be a valid HTTPS Firebase Storage download URL."];
+    if (rawPhotoUrlInput && !isSafeRemoteHttpsUrl(rawPhotoUrlInput)) {
+      errors.photoDownloadURL = [
+        "Photograph URL must be an authenticated backend storage path (/api/erp/storage/files/...) or valid HTTPS URL. Inline Base64 is not allowed for new registrations."
+      ];
+    } else if (rawPhotoUrlInput) {
+      const privPath = extractStoragePathFromPrivateUrl(rawPhotoUrlInput);
+      if (privPath) {
+        const privOwner = privPath.split("/")[1] || "";
+        if (privOwner !== "temp" && (requestedReservedId && privOwner !== requestedReservedId || !requestedReservedId && erp.customers.some((c) => c.customerId === privOwner))) {
+          return fail(res, "Forbidden: photoUrl cannot reference another customer folder.", 403);
+        }
+      }
     }
+    const rawPhotoUrl = rawPhotoUrlInput || (rawPhotoStoragePath && !errors.photoStoragePath ? buildPrivateStorageFileUrl(rawPhotoStoragePath) : "");
     if (Object.keys(errors).length > 0) {
       return fail(res, "Customer validation failed.", 422, errors);
     }
@@ -55806,7 +56256,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const rawReferralCode = String(
       b.referredByCode ?? b.referralCodeUsed ?? b.referredBy ?? ""
     ).trim();
-    const requestedReservedId = typeof b.reservedCustomerId === "string" ? b.reservedCustomerId.trim() : "";
     const prevDocSeqState = structuredClone(p3.docSequence.exportState());
     const prevCustomersLen = erp.customers.length;
     let allocatedReserved = false;
@@ -56024,8 +56473,19 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       }
     }
     const nextPhotoUrl = typeof b.photoDownloadURL === "string" ? b.photoDownloadURL.trim() : typeof b.photoUrl === "string" ? b.photoUrl.trim() : void 0;
-    if (nextPhotoUrl && !isSafeRemoteHttpsUrl(nextPhotoUrl)) {
-      errors.photoDownloadURL = ["Photograph URL must be a valid HTTPS download URL."];
+    const isPreservedLegacyBase64 = Boolean(nextPhotoUrl) && isValidLegacyBase64ImageDataUrl(nextPhotoUrl) && (nextPhotoUrl === customer.photoDownloadURL || nextPhotoUrl === customer.photoUrl);
+    if (nextPhotoUrl) {
+      const privatePath = extractStoragePathFromPrivateUrl(nextPhotoUrl);
+      if (privatePath) {
+        const privOwner = privatePath.split("/")[1] || "";
+        if (privOwner !== "temp" && privOwner !== customer.customerId) {
+          return fail(res, "Forbidden: photoUrl cannot reference another customer folder.", 403);
+        }
+      } else if (!isSafeRemoteHttpsUrl(nextPhotoUrl) && !isPreservedLegacyBase64) {
+        errors.photoDownloadURL = [
+          "Photograph URL must be an authenticated backend storage path (/api/erp/storage/files/...) or valid HTTPS URL."
+        ];
+      }
     }
     if (Object.keys(errors).length > 0) {
       return fail(res, "Customer validation failed.", 422, errors);
@@ -56099,6 +56559,14 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             return fail(res, "Forbidden: photoStoragePath cannot reference another customer folder.", 403);
           }
           customer.photoStoragePath = sanitizeText(rawNextPath).slice(0, 300);
+          if (!nextPhotoUrl) {
+            const derived = buildPrivateStorageFileUrl(customer.photoStoragePath);
+            customer.photoDownloadURL = derived;
+            customer.photoUrl = derived;
+            customer.photoNicVerified = true;
+            customer.photoNicVerifiedAt = customer.photoNicVerifiedAt || (/* @__PURE__ */ new Date()).toISOString();
+            customer.photoNicVerifiedBy = customer.photoNicVerifiedBy || actor.userId;
+          }
         } else if (b.clearPhoto === true) {
           customer.photoStoragePath = void 0;
         }
@@ -56632,10 +57100,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         const maskedMatch = /(\d{4})$/.exec(rawMasked.replace(/\D/g, ""));
         const aadhaarLast4 = maskedMatch ? maskedMatch[1] : void 0;
         const rawPhotoUrl = String(raw.photoDownloadURL ?? raw.photoUrl ?? "").trim();
-        const safePhotoUrl = isSafeRemoteHttpsUrl(rawPhotoUrl) ? rawPhotoUrl : void 0;
         const rawPhotoPath = typeof raw.photoStoragePath === "string" ? raw.photoStoragePath.trim() : "";
         const photoPathOwnerSeg = rawPhotoPath ? rawPhotoPath.split("/")[1] || "" : "";
         const safePhotoPath = rawPhotoPath && isSafeRelativeStoragePath(rawPhotoPath, /* @__PURE__ */ new Set(["customers"])) && (photoPathOwnerSeg === "temp" || photoPathOwnerSeg === customerId) ? sanitizeText(rawPhotoPath).slice(0, 300) : void 0;
+        const safePhotoUrl = isSafeCustomerPhotoUrl(rawPhotoUrl, { allowLegacyBase64: true }) ? rawPhotoUrl : safePhotoPath ? buildPrivateStorageFileUrl(safePhotoPath) : void 0;
         const deletedAt = typeof raw.deletedAt === "string" && raw.deletedAt.trim().length > 0 ? raw.deletedAt.trim() : null;
         const isArchived = Boolean(raw.isArchived || deletedAt);
         const segment = allowedSegments.has(String(raw.segment)) ? String(raw.segment) : "Regular";
@@ -57055,7 +57523,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             )) {
               primary.segment = rf.segment;
             }
-            if (typeof rf.photoDownloadURL === "string" && isSafeRemoteHttpsUrl(rf.photoDownloadURL.trim())) {
+            if (typeof rf.photoDownloadURL === "string" && isSafeCustomerPhotoUrl(rf.photoDownloadURL.trim(), { allowLegacyBase64: true })) {
               primary.photoDownloadURL = rf.photoDownloadURL.trim();
               primary.photoUrl = rf.photoDownloadURL.trim();
             }
@@ -59671,7 +60139,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     });
     return ok(res, enrichApplication(application, true), `${def.label} saved.`);
   });
-  app.post("/api/erp/applications/:appNo/documents", requireAuth, (req, res) => {
+  app.post("/api/erp/applications/:appNo/documents", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "documents", "ADD");
     if (!actor) return;
     const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
@@ -59692,30 +60160,56 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       fileSizeBytes
     } = req.body ?? {};
     const nameStr = String(originalName ?? "").trim();
-    const mimeStr = String(mimeType ?? "").trim();
+    const mimeStr = String(mimeType ?? "").trim().toLowerCase();
     const ext = nameStr.split(".").pop()?.toLowerCase() ?? "";
     if (!nameStr || BLOCKED_EXECUTABLE_EXTS.has(ext) || !ALLOWED_MIME_TYPES.has(mimeStr) || !(ALLOWED_EXT_MAP[mimeStr] ?? []).includes(ext)) {
       return fail(
         res,
-        "Invalid or unsafe file format. Only PDF, JPG, JPEG, and PNG documents are permitted.",
+        "Invalid or unsafe file format. Only PDF, JPG, JPEG, WEBP, and PNG documents are permitted.",
         422
       );
     }
     const rawBase64 = String(contentBase64 ?? "").replace(/^data:[^;]+;base64,/, "").trim();
+    let uploadedBinaryMeta = null;
     if (rawBase64.length > 0) {
-      return res.status(503).json({
-        success: false,
-        message: "Binary file upload is disabled because Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Register file metadata with storagePath/storageUrl once Storage is activated.",
-        data: { code: "STORAGE_NOT_ENABLED" },
-        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+      if (!isFirebaseStorageInitialized()) {
+        return res.status(503).json({
+          success: false,
+          message: "Binary file upload is disabled because Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Register file metadata with storagePath/storageUrl once Storage is activated.",
+          data: { code: "STORAGE_NOT_ENABLED" },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
+      const buffer = Buffer.from(rawBase64, "base64");
+      if (buffer.length <= 0 || buffer.length > MAX_UPLOAD_BYTES) {
+        return fail(res, "File is empty or exceeds maximum 10 MB upload limit.", 422);
+      }
+      const detected = detectDocumentOrImageMimeFromBytes(buffer);
+      const expectedNormalized = mimeStr === "image/jpg" ? "image/jpeg" : mimeStr;
+      if (!detected || detected !== expectedNormalized) {
+        return fail(res, "File content signature does not match declared document MIME type.", 422);
+      }
+      const safeDocName = sanitizeText(nameStr).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80) || "document.bin";
+      const targetPath = `applications/${application.applicationNo}/${Date.now()}_${safeDocName}`;
+      uploadedBinaryMeta = await uploadBufferToFirebaseStorage({
+        storagePath: targetPath,
+        buffer,
+        contentType: expectedNormalized,
+        originalName: safeDocName,
+        uploadedByUserId: actor.userId,
+        customMetadata: {
+          applicationNo: application.applicationNo,
+          customerId: application.customerId,
+          docKey: sanitizeText(String(docKey || "supporting_doc"))
+        }
       });
     }
-    const rawStorageUrl = typeof storageUrl === "string" ? storageUrl.trim() : "";
-    if (rawStorageUrl && !/^https:\/\/[^\s"'<>]+$/i.test(rawStorageUrl)) {
-      return fail(res, "Invalid storageUrl: only HTTPS URLs are permitted.", 422);
+    const rawStorageUrl = uploadedBinaryMeta ? uploadedBinaryMeta.privateFileUrl : typeof storageUrl === "string" ? storageUrl.trim() : "";
+    if (rawStorageUrl && !uploadedBinaryMeta && !/^https:\/\/[^\s"'<>]+$/i.test(rawStorageUrl) && !isPrivateBackendStorageUrl(rawStorageUrl)) {
+      return fail(res, "Invalid storageUrl: only authenticated storage URLs or HTTPS URLs are permitted.", 422);
     }
     const cleanStorageUrl = rawStorageUrl ? rawStorageUrl.slice(0, 1e3) : void 0;
-    const rawStoragePath = typeof storagePath === "string" ? storagePath.trim() : "";
+    const rawStoragePath = uploadedBinaryMeta ? uploadedBinaryMeta.storagePath : typeof storagePath === "string" ? storagePath.trim() : "";
     if (rawStoragePath) {
       if (!isSafeRelativeStoragePath(rawStoragePath, /* @__PURE__ */ new Set(["applications", "documents", "customers"]))) {
         return fail(res, "Invalid storagePath: path traversal or disallowed root folder detected.", 422);
@@ -59737,7 +60231,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       }
     }
     const cleanStoragePath = rawStoragePath ? sanitizeText(rawStoragePath).slice(0, 300) : void 0;
-    const resolvedBytes = Number(fileSizeBytes || 0);
+    const resolvedBytes = Number(uploadedBinaryMeta?.fileSizeBytes ?? fileSizeBytes ?? 0);
     if (!Number.isFinite(resolvedBytes) || resolvedBytes < 0) {
       return fail(res, "Invalid fileSizeBytes.", 422);
     }
@@ -59779,7 +60273,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       docKey: sanitizeText(String(docKey || "supporting_doc")),
       category: sanitizeText(String(category || "Supporting Document")),
       originalName: sanitizeText(nameStr),
-      mimeType: mimeStr,
+      mimeType: mimeStr === "image/jpg" ? "image/jpeg" : mimeStr,
       fileSizeBytes: resolvedBytes,
       contentBase64: void 0,
       storageUrl: cleanStorageUrl,
@@ -59815,11 +60309,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         document: erp.sanitizePublicDocument(newDoc),
         checklistSummary: erp.computeDocumentChecklist(application)
       },
-      "Document metadata registered (binary storage pending Storage activation).",
+      uploadedBinaryMeta ? "Document uploaded to private Firebase Storage and recorded." : "Document metadata registered.",
       201
     );
-  });
-  app.get("/api/erp/documents/:fileUuid/download", requireAuth, (req, res) => {
+  }));
+  app.get("/api/erp/documents/:fileUuid/download", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "documents", "VIEW");
     if (!actor) return;
     const doc = erp.documents.find((d) => d.fileUuid === req.params.fileUuid && !d.deletedAt);
@@ -59832,19 +60326,36 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     } else if (!canAccessApplication(actor, application)) {
       return fail(res, "Forbidden: unauthorized document download.", 403);
     }
-    return res.status(503).json({
-      success: false,
-      message: "Document file downloads are unavailable because Firebase Storage is not enabled (STORAGE_NOT_ENABLED).",
-      data: {
-        code: "STORAGE_NOT_ENABLED",
-        fileUuid: doc.fileUuid,
-        originalName: doc.originalName,
-        mimeType: doc.mimeType,
-        fileSizeBytes: doc.fileSizeBytes
-      },
-      meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
-    });
-  });
+    if (!isFirebaseStorageInitialized()) {
+      return res.status(503).json({
+        success: false,
+        message: "Document file downloads are unavailable because Firebase Storage is not enabled (STORAGE_NOT_ENABLED).",
+        data: {
+          code: "STORAGE_NOT_ENABLED",
+          fileUuid: doc.fileUuid,
+          originalName: doc.originalName,
+          mimeType: doc.mimeType,
+          fileSizeBytes: doc.fileSizeBytes
+        },
+        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+      });
+    }
+    if (!doc.storagePath || !isSafeRelativeStoragePath(doc.storagePath, ALLOWED_STORAGE_ROOTS)) {
+      return fail(res, "Document binary storagePath is not recorded for this metadata-only entry.", 404);
+    }
+    const found = await downloadFileFromFirebaseStorage(doc.storagePath);
+    if (!found) {
+      return fail(res, "Document object not found in private Firebase Storage.", 404);
+    }
+    const safeMime = ALLOWED_MIME_TYPES.has(found.contentType.toLowerCase()) ? found.contentType : "application/octet-stream";
+    const safeDownloadName = sanitizeText(doc.originalName || "document").replace(/[^a-zA-Z0-9._-]/g, "_");
+    res.setHeader("Content-Type", safeMime);
+    res.setHeader("Content-Length", String(found.sizeBytes));
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "private, no-store, max-age=0");
+    res.setHeader("Content-Disposition", `inline; filename="${safeDownloadName}"`);
+    return res.status(200).send(found.buffer);
+  }));
   app.post("/api/erp/documents/:fileUuid/verify", requireAuth, (req, res) => {
     const actor = req.authUser;
     const canVerify = actor.role !== "CUSTOMER" && (securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "applications", "APPROVE") || securityStore.hasPermission(actor, "documents", "APPROVE") || securityStore.hasPermission(actor, "documents", "EDIT"));
@@ -61582,7 +62093,107 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     });
     return ok(res, entry, "Export audit entry recorded.", 201);
   });
-  app.post("/api/erp/storage/upload", requireAuth, (req, res) => {
+  const authorizeStoragePathForActor = (actor, storagePath, action) => {
+    if (!isSafeRelativeStoragePath(storagePath, ALLOWED_STORAGE_ROOTS)) {
+      return {
+        ok: false,
+        status: 403,
+        message: "Invalid storage path: traversal or disallowed root folder detected."
+      };
+    }
+    const segments = storagePath.split("/");
+    const rootFolder = segments[0] || "";
+    const ownerSeg = segments[1] || "";
+    if (actor.role === "CUSTOMER") {
+      if (action === "DELETE") {
+        return {
+          ok: false,
+          status: 403,
+          message: "Forbidden: customers cannot delete stored objects directly."
+        };
+      }
+      if (!(/* @__PURE__ */ new Set(["customers", "documents", "csc-documents", "cscDocuments"])).has(rootFolder)) {
+        return {
+          ok: false,
+          status: 403,
+          message: "Forbidden: customers cannot access this storage folder."
+        };
+      }
+      const ownCust = resolveCustomerRecordForActor(actor);
+      if (!ownCust || !ownerSeg || ownerSeg !== ownCust.customerId) {
+        return {
+          ok: false,
+          status: 403,
+          message: "Forbidden: cross-customer storage access is strictly denied."
+        };
+      }
+      return { ok: true, rootFolder, ownerSeg };
+    }
+    if (rootFolder === "financeAttachments") {
+      const allowed = action === "DOWNLOAD" ? securityStore.isMasterAdminUser(actor) || actor.role === "AUDITOR" || securityStore.hasPermission(actor, "finance_engine", "VIEW") || securityStore.hasPermission(actor, "finance_engine", "ADD") || securityStore.hasPermission(actor, "transactions", "FINANCIAL") : securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "finance_engine", "ADD") || securityStore.hasPermission(actor, "transactions", "FINANCIAL");
+      if (!allowed) {
+        return {
+          ok: false,
+          status: 403,
+          message: "Forbidden: financeAttachments requires Finance permission."
+        };
+      }
+      return { ok: true, rootFolder, ownerSeg };
+    }
+    if (rootFolder === "companyAssets") {
+      const allowed = action === "DOWNLOAD" ? securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "settings", "VIEW") || actor.role === "MANAGER" || actor.role === "STAFF" : securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "settings", "EDIT");
+      if (!allowed) {
+        return {
+          ok: false,
+          status: 403,
+          message: "Forbidden: companyAssets requires Master Admin or settings permission."
+        };
+      }
+      return { ok: true, rootFolder, ownerSeg };
+    }
+    if (rootFolder === "employees") {
+      const allowed = action === "DOWNLOAD" ? securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "employees", "VIEW") || securityStore.hasPermission(actor, "users", "VIEW") : securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "employees", "ADD") || securityStore.hasPermission(actor, "employees", "EDIT") || securityStore.hasPermission(actor, "users", "EDIT");
+      if (!allowed) {
+        return {
+          ok: false,
+          status: 403,
+          message: "Forbidden: employees storage requires employees/HR permission."
+        };
+      }
+      return { ok: true, rootFolder, ownerSeg };
+    }
+    if (rootFolder === "customers") {
+      const allowed = action === "DOWNLOAD" ? securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "customers", "VIEW") || securityStore.hasPermission(actor, "documents", "VIEW") : action === "DELETE" ? securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "customers", "EDIT") || securityStore.hasPermission(actor, "documents", "DELETE") : securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "customers", "ADD") || securityStore.hasPermission(actor, "customers", "EDIT") || securityStore.hasPermission(actor, "documents", "ADD");
+      if (!allowed) {
+        return {
+          ok: false,
+          status: 403,
+          message: "Forbidden: missing customer storage permission."
+        };
+      }
+      return { ok: true, rootFolder, ownerSeg };
+    }
+    if (rootFolder === "applications" && ownerSeg) {
+      const linkedApp = erp.applications.find((a) => a.applicationNo === ownerSeg);
+      if (linkedApp && !canAccessApplication(actor, linkedApp)) {
+        return {
+          ok: false,
+          status: 403,
+          message: "Forbidden: unauthorized application storage access."
+        };
+      }
+    }
+    const allowedDocRole = action === "DOWNLOAD" ? securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "documents", "VIEW") || securityStore.hasPermission(actor, "applications", "VIEW") || securityStore.hasPermission(actor, "customers", "VIEW") : action === "DELETE" ? securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "documents", "DELETE") || securityStore.hasPermission(actor, "documents", "EDIT") : securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "documents", "ADD") || securityStore.hasPermission(actor, "customers", "ADD") || securityStore.hasPermission(actor, "customers", "EDIT") || securityStore.hasPermission(actor, "applications", "ADD") || securityStore.hasPermission(actor, "applications", "EDIT");
+    if (!allowedDocRole) {
+      return {
+        ok: false,
+        status: 403,
+        message: "Forbidden: missing document permission for this storage folder."
+      };
+    }
+    return { ok: true, rootFolder, ownerSeg };
+  };
+  app.post("/api/erp/storage/upload", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = req.authUser;
     const rawFolderStr = String(req.body?.folder || "").trim();
     if (!rawFolderStr || rawFolderStr.includes("\0") || rawFolderStr.includes("\\") || /%2e|%2f|%5c/i.test(rawFolderStr) || rawFolderStr.split("/").map((s2) => s2.trim()).some((s2) => s2 === "." || s2 === ".." || s2.includes(".."))) {
@@ -61590,27 +62201,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     const rawFolder = rawFolderStr.split("/").map((s2) => s2.trim()).filter(Boolean);
     const rootFolder = rawFolder[0] || "";
-    const allowedRoots = /* @__PURE__ */ new Set(["customers", "applications", "financeAttachments", "companyAssets", "documents", "csc-documents"]);
-    if (!rootFolder || !allowedRoots.has(rootFolder)) {
+    if (!rootFolder || !ALLOWED_STORAGE_ROOTS.has(rootFolder)) {
       return fail(res, "Invalid or unpermitted storage folder.", 403);
-    }
-    if (rootFolder === "financeAttachments" && !securityStore.hasPermission(actor, "finance_engine", "ADD") && !securityStore.hasPermission(actor, "transactions", "FINANCIAL")) {
-      return fail(res, "Forbidden: financeAttachments requires finance_engine.ADD or transactions.FINANCIAL permission.", 403);
-    }
-    if (rootFolder === "companyAssets" && !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
-      return fail(res, "Forbidden: companyAssets requires Master Admin or settings.EDIT permission.", 403);
-    }
-    if (actor.role === "CUSTOMER") {
-      if (rootFolder !== "documents" && rootFolder !== "customers" && rootFolder !== "csc-documents") {
-        return fail(res, "Forbidden: customers cannot upload to this folder.", 403);
-      }
-      const ownCust = resolveCustomerRecordForActor(actor);
-      const targetOwnerSeg = rawFolder[1] || "";
-      if (!ownCust || !targetOwnerSeg || targetOwnerSeg !== ownCust.customerId) {
-        return fail(res, "Forbidden: customers can only target their own customerId folder.", 403);
-      }
-    } else if ((rootFolder === "customers" || rootFolder === "applications" || rootFolder === "documents" || rootFolder === "csc-documents") && !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "documents", "ADD") && !securityStore.hasPermission(actor, "customers", "ADD") && !securityStore.hasPermission(actor, "customers", "EDIT") && !securityStore.hasPermission(actor, "applications", "ADD") && !securityStore.hasPermission(actor, "applications", "EDIT")) {
-      return fail(res, "Forbidden: missing document upload permission for this storage folder.", 403);
     }
     const rawFileNameInput = String(req.body?.fileName || `file_${Date.now()}.png`).trim();
     if (rawFileNameInput.includes("..") || rawFileNameInput.includes("/") || rawFileNameInput.includes("\\") || rawFileNameInput.includes("\0")) {
@@ -61623,32 +62215,230 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const folder = rawFolder.join("/");
     const safeFileName = sanitizeText(rawFileNameInput).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
     const storagePath = `${folder}/${safeFileName || "upload.bin"}`;
-    return res.status(503).json({
-      success: false,
-      message: "Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Enable billing and bucket before uploading files.",
-      data: {
-        code: "STORAGE_NOT_ENABLED",
-        storagePathRequested: storagePath
+    const authz = authorizeStoragePathForActor(actor, storagePath, "UPLOAD");
+    if (!authz.ok) {
+      return fail(res, authz.message, authz.status);
+    }
+    const imageOnly = Boolean(req.body?.imageOnly) || rootFolder === "customers";
+    const rawContentType = String(req.body?.contentType || req.body?.mimeType || "").trim().toLowerCase();
+    const normalizedDeclaredMime = rawContentType === "image/jpg" ? "image/jpeg" : rawContentType;
+    if (imageOnly) {
+      if (normalizedDeclaredMime && !ALLOWED_CUSTOMER_PHOTO_MIMES.has(normalizedDeclaredMime)) {
+        return fail(res, "Invalid image MIME type. Only JPG, JPEG, PNG, and WEBP are allowed.", 422);
+      }
+      if (reqExt && !ALLOWED_CUSTOMER_PHOTO_EXTS.has(reqExt)) {
+        return fail(res, "Invalid image file extension. Only JPG, JPEG, PNG, and WEBP are allowed.", 422);
+      }
+    } else if (normalizedDeclaredMime && !ALLOWED_MIME_TYPES.has(normalizedDeclaredMime) && !(/* @__PURE__ */ new Set(["text/csv", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"])).has(
+      normalizedDeclaredMime
+    )) {
+      return fail(res, `Unsupported document MIME type (${normalizedDeclaredMime}).`, 422);
+    }
+    const rawBase64Input = String(req.body?.base64 ?? req.body?.contentBase64 ?? "").replace(/^data:[^;]+;base64,/, "").trim();
+    const maxBytes = imageOnly ? MAX_CUSTOMER_PHOTO_BYTES : MAX_UPLOAD_BYTES;
+    const buffer = rawBase64Input ? Buffer.from(rawBase64Input, "base64") : Buffer.alloc(0);
+    if (buffer.length > maxBytes) {
+      return fail(
+        res,
+        imageOnly ? "Photograph exceeds maximum 5 MB upload limit." : "Document exceeds maximum 10 MB upload limit.",
+        422
+      );
+    }
+    if (!isFirebaseStorageInitialized()) {
+      return res.status(503).json({
+        success: false,
+        message: "Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Configure Firebase Admin credentials and bucket before uploading files.",
+        data: {
+          code: "STORAGE_NOT_ENABLED",
+          storagePathRequested: storagePath
+        },
+        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+      });
+    }
+    if (buffer.length <= 0) {
+      return fail(res, "File payload (base64) is required for storage upload.", 422);
+    }
+    const detectedMime = imageOnly ? detectImageMimeFromBytes(buffer) : detectDocumentOrImageMimeFromBytes(buffer);
+    if (imageOnly) {
+      if (!detectedMime || !ALLOWED_CUSTOMER_PHOTO_MIMES.has(detectedMime)) {
+        return fail(res, "Uploaded image content signature failed validation (JPG, PNG, WEBP only).", 422);
+      }
+      if (normalizedDeclaredMime && detectedMime !== normalizedDeclaredMime) {
+        return fail(res, "Declared image MIME type does not match actual image file signature.", 422);
+      }
+    } else if (normalizedDeclaredMime && ALLOWED_MIME_TYPES.has(normalizedDeclaredMime) && detectedMime && detectedMime !== normalizedDeclaredMime) {
+      return fail(res, "Declared file MIME type does not match file signature.", 422);
+    }
+    const effectiveMime = detectedMime || normalizedDeclaredMime || "application/octet-stream";
+    const uploaded = await uploadBufferToFirebaseStorage({
+      storagePath,
+      buffer,
+      contentType: effectiveMime,
+      originalName: safeFileName || "upload.bin",
+      uploadedByUserId: actor.userId,
+      customMetadata: {
+        ownerFolder: authz.rootFolder,
+        ownerSegment: authz.ownerSeg
+      }
+    });
+    return ok(
+      res,
+      {
+        storagePath: uploaded.storagePath,
+        downloadUrl: uploaded.privateFileUrl,
+        photoStoragePath: uploaded.storagePath,
+        photoDownloadURL: uploaded.privateFileUrl,
+        fileSizeBytes: uploaded.fileSizeBytes,
+        mimeType: uploaded.contentType,
+        bucketName: uploaded.bucketName
       },
-      meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
-    });
+      "File uploaded privately via Firebase Admin SDK.",
+      201
+    );
+  }));
+  app.get("/api/erp/storage/files/*", requireAuth, safeAsyncHandler(async (req, res) => {
+    const actor = req.authUser;
+    const rawOrigPath = String(req.originalUrl || req.url || "").split("?")[0];
+    const prefix = "/api/erp/storage/files/";
+    const rawSuffix = rawOrigPath.startsWith(prefix) ? rawOrigPath.slice(prefix.length) : String(req.params[0] || "");
+    if (!rawSuffix || /%2e|%5c|\\/i.test(rawSuffix) || rawSuffix.includes("\0") || rawSuffix.includes("..")) {
+      return fail(res, "Invalid storage file path: traversal sequences are prohibited.", 403);
+    }
+    let decodedPath = "";
+    try {
+      decodedPath = decodeURIComponent(rawSuffix).replace(/^\/+/, "").trim();
+    } catch {
+      return fail(res, "Malformed storage file path.", 400);
+    }
+    const authz = authorizeStoragePathForActor(actor, decodedPath, "DOWNLOAD");
+    if (!authz.ok) {
+      return fail(res, authz.message, authz.status);
+    }
+    if (!isFirebaseStorageInitialized()) {
+      return res.status(503).json({
+        success: false,
+        message: "Firebase Storage is not enabled (STORAGE_NOT_ENABLED).",
+        data: { code: "STORAGE_NOT_ENABLED" },
+        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+      });
+    }
+    if (String(req.query.metadata || "") === "1") {
+      const meta = await getFirebaseStorageFileMetadata(decodedPath);
+      if (!meta) return fail(res, "Stored file not found.", 404);
+      return ok(res, {
+        exists: true,
+        storagePath: decodedPath,
+        contentType: meta.contentType || "application/octet-stream",
+        sizeBytes: Number(meta.size || 0),
+        updated: meta.updated || null
+      });
+    }
+    const found = await downloadFileFromFirebaseStorage(decodedPath);
+    if (!found) {
+      return fail(res, "Stored file not found.", 404);
+    }
+    const lowerMime = found.contentType.toLowerCase();
+    const safeMime = ALLOWED_MIME_TYPES.has(lowerMime) || lowerMime === "text/csv" ? found.contentType : "application/octet-stream";
+    const fileName = sanitizeText(decodedPath.split("/").pop() || "file").replace(/[^a-zA-Z0-9._-]/g, "_");
+    res.setHeader("Content-Type", safeMime);
+    res.setHeader("Content-Length", String(found.sizeBytes));
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "private, no-store, max-age=0");
+    res.setHeader("Content-Disposition", `inline; filename="${fileName}"`);
+    return res.status(200).send(found.buffer);
+  }));
+  app.delete("/api/erp/storage/files/*", requireAuth, safeAsyncHandler(async (req, res) => {
+    const actor = req.authUser;
+    const rawOrigPath = String(req.originalUrl || req.url || "").split("?")[0];
+    const prefix = "/api/erp/storage/files/";
+    const rawSuffix = rawOrigPath.startsWith(prefix) ? rawOrigPath.slice(prefix.length) : String(req.params[0] || "");
+    if (!rawSuffix || /%2e|%5c|\\/i.test(rawSuffix) || rawSuffix.includes("\0") || rawSuffix.includes("..")) {
+      return fail(res, "Invalid storage file path: traversal sequences are prohibited.", 403);
+    }
+    let decodedPath = "";
+    try {
+      decodedPath = decodeURIComponent(rawSuffix).replace(/^\/+/, "").trim();
+    } catch {
+      return fail(res, "Malformed storage file path.", 400);
+    }
+    const authz = authorizeStoragePathForActor(actor, decodedPath, "DELETE");
+    if (!authz.ok) {
+      return fail(res, authz.message, authz.status);
+    }
+    if (!isFirebaseStorageInitialized()) {
+      return res.status(503).json({
+        success: false,
+        message: "Firebase Storage is not enabled (STORAGE_NOT_ENABLED).",
+        data: { code: "STORAGE_NOT_ENABLED" },
+        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+      });
+    }
+    const deleted = await deleteFileFromFirebaseStorage(decodedPath);
+    return ok(res, { deleted, storagePath: decodedPath }, deleted ? "File deleted." : "File not found in storage.");
+  }));
+  app.use("/api/erp/storage/files", requireAuth, (_req, res) => {
+    return fail(res, "Invalid storage file path or unsupported method.", 404);
   });
-  app.use("/api/erp/storage/files", (_req, res) => {
-    return res.status(503).json({
-      success: false,
-      message: "Firebase Storage is not enabled (STORAGE_NOT_ENABLED).",
-      data: { code: "STORAGE_NOT_ENABLED" },
-      meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
-    });
-  });
-  app.get("/api/erp/storage/proxy-image", requireAuth, (_req, res) => {
-    return res.status(503).json({
-      success: false,
-      message: "Firebase Storage is not enabled (STORAGE_NOT_ENABLED).",
-      data: { code: "STORAGE_NOT_ENABLED" },
-      meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
-    });
-  });
+  app.get("/api/erp/storage/proxy-image", requireAuth, safeAsyncHandler(async (req, res) => {
+    const actor = req.authUser;
+    const rawUrl = String(req.query.url || "").trim();
+    if (!rawUrl) {
+      return fail(res, "Missing required image url query parameter.", 400);
+    }
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return fail(res, "Invalid image URL.", 400);
+    }
+    if (parsed.protocol !== "https:" || parsed.hostname !== "firebasestorage.googleapis.com" && parsed.hostname !== "storage.googleapis.com") {
+      return fail(res, "Forbidden: proxy-image only permits verified Firebase Storage bucket objects.", 403);
+    }
+    let objectPath = "";
+    let bucketFromUrl = "";
+    if (parsed.hostname === "firebasestorage.googleapis.com") {
+      const m = /^\/v0\/b\/([^/]+)\/o\/(.+)$/.exec(parsed.pathname);
+      if (!m) {
+        return fail(res, "Forbidden: invalid Firebase Storage object path.", 403);
+      }
+      bucketFromUrl = decodeURIComponent(m[1]).trim();
+      objectPath = decodeURIComponent(m[2]).replace(/^\/+/, "").trim();
+    } else {
+      const segs = parsed.pathname.replace(/^\/+/, "").split("/");
+      bucketFromUrl = decodeURIComponent(segs.shift() || "").trim();
+      objectPath = decodeURIComponent(segs.join("/")).trim();
+    }
+    const allowedBuckets = /* @__PURE__ */ new Set([
+      TARGET_FIREBASE_STORAGE_BUCKET,
+      `${TARGET_FIREBASE_STORAGE_BUCKET.replace(".firebasestorage.app", "")}.appspot.com`
+    ]);
+    if (!bucketFromUrl || !allowedBuckets.has(bucketFromUrl)) {
+      return fail(res, "Forbidden: target storage bucket is not permitted.", 403);
+    }
+    const authz = authorizeStoragePathForActor(actor, objectPath, "DOWNLOAD");
+    if (!authz.ok) {
+      return fail(res, authz.message, authz.status);
+    }
+    if (!isFirebaseStorageInitialized()) {
+      return res.status(503).json({
+        success: false,
+        message: "Firebase Storage is not enabled (STORAGE_NOT_ENABLED).",
+        data: { code: "STORAGE_NOT_ENABLED" },
+        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+      });
+    }
+    const found = await downloadFileFromFirebaseStorage(objectPath);
+    if (!found) {
+      return fail(res, "Stored image not found.", 404);
+    }
+    const lowerMime = found.contentType.toLowerCase();
+    const safeMime = ALLOWED_CUSTOMER_PHOTO_MIMES.has(lowerMime) ? found.contentType : "application/octet-stream";
+    res.setHeader("Content-Type", safeMime);
+    res.setHeader("Content-Length", String(found.sizeBytes));
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "private, no-store, max-age=0");
+    return res.status(200).send(found.buffer);
+  }));
 }
 
 // server/rewardsRoutes.ts
@@ -86606,7 +87396,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     if (orderId) list = list.filter((d) => d.orderId === orderId);
     return ok7(res, list);
   });
-  app.post("/api/csc/documents", requireAuth, (req, res) => {
+  app.post("/api/csc/documents", requireAuth, async (req, res) => {
     const actor = req.authUser;
     const rawBody = req.body ?? {};
     const requestedCustomerId = typeof rawBody.customerId === "string" ? rawBody.customerId.trim() : "";
@@ -86648,17 +87438,66 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
       }
     }
     const rawBase64 = String(rawBody.contentBase64 ?? "").replace(/^data:[^;]+;base64,/, "").trim();
+    const docBody = { ...rawBody };
+    delete docBody.contentBase64;
     if (rawBase64.length > 0) {
-      return res.status(503).json({
-        success: false,
-        message: "Binary or Base64 uploads are disabled because Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Record file metadata only.",
-        data: { code: "STORAGE_NOT_ENABLED" },
-        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
-      });
+      if (!isFirebaseStorageInitialized()) {
+        return res.status(503).json({
+          success: false,
+          message: "Binary or Base64 uploads are disabled because Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Record file metadata only.",
+          data: { code: "STORAGE_NOT_ENABLED" },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
+      const buffer = Buffer.from(rawBase64, "base64");
+      if (buffer.length <= 0 || buffer.length > MAX_DOCUMENT_STORAGE_BYTES) {
+        return fail7(res, "Document size must be between 1 byte and 10 MB.", 422);
+      }
+      const safeName = String(rawBody.docName || rawBody.fileName || "document.pdf").replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 80) || "document.pdf";
+      const declaredMime = String(rawBody.mimeType || rawBody.contentType || "application/pdf").toLowerCase();
+      const detectedMime = detectDocumentOrImageMimeFromBytes(buffer);
+      const allowedSpreadsheetMimes = /* @__PURE__ */ new Set([
+        "text/csv",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+      ]);
+      const resolvedMime = detectedMime || (allowedSpreadsheetMimes.has(declaredMime) ? declaredMime : "");
+      if (!resolvedMime) {
+        return fail7(res, "Unsupported or invalid document binary signature.", 422);
+      }
+      const ownerFolder = requestedCustomerId ? requestedCustomerId.replace(/[^a-zA-Z0-9_-]/g, "") : "general";
+      const targetPath = `documents/csc/${ownerFolder}/${Date.now()}_${safeName}`;
+      try {
+        const uploaded = await uploadBufferToFirebaseStorage({
+          storagePath: targetPath,
+          buffer,
+          contentType: resolvedMime,
+          originalName: safeName,
+          uploadedByUserId: actor.userId,
+          customMetadata: {
+            customerId: requestedCustomerId || ""
+          }
+        });
+        docBody.storagePath = uploaded.storagePath;
+        docBody.storageUrl = buildPrivateStorageFileUrl(uploaded.storagePath);
+        docBody.fileSizeBytes = uploaded.fileSizeBytes;
+        docBody.mimeType = uploaded.contentType;
+      } catch (storageErr) {
+        const code = storageErr && typeof storageErr === "object" && "code" in storageErr ? String(storageErr.code || "STORAGE_UNAVAILABLE") : "STORAGE_UNAVAILABLE";
+        const statusCode = storageErr && typeof storageErr === "object" && "statusCode" in storageErr ? Number(storageErr.statusCode || 503) : 503;
+        return res.status(statusCode).json({
+          success: false,
+          message: storageErr instanceof Error ? storageErr.message : "Firebase Storage upload unavailable.",
+          data: { code },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
     }
     try {
-      const doc = cscStore.uploadDocument(rawBody, actor.userId);
-      return ok7(res, doc, "Document metadata recorded.", 201);
+      const doc = cscStore.uploadDocument(
+        docBody,
+        actor.userId
+      );
+      return ok7(res, doc, "Document uploaded & metadata recorded.", 201);
     } catch (err) {
       return fail7(res, err instanceof Error ? err.message : "Document metadata save failed.", 422);
     }
@@ -88424,7 +89263,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     const { user, session, rawToken, source, cookies } = resolved;
     if (options.verifyRemoteSession || isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
       const reqPath = (req.originalUrl || req.path || "").split("?")[0];
-      const forceRemoteCheck = reqPath.startsWith("/api/auth/") || reqPath.startsWith("/api/users") || reqPath.startsWith("/api/v1/security") || reqPath.startsWith("/api/security");
+      const forceRemoteCheck = reqPath.startsWith("/api/auth/") || reqPath.startsWith("/api/users") || reqPath.startsWith("/api/v1/security") || reqPath.startsWith("/api/security") || reqPath.startsWith("/api/erp/storage/");
       const lastChecked = remoteSessionCheckAt.get(session.tokenHash) ?? 0;
       if (options.verifyRemoteSession || forceRemoteCheck || Date.now() - lastChecked > 3e3) {
         try {

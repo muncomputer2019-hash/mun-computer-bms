@@ -1107,7 +1107,8 @@ export function createApp(
         reqPath.startsWith('/api/auth/') ||
         reqPath.startsWith('/api/users') ||
         reqPath.startsWith('/api/v1/security') ||
-        reqPath.startsWith('/api/security');
+        reqPath.startsWith('/api/security') ||
+        reqPath.startsWith('/api/erp/storage/');
       const lastChecked = remoteSessionCheckAt.get(session.tokenHash) ?? 0;
       if (options.verifyRemoteSession || forceRemoteCheck || Date.now() - lastChecked > 3000) {
         try {

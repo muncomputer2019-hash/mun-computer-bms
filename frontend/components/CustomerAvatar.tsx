@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { getAuthToken, resolveApiUrl } from '../services/authTokenStorage';
 import { isSafeRemotePhotoUrl } from '../utils/customerValidation';
 
 interface CustomerAvatarProps {
@@ -32,14 +33,30 @@ export const CustomerAvatar: React.FC<CustomerAvatarProps> = ({
 }) => {
   const safeFallback = fallbackSrc && isSafeRemotePhotoUrl(fallbackSrc) ? fallbackSrc : '';
   const safeDirect = src && isSafeRemotePhotoUrl(src) ? src : '';
-  const initialPrimary = safeFallback || safeDirect;
+  const initialPrimaryRaw = safeFallback || safeDirect;
+  const initialPrimary = initialPrimaryRaw.startsWith('/api/')
+    ? resolveApiUrl(initialPrimaryRaw)
+    : initialPrimaryRaw;
 
   const [activeSrc, setActiveSrc] = useState<string>(initialPrimary);
   const [triedProxy, setTriedProxy] = useState(false);
+  const [triedAuthedBlob, setTriedAuthedBlob] = useState(false);
+  const objectUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
     setActiveSrc(initialPrimary);
     setTriedProxy(false);
+    setTriedAuthedBlob(false);
+    return () => {
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
+      }
+    };
   }, [initialPrimary]);
 
   const handleImageError = () => {
@@ -49,11 +66,43 @@ export const CustomerAvatar: React.FC<CustomerAvatarProps> = ({
       /^https:\/\//i.test(activeSrc)
     ) {
       setTriedProxy(true);
-      setActiveSrc(`/api/erp/storage/proxy-image?url=${encodeURIComponent(activeSrc)}`);
+      setActiveSrc(resolveApiUrl(`/api/erp/storage/proxy-image?url=${encodeURIComponent(activeSrc)}`));
       return;
     }
-    if (safeDirect && activeSrc === safeFallback && safeDirect !== safeFallback) {
-      setActiveSrc(safeDirect);
+    if (!triedAuthedBlob && activeSrc && activeSrc.includes('/api/erp/storage/')) {
+      setTriedAuthedBlob(true);
+      const token = getAuthToken();
+      if (token || activeSrc.startsWith('/api/')) {
+        void fetch(activeSrc, {
+          credentials: 'include',
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        })
+          .then(async (res) => {
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            const blob = await res.blob();
+            if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
+            const blobUrl = URL.createObjectURL(blob);
+            objectUrlRef.current = blobUrl;
+            setActiveSrc(blobUrl);
+          })
+          .catch(() => {
+            const resolvedDirect = safeDirect.startsWith('/api/')
+              ? resolveApiUrl(safeDirect)
+              : safeDirect;
+            if (resolvedDirect && activeSrc !== resolvedDirect) {
+              setActiveSrc(resolvedDirect);
+            } else {
+              setActiveSrc('');
+            }
+          });
+        return;
+      }
+    }
+    const resolvedDirect = safeDirect.startsWith('/api/')
+      ? resolveApiUrl(safeDirect)
+      : safeDirect;
+    if (resolvedDirect && activeSrc !== resolvedDirect && safeFallback !== safeDirect) {
+      setActiveSrc(resolvedDirect);
       return;
     }
     setActiveSrc('');

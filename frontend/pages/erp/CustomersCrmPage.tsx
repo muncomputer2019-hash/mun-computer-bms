@@ -82,7 +82,6 @@ import {
   subscribeCustomersFromFirestore,
 } from '../../services/customerFirestore';
 import {
-  deleteCustomerPhotoFromStorage,
   uploadCustomerPhotoToStorage,
 } from '../../services/customerPhotoStorage';
 import {
@@ -181,12 +180,17 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
   const [fieldNotices, setFieldNotices] = useState<Record<string, string>>({});
   const [reservedRegIds, setReservedRegIds] = useState<{ customerId: string; referenceNo: string } | null>(null);
 
+  const [retryingPhotoUpload, setRetryingPhotoUpload] = useState(false);
+  const createdCustomerIdRef = useRef<string | null>(null);
   const [registrationSuccess, setRegistrationSuccess] = useState<{
     customer: ErpCustomerItem;
     customerId: string;
     referenceNo: string;
     photoDownloadURL?: string;
     photoFallbackDataUrl?: string;
+    photoUploadPending?: boolean;
+    photoUploadError?: string | null;
+    pendingRetryPhoto?: SelectedCustomerPhoto | null;
   } | null>(null);
   const [form, setForm] = useState({
     fullName: '',
@@ -842,6 +846,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     setCreateError(null);
     setDupOverridePrompt(null);
     setReservedRegIds(null);
+    createdCustomerIdRef.current = null;
     setNewConsents(createDefaultConsentsState());
   }, []);
 
@@ -883,8 +888,118 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     return Object.keys(validateRegistrationForm()).length > 0;
   }, [validateRegistrationForm]);
 
+  const bindUploadedPhotoToCustomer = async (
+    baseCustomer: ErpCustomerItem,
+    photo: SelectedCustomerPhoto
+  ): Promise<ErpCustomerItem> => {
+    setPhotoUploadProgress(0);
+    setPhotoUploadStatus('Uploading photograph via authenticated backend storage (0%)...');
+
+    const uploadResult = await uploadCustomerPhotoToStorage({
+      customerId: baseCustomer.customerId,
+      file: photo.file,
+      fileName: photo.fileName,
+      onProgress: (pct) => {
+        setPhotoUploadProgress(pct);
+        setPhotoUploadStatus(
+          pct >= 100
+            ? 'Confirming uploaded photograph with server...'
+            : `Uploading photograph via authenticated backend storage (${pct}%)...`
+        );
+      },
+    });
+
+    const verifiedAt = new Date().toISOString();
+    const photoPatch: Partial<ErpCustomerItem> = {
+      photoStoragePath: uploadResult.photoStoragePath,
+      photoDownloadURL: uploadResult.photoDownloadURL,
+      photoUrl: uploadResult.photoDownloadURL,
+      photoNicVerified: true,
+      photoNicVerifiedAt: verifiedAt,
+      photoNicVerifiedBy: currentUser.userId,
+    };
+
+    const updatedRes = await erpApi.updateCustomer(baseCustomer.customerId, photoPatch);
+    const mergedUpdated: ErpCustomerItem = {
+      ...baseCustomer,
+      ...updatedRes.data,
+      ...photoPatch,
+    };
+    await saveCustomerToFirestore(mergedUpdated);
+    const updatedCustomer = upsertCachedCustomer(
+      normalizeCustomerRecord(mergedUpdated),
+      { allowUntombstone: true }
+    );
+    setCachedCustomers(loadCachedCustomers());
+    setOptimisticCustomers((prev) => [
+      updatedCustomer,
+      ...prev.filter((c) => c.customerId !== updatedCustomer.customerId),
+    ]);
+    setApiCustomers((prev) => [
+      updatedCustomer,
+      ...prev.filter((c) => c.customerId !== updatedCustomer.customerId),
+    ]);
+    if (activeFirebaseUid) {
+      setFirestoreCustomers((prev) => [
+        updatedCustomer,
+        ...prev.filter((c) => c.customerId !== updatedCustomer.customerId),
+      ]);
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('mun:customers-changed'));
+    }
+    setPhotoUploadStatus('Photograph uploaded & verified in Firebase Storage.');
+    return updatedCustomer;
+  };
+
+  const handleRetryRegisteredCustomerPhoto = async () => {
+    if (!registrationSuccess?.pendingRetryPhoto || retryingPhotoUpload) return;
+    setRetryingPhotoUpload(true);
+    setPhotoUploadProgress(0);
+    try {
+      const updatedCustomer = await bindUploadedPhotoToCustomer(
+        registrationSuccess.customer,
+        registrationSuccess.pendingRetryPhoto
+      );
+      setRegistrationSuccess({
+        customer: updatedCustomer,
+        customerId: updatedCustomer.customerId,
+        referenceNo: registrationSuccess.referenceNo,
+        photoDownloadURL: resolveCustomerPhotoCandidate(updatedCustomer) || undefined,
+        photoUploadPending: false,
+        photoUploadError: null,
+        pendingRetryPhoto: null,
+      });
+      onShowToastRef.current(
+        'success',
+        'Photograph Upload Confirmed',
+        `${updatedCustomer.customerId} photograph bound without duplicating customer record.`
+      );
+    } catch (retryErr) {
+      const retryMsg = extractFriendlyErrorMessage(
+        retryErr,
+        'Photograph upload failed. Customer record remains saved; you can retry when storage is available.'
+      );
+      setRegistrationSuccess((prev) =>
+        prev
+          ? {
+              ...prev,
+              photoUploadPending: true,
+              photoUploadError: retryMsg,
+            }
+          : prev
+      );
+      onShowToastRef.current('error', 'Photograph Upload Pending', retryMsg);
+    } finally {
+      setRetryingPhotoUpload(false);
+      setPhotoUploadProgress(null);
+      setPhotoUploadStatus(null);
+    }
+  };
+
   const handleCreateCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingCustomer) return;
     setCreateError(null);
     const nextErrors = validateRegistrationForm();
     if (Object.keys(nextErrors).length > 0) {
@@ -901,165 +1016,179 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     const cleanAadhaar = form.aadhaarNumber.trim();
     const cleanPin = form.pinCode.trim();
     const cleanPan = form.panNumber.trim().toUpperCase();
+    const pendingPhoto = selectedPhoto;
 
     setSavingCustomer(true);
     setPhotoUploadProgress(null);
     setPhotoUploadStatus(null);
-    let createdApiCustomerId: string | null = null;
-    let uploadedPhotoStoragePath: string | null = null;
 
     try {
       await waitForFirebaseAuthReady();
 
-      // Step 2: Reserve sequential Customer ID & Reference Number synchronized against Firestore & durable cache
-      const maxFsSeq = Math.max(
-        await getMaxFirestoreCustomerSequence(),
-        getMaxCachedCustomerSequence()
-      );
-      const backendAlloc = reservedRegIds
-        ? reservedRegIds
-        : (
-            await erpApi.reserveCustomerId({
-              fullName: cleanName,
-              mobile: cleanMobile,
-              village: cleanVillage,
-              aadhaarNumber: cleanAadhaar,
-              pinCode: cleanPin,
-              panNumber: cleanPan,
-              minSequence: maxFsSeq,
-              overrideDuplicateReason: form.overrideDuplicateReason.trim() || undefined,
-            })
-          ).data;
+      let savedCustomer: ErpCustomerItem | null = createdCustomerIdRef.current
+        ? mergedCustomers.find((c) => c.customerId === createdCustomerIdRef.current) ||
+          customers.find((c) => c.customerId === createdCustomerIdRef.current) ||
+          null
+        : null;
 
-      const allocated = await ensureFirestoreUniqueCustomerAllocation({
-        candidateId: backendAlloc.customerId,
-        referenceNo: backendAlloc.referenceNo,
-        mobile: cleanMobile,
-        aadhaarNumber: cleanAadhaar,
-        overrideDuplicateReason: form.overrideDuplicateReason.trim() || undefined,
-      });
-      setReservedRegIds({ customerId: allocated.customerId, referenceNo: allocated.referenceNo });
+      if (!savedCustomer) {
+        // Step 1: Reserve sequential Customer ID & Reference Number synchronized against Firestore & durable cache
+        const maxFsSeq = Math.max(
+          await getMaxFirestoreCustomerSequence(),
+          getMaxCachedCustomerSequence()
+        );
+        const backendAlloc = reservedRegIds
+          ? reservedRegIds
+          : (
+              await erpApi.reserveCustomerId({
+                fullName: cleanName,
+                mobile: cleanMobile,
+                village: cleanVillage,
+                aadhaarNumber: cleanAadhaar,
+                pinCode: cleanPin,
+                panNumber: cleanPan,
+                minSequence: maxFsSeq,
+                overrideDuplicateReason: form.overrideDuplicateReason.trim() || undefined,
+              })
+            ).data;
 
-      // Step 3: Upload selected photograph to Firebase Storage & verify metadata before saving Firestore doc
-      let photoStoragePath = '';
-      let photoDownloadURL = '';
-
-      if (selectedPhoto) {
-        setPhotoUploadProgress(0);
-        setPhotoUploadStatus('Uploading photograph to Firebase Storage (0%)...');
-
-        const uploadResult = await uploadCustomerPhotoToStorage({
-          customerId: allocated.customerId,
-          file: selectedPhoto.file,
-          fileName: selectedPhoto.fileName,
-          onProgress: (pct) => {
-            setPhotoUploadProgress(pct);
-            setPhotoUploadStatus(
-              pct >= 100
-                ? 'Verifying uploaded photograph in Firebase Storage...'
-                : `Uploading photograph to Firebase Storage (${pct}%)...`
-            );
-          },
+        const allocated = await ensureFirestoreUniqueCustomerAllocation({
+          candidateId: backendAlloc.customerId,
+          referenceNo: backendAlloc.referenceNo,
+          mobile: cleanMobile,
+          aadhaarNumber: cleanAadhaar,
+          overrideDuplicateReason: form.overrideDuplicateReason.trim() || undefined,
         });
+        setReservedRegIds({ customerId: allocated.customerId, referenceNo: allocated.referenceNo });
 
-        photoStoragePath = uploadResult.photoStoragePath;
-        photoDownloadURL = uploadResult.photoDownloadURL;
-        uploadedPhotoStoragePath = uploadResult.photoStoragePath;
-        setPhotoUploadStatus('Photograph uploaded & verified in Firebase Storage.');
-      }
+        // Step 2: Save Customer record FIRST so storage unavailability never blocks or duplicates customer creation
+        setPhotoUploadStatus('Saving customer registration record...');
+        const payload = {
+          ...form,
+          reservedCustomerId: allocated.customerId,
+          referenceNo: allocated.referenceNo,
+          fullName: cleanName,
+          mobile: cleanMobile,
+          whatsapp: cleanWhatsapp,
+          village: cleanVillage,
+          district: form.district.trim() || 'Murshidabad',
+          country: form.country.trim() || 'India',
+          pinCode: cleanPin,
+          aadhaarNumber: cleanAadhaar,
+          panNumber: cleanPan,
+          photoStoragePath: '',
+          photoDownloadURL: '',
+          photoUrl: '',
+          photoNicVerified: false,
+          photoNicVerifiedAt: null,
+          photoNicVerifiedBy: null,
+          segment: form.segment || 'Regular',
+          consents: CONSENT_LABELS.map((c) => ({
+            category: c.key,
+            granted: Boolean(newConsents[c.key]),
+            verificationMethod: 'Digital Signature',
+          })),
+        };
+        const res = await erpApi.createCustomer(payload);
+        createdCustomerIdRef.current = res.data.customerId || allocated.customerId;
 
-      // Step 4: Record customer in Express ERP backend
-      const hasVerifiedPhoto = Boolean(photoDownloadURL && isSafeRemotePhotoUrl(photoDownloadURL));
-      const verifiedPhotoNow = hasVerifiedPhoto ? new Date().toISOString() : null;
-      const payload = {
-        ...form,
-        reservedCustomerId: allocated.customerId,
-        referenceNo: allocated.referenceNo,
-        fullName: cleanName,
-        mobile: cleanMobile,
-        whatsapp: cleanWhatsapp,
-        village: cleanVillage,
-        district: form.district.trim() || 'Murshidabad',
-        country: form.country.trim() || 'India',
-        pinCode: cleanPin,
-        aadhaarNumber: cleanAadhaar,
-        panNumber: cleanPan,
-        photoStoragePath,
-        photoDownloadURL,
-        photoUrl: photoDownloadURL,
-        photoNicVerified: hasVerifiedPhoto,
-        photoNicVerifiedAt: verifiedPhotoNow,
-        photoNicVerifiedBy: hasVerifiedPhoto ? currentUser.userId : null,
-        segment: form.segment || 'Regular',
-        consents: CONSENT_LABELS.map((c) => ({
-          category: c.key,
-          granted: Boolean(newConsents[c.key]),
-          verificationMethod: 'Digital Signature',
-        })),
-      };
-      const res = await erpApi.createCustomer(payload);
-      createdApiCustomerId = res.data.customerId;
+        const baseCustomer: ErpCustomerItem = {
+          ...res.data,
+          customerId: res.data.customerId || allocated.customerId,
+          referenceNo: res.data.referenceNo || allocated.referenceNo,
+          fullName: res.data.fullName || cleanName,
+          name: res.data.fullName || cleanName,
+          country: res.data.country || form.country.trim() || 'India',
+          panNumber: res.data.panNumber || cleanPan || undefined,
+          pan: res.data.panNumber || cleanPan || undefined,
+          aadhaar: res.data.aadhaarMasked || undefined,
+          totalBusiness: 0,
+          isArchived: false,
+          deletedAt: res.data.deletedAt ?? null,
+          status: res.data.status || 'Active',
+          segment: res.data.segment || form.segment || 'Regular',
+          createdAt: res.data.createdAt || new Date().toISOString(),
+        };
 
-      const baseCustomer: ErpCustomerItem = {
-        ...res.data,
-        customerId: res.data.customerId || allocated.customerId,
-        referenceNo: res.data.referenceNo || allocated.referenceNo,
-        fullName: res.data.fullName || cleanName,
-        name: res.data.fullName || cleanName,
-        country: res.data.country || form.country.trim() || 'India',
-        panNumber: res.data.panNumber || cleanPan || undefined,
-        pan: res.data.panNumber || cleanPan || undefined,
-        aadhaar: res.data.aadhaarMasked || undefined,
-        photoStoragePath: photoStoragePath || res.data.photoStoragePath || undefined,
-        photoDownloadURL: photoDownloadURL || res.data.photoDownloadURL || undefined,
-        photoUrl: photoDownloadURL || res.data.photoDownloadURL || undefined,
-        photoNicVerified: res.data.photoNicVerified ?? hasVerifiedPhoto,
-        photoNicVerifiedAt: res.data.photoNicVerifiedAt ?? verifiedPhotoNow,
-        photoNicVerifiedBy: res.data.photoNicVerifiedBy ?? (hasVerifiedPhoto ? currentUser.userId : null),
-        totalBusiness: 0,
-        isArchived: false,
-        deletedAt: res.data.deletedAt ?? null,
-        status: res.data.status || 'Active',
-        segment: res.data.segment || form.segment || 'Regular',
-        createdAt: res.data.createdAt || new Date().toISOString(),
-      };
+        savedCustomer = upsertCachedCustomer(
+          normalizeCustomerRecord(await saveNewCustomerToFirestore(baseCustomer)),
+          { allowUntombstone: true }
+        );
+        hasAnyLoadedRef.current = true;
+        setLoading(false);
+        setCachedCustomers(loadCachedCustomers());
 
-      // Step 5: Write & verify Firestore (if Firebase Auth active) and persist to durable local cache
-      setPhotoUploadStatus('Saving and verifying customer record...');
-      const savedCustomer = upsertCachedCustomer(
-        normalizeCustomerRecord(await saveNewCustomerToFirestore(baseCustomer)),
-        { allowUntombstone: true }
-      );
-      hasAnyLoadedRef.current = true;
-      setLoading(false);
-      setCachedCustomers(loadCachedCustomers());
+        setOptimisticCustomers((prev) => [
+          savedCustomer!,
+          ...prev.filter((c) => c.customerId !== savedCustomer!.customerId),
+        ]);
+        setApiCustomers((prev) => [
+          savedCustomer!,
+          ...prev.filter((c) => c.customerId !== savedCustomer!.customerId),
+        ]);
+        setFirestoreCustomers((prev) => [
+          savedCustomer!,
+          ...prev.filter((c) => c.customerId !== savedCustomer!.customerId),
+        ]);
+        setQuery('');
+        setStatusFilter('All');
+        setSegmentFilter('All');
+        setShowArchived(false);
+        setPage(1);
 
-      setOptimisticCustomers((prev) => [
-        savedCustomer,
-        ...prev.filter((c) => c.customerId !== savedCustomer.customerId),
-      ]);
-      setApiCustomers((prev) => [
-        savedCustomer,
-        ...prev.filter((c) => c.customerId !== savedCustomer.customerId),
-      ]);
-      setFirestoreCustomers((prev) => [
-        savedCustomer,
-        ...prev.filter((c) => c.customerId !== savedCustomer.customerId),
-      ]);
-      setQuery('');
-      setStatusFilter('All');
-      setSegmentFilter('All');
-      setShowArchived(false);
-      setPage(1);
-
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('mun:customer-created', { detail: savedCustomer }));
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('mun:customer-created', { detail: savedCustomer }));
+        }
       }
 
       const finalRefNo =
         savedCustomer.referenceNo ||
-        allocated.referenceNo ||
+        reservedRegIds?.referenceNo ||
         `MCR-${savedCustomer.customerId.replace(/^MCC-/, '')}`;
+
+      // Step 3: Upload photograph through authenticated backend API & bind on confirmation
+      if (pendingPhoto) {
+        try {
+          const withPhoto = await bindUploadedPhotoToCustomer(savedCustomer, pendingPhoto);
+          onShowToastRef.current(
+            'success',
+            activeFirebaseUid ? 'Customer Registered & Saved to Firestore' : 'Customer Registered & Saved',
+            `${withPhoto.customerId} · Ref: ${finalRefNo}`
+          );
+          resetRegistrationForm();
+          setRegistrationSuccess({
+            customer: withPhoto,
+            customerId: withPhoto.customerId,
+            referenceNo: finalRefNo,
+            photoDownloadURL: resolveCustomerPhotoCandidate(withPhoto) || undefined,
+            photoUploadPending: false,
+            photoUploadError: null,
+            pendingRetryPhoto: null,
+          });
+        } catch (photoErr) {
+          const photoErrMsg = extractFriendlyErrorMessage(
+            photoErr,
+            'Photograph upload failed or storage is currently unavailable. Retry photo upload below without duplicating the customer.'
+          );
+          onShowToastRef.current(
+            'error',
+            'Customer Saved — Photograph Upload Pending',
+            `${savedCustomer.customerId}: ${photoErrMsg}`
+          );
+          resetRegistrationForm();
+          setRegistrationSuccess({
+            customer: savedCustomer,
+            customerId: savedCustomer.customerId,
+            referenceNo: finalRefNo,
+            photoDownloadURL: undefined,
+            photoUploadPending: true,
+            photoUploadError: photoErrMsg,
+            pendingRetryPhoto: pendingPhoto,
+          });
+        }
+        return;
+      }
+
       onShowToastRef.current(
         'success',
         activeFirebaseUid ? 'Customer Registered & Saved to Firestore' : 'Customer Registered & Saved',
@@ -1071,14 +1200,11 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
         customerId: savedCustomer.customerId,
         referenceNo: finalRefNo,
         photoDownloadURL: resolveCustomerPhotoCandidate(savedCustomer) || undefined,
+        photoUploadPending: false,
+        photoUploadError: null,
+        pendingRetryPhoto: null,
       });
     } catch (err) {
-      if (createdApiCustomerId) {
-        await erpApi.deleteCustomer(createdApiCustomerId).catch(() => {});
-      }
-      if (uploadedPhotoStoragePath) {
-        await deleteCustomerPhotoFromStorage(uploadedPhotoStoragePath).catch(() => {});
-      }
       const msg = extractFriendlyErrorMessage(err, 'Unable to save customer to Cloud Firestore.');
       if (msg.toLowerCase().includes('duplicate')) {
         setDupOverridePrompt(msg);
@@ -1224,46 +1350,13 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     }
     setSavingEdit(true);
     try {
-      let photoPatch: Partial<ErpCustomerItem> = {};
-      let photoDataUrl: string | undefined;
-      if (editPhoto) {
-        setEditPhotoUploadProgress(0);
-        const uploadRes = await uploadCustomerPhotoToStorage({
-          customerId: editForm.customerId,
-          file: editPhoto.file,
-          fileName: editPhoto.fileName,
-          onProgress: (pct) => setEditPhotoUploadProgress(pct),
-        });
-        const uploadNow = new Date().toISOString();
-        photoPatch = {
-          photoStoragePath: uploadRes.photoStoragePath,
-          photoDownloadURL: uploadRes.photoDownloadURL,
-          photoUrl: uploadRes.photoDownloadURL,
-          photoNicVerified: true,
-          photoNicVerifiedAt: uploadNow,
-          photoNicVerifiedBy: currentUser.userId,
-        };
-        photoDataUrl = await new Promise<string | undefined>((resolve) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : undefined);
-          reader.onerror = () => resolve(undefined);
-          reader.readAsDataURL(editPhoto.file);
-        });
-        if (photoDataUrl) {
-          setPhotoFallbackMap((prev) => ({
-            ...prev,
-            [editForm.customerId]: photoDataUrl!,
-          }));
-        }
-      }
-
       const existingForPhoto =
         mergedCustomers.find((c) => c.customerId === editForm.customerId) ||
         customers.find((c) => c.customerId === editForm.customerId);
       const existingPhotoUrl = resolveCustomerPhotoCandidate(existingForPhoto || {});
       const existingHasPhoto = Boolean(existingPhotoUrl);
       const preservedExistingPhotoPatch: Partial<ErpCustomerItem> =
-        existingHasPhoto && !editPhoto
+        existingHasPhoto
           ? {
               ...(existingForPhoto?.photoStoragePath
                 ? { photoStoragePath: existingForPhoto.photoStoragePath }
@@ -1276,6 +1369,46 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
               photoNicVerifiedBy: existingForPhoto?.photoNicVerifiedBy || currentUser.userId,
             }
           : {};
+
+      let photoPatch: Partial<ErpCustomerItem> = {};
+      let editPhotoUploadError: string | null = null;
+      if (editPhoto) {
+        try {
+          setEditPhotoUploadProgress(0);
+          const uploadRes = await uploadCustomerPhotoToStorage({
+            customerId: editForm.customerId,
+            file: editPhoto.file,
+            fileName: editPhoto.fileName,
+            onProgress: (pct) => setEditPhotoUploadProgress(pct),
+          });
+          const uploadNow = new Date().toISOString();
+          photoPatch = {
+            photoStoragePath: uploadRes.photoStoragePath,
+            photoDownloadURL: uploadRes.photoDownloadURL,
+            photoUrl: uploadRes.photoDownloadURL,
+            photoNicVerified: true,
+            photoNicVerifiedAt: uploadNow,
+            photoNicVerifiedBy: currentUser.userId,
+          };
+          const photoDataUrl = await new Promise<string | undefined>((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : undefined);
+            reader.onerror = () => resolve(undefined);
+            reader.readAsDataURL(editPhoto.file);
+          });
+          if (photoDataUrl) {
+            setPhotoFallbackMap((prev) => ({
+              ...prev,
+              [editForm.customerId]: photoDataUrl,
+            }));
+          }
+        } catch (photoErr) {
+          editPhotoUploadError = extractFriendlyErrorMessage(
+            photoErr,
+            'New photograph upload failed; existing photograph and profile data preserved.'
+          );
+        }
+      }
 
       const updatePatch = {
         fullName: editForm.fullName.trim(),
@@ -1346,10 +1479,18 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('mun:customers-changed'));
       }
-      setEditPhoto(null);
       setEditPhotoUploadProgress(null);
-      setEditOpen(false);
-      onShowToast('success', 'Customer Updated', `${normalizedUpdated.customerId} saved permanently.`);
+      if (editPhotoUploadError) {
+        onShowToast(
+          'error',
+          'Profile Saved — Photo Upload Pending/Failed',
+          `${normalizedUpdated.customerId}: ${editPhotoUploadError}`
+        );
+      } else {
+        setEditPhoto(null);
+        setEditOpen(false);
+        onShowToast('success', 'Customer Updated', `${normalizedUpdated.customerId} saved permanently.`);
+      }
     } catch (err) {
       onShowToast('error', 'Update Failed', extractFriendlyErrorMessage(err));
     } finally {
@@ -2420,51 +2561,101 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
       <Modal
         isOpen={createOpen}
         onClose={() => {
-          if (savingCustomer) return;
+          if (savingCustomer || retryingPhotoUpload) return;
           setCreateError(null);
           setRegistrationSuccess(null);
           setCreateOpen(false);
         }}
         title="Register New Customer (CRM)"
-        description="Generates sequential Customer ID & Reference Number, uploads verified photograph to Firebase Storage, and persists to Firestore."
+        description="Generates sequential Customer ID & Reference Number, persists customer data safely, and uploads verified photograph via authenticated backend storage."
         maxWidthClass="max-w-3xl"
       >
         {registrationSuccess ? (
           <div className="space-y-4 text-xs">
-            <div className="p-4 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 flex flex-col sm:flex-row items-start sm:items-center gap-4">
+            <div
+              className={`p-4 rounded-lg border flex flex-col sm:flex-row items-start sm:items-center gap-4 ${
+                registrationSuccess.photoUploadPending
+                  ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30'
+                  : 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30'
+              }`}
+            >
               {isSafeRemotePhotoUrl(
                 registrationSuccess.photoFallbackDataUrl || registrationSuccess.photoDownloadURL
               ) ? (
-                <img
+                <CustomerAvatar
+                  name={registrationSuccess.customer.fullName}
                   src={
                     registrationSuccess.photoFallbackDataUrl ||
                     registrationSuccess.photoDownloadURL
                   }
-                  alt={registrationSuccess.customer.fullName}
-                  referrerPolicy="no-referrer"
-                  className="w-16 h-20 rounded-md object-cover border border-emerald-300 dark:border-emerald-700 shrink-0"
+                  sizeClassName="w-16 h-20"
+                  roundedClassName="rounded-md"
                 />
               ) : (
-                <div className="w-16 h-20 rounded-md border border-emerald-200 dark:border-emerald-800 bg-white dark:bg-neutral-900 flex items-center justify-center text-emerald-600 shrink-0">
+                <div
+                  className={`w-16 h-20 rounded-md border bg-white dark:bg-neutral-900 flex items-center justify-center shrink-0 ${
+                    registrationSuccess.photoUploadPending
+                      ? 'border-amber-300 dark:border-amber-800 text-amber-600'
+                      : 'border-emerald-200 dark:border-emerald-800 text-emerald-600'
+                  }`}
+                >
                   <User className="h-7 w-7" />
                 </div>
               )}
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 text-sm font-bold text-emerald-800 dark:text-emerald-300">
-                  <CheckCircle2 className="h-4 w-4 shrink-0" />
-                  Registration Successful &amp; Saved
+              <div className="space-y-1.5 flex-1">
+                <div
+                  className={`flex items-center gap-1.5 text-sm font-bold ${
+                    registrationSuccess.photoUploadPending
+                      ? 'text-amber-800 dark:text-amber-300'
+                      : 'text-emerald-800 dark:text-emerald-300'
+                  }`}
+                >
+                  {registrationSuccess.photoUploadPending ? (
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  )}
+                  {registrationSuccess.photoUploadPending
+                    ? 'Customer Registered — Photograph Upload Pending'
+                    : 'Registration Successful & Saved'}
                 </div>
                 <div className="text-neutral-800 dark:text-neutral-200 font-medium text-sm">
                   {registrationSuccess.customer.fullName}
                 </div>
                 <div className="flex flex-wrap gap-3 font-mono text-xs pt-1">
-                  <span className="px-2 py-1 rounded bg-white dark:bg-neutral-900 border border-emerald-200 dark:border-emerald-800">
+                  <span className="px-2 py-1 rounded bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800">
                     Customer ID: <strong>{registrationSuccess.customerId}</strong>
                   </span>
-                  <span className="px-2 py-1 rounded bg-white dark:bg-neutral-900 border border-emerald-200 dark:border-emerald-800">
+                  <span className="px-2 py-1 rounded bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800">
                     Reference No: <strong>{registrationSuccess.referenceNo}</strong>
                   </span>
                 </div>
+                {registrationSuccess.photoUploadPending && (
+                  <div className="mt-2 p-2.5 rounded border border-amber-300 dark:border-amber-800 bg-white/90 dark:bg-neutral-900/90 space-y-2">
+                    <div className="text-[11px] font-medium text-amber-900 dark:text-amber-200">
+                      {registrationSuccess.photoUploadError ||
+                        'Photograph upload is pending backend storage availability. Customer record is saved and can be safely retried without creating a duplicate.'}
+                    </div>
+                    {registrationSuccess.pendingRetryPhoto && (
+                      <div className="flex items-center gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          loading={retryingPhotoUpload}
+                          onClick={() => void handleRetryRegisteredCustomerPhoto()}
+                        >
+                          {retryingPhotoUpload
+                            ? `Retrying Photo Upload (${photoUploadProgress ?? 0}%)...`
+                            : 'Retry Photo Upload'}
+                        </Button>
+                        <span className="text-[11px] text-neutral-500">
+                          Re-binds photo to {registrationSuccess.customerId} without duplicate record creation.
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 

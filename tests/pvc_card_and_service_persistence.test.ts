@@ -338,9 +338,10 @@ test('Customer photo aliases, A4 left-aligned CR80 print CSS, and image proxy se
       `${baseUrl}/api/erp/storage/proxy-image?url=${encodeURIComponent('http://127.0.0.1:3000/secret')}`,
       { headers: authHeaders }
     );
-    assert.equal(ssrfRes.status, 503);
-    const ssrfBody = (await ssrfRes.json()) as { data?: { code?: string } };
-    assert.equal(ssrfBody.data?.code, 'STORAGE_NOT_ENABLED');
+    assert.equal(ssrfRes.status, 403);
+    const ssrfBody = (await ssrfRes.json()) as { success?: boolean; message?: string };
+    assert.equal(ssrfBody.success, false);
+    assert.match(String(ssrfBody.message || ''), /forbidden|allowed/i);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

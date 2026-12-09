@@ -1656,7 +1656,16 @@ test('Offline-Firebase Save Flows: Income Vouchers, Attendance, Employee Photos,
     assert.equal(upRes.body.data.code, 'STORAGE_NOT_ENABLED');
     assert.equal(fs.existsSync(uploadsDir), false);
 
-    const disabledFileFetch = await fetch(`${baseUrl}/api/erp/storage/files/customers/temp/avatar.png`);
+    const unauthFileFetch = await fetch(`${baseUrl}/api/erp/storage/files/customers/temp/avatar.png`);
+    assert.equal(unauthFileFetch.status, 401);
+
+    const disabledFileFetch = await requestApi(
+      baseUrl,
+      'GET',
+      '/api/erp/storage/files/customers/temp/avatar.png',
+      undefined,
+      adminCookies
+    );
     assert.equal(disabledFileFetch.status, 503);
 
     const photoReferenceUrl = 'https://firebasestorage.googleapis.com/v0/b/appmuncomputerorg.appspot.com/o/customers%2Favatar.png';

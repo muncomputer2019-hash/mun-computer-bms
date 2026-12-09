@@ -197,35 +197,47 @@ export const PayrollEmployeesPage: React.FC<PayrollEmployeesPageProps> = ({
         };
       }
 
+      let empPhotoPendingMsg: string | null = null;
       if (empPhotoFile) {
-        const uploaded = await uploadImageAssetToFirebaseStorage({
-          file: empPhotoFile,
-          folder: `employees/${created.empId}`,
-          assetKey: 'photo',
-        });
-        created = {
-          ...created,
-          photoUrl: uploaded.downloadUrl,
-          photoStoragePath: uploaded.storagePath,
-        };
         try {
-          const patchRes: any = await financeApi.updateEmployee(created.empId, {
+          const uploaded = await uploadImageAssetToFirebaseStorage({
+            file: empPhotoFile,
+            folder: `employees/${created.empId}`,
+            assetKey: 'photo',
+          });
+          created = {
+            ...created,
             photoUrl: uploaded.downloadUrl,
             photoStoragePath: uploaded.storagePath,
-          });
-          if (patchRes?.data) {
-            created = { ...created, ...patchRes.data };
+          };
+          try {
+            const patchRes: any = await financeApi.updateEmployee(created.empId, {
+              photoUrl: uploaded.downloadUrl,
+              photoStoragePath: uploaded.storagePath,
+            });
+            if (patchRes?.data) {
+              created = { ...created, ...patchRes.data };
+            }
+          } catch (patchErr) {
+            const pmsg = patchErr instanceof Error ? patchErr.message.toLowerCase() : '';
+            if (!(pmsg.includes('not found') || pmsg.includes('404'))) throw patchErr;
           }
-        } catch (patchErr) {
-          const pmsg = patchErr instanceof Error ? patchErr.message.toLowerCase() : '';
-          if (!(pmsg.includes('not found') || pmsg.includes('404'))) throw patchErr;
+        } catch (photoErr) {
+          empPhotoPendingMsg = extractFriendlyErrorMessage(
+            photoErr,
+            'Employee photo upload failed or storage is unavailable.'
+          );
         }
       }
 
       const saved = await saveEmployeeToFirestore(created);
       setBaseEmployees((prev) => [saved, ...prev.filter((item) => item.empId !== saved.empId)]);
       setCloudEmployees((prev) => [saved, ...prev.filter((item) => item.empId !== saved.empId)]);
-      onShowToast('success', 'Employee Saved', `${saved.fullName} added to Payroll Master.`);
+      if (empPhotoPendingMsg) {
+        onShowToast('error', 'Employee Saved — Photo Upload Pending', `${saved.fullName}: ${empPhotoPendingMsg}`);
+      } else {
+        onShowToast('success', 'Employee Saved', `${saved.fullName} added to Payroll Master.`);
+      }
       setAddModalOpen(false);
       handlePhotoFileChange(null);
       setEmpForm({

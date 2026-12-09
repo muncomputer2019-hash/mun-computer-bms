@@ -38,8 +38,6 @@ import {
   getDocFromServer,
   getFirestore,
 } from 'firebase/firestore';
-import type { FirebaseStorage } from 'firebase/storage';
-import { getStorage } from 'firebase/storage';
 
 import firebaseAppletConfig from '../../firebase-applet-config.json';
 import {
@@ -73,7 +71,7 @@ const hasValidAppletConfig = Boolean(
 export const TARGET_FIREBASE_PROJECT_ID = 'appmuncomputerorg';
 export const TARGET_FIRESTORE_DATABASE_ID = '(default)';
 export const TARGET_FIRESTORE_LOCATION = 'asia-south1';
-export const ENABLE_FIREBASE_STORAGE = true;
+export const ENABLE_FIREBASE_STORAGE = false;
 
 const DEFAULT_FIREBASE_WEB_CONFIG = hasValidAppletConfig
   ? {
@@ -174,7 +172,6 @@ export interface FirestoreErrorInfo {
 let app: FirebaseApp | null = null;
 let authInstance: Auth | null = null;
 let dbInstance: Firestore | null = null;
-let storageInstance: FirebaseStorage | null = null;
 let analyticsInstance: Analytics | null = null;
 let appCheckInstance: AppCheck | null = null;
 let initErrorMsg: string | null = null;
@@ -228,12 +225,6 @@ try {
       normalizedDbId && normalizedDbId !== '(default)'
         ? getFirestore(app, normalizedDbId)
         : getFirestore(app);
-    storageInstance = getStorage(
-      app,
-      resolvedFirebaseConfig.storageBucket
-        ? `gs://${resolvedFirebaseConfig.storageBucket}`
-        : undefined
-    );
   }
 } catch (err) {
   initErrorMsg = err instanceof Error ? err.message : 'Firebase SDK initialization failed.';
@@ -242,7 +233,8 @@ try {
 export const firebaseApp = app;
 export const auth = authInstance;
 export const db = dbInstance;
-export const storage = storageInstance;
+// Direct browser Firebase Storage Client SDK is intentionally disabled; all storage operations run through authenticated backend APIs.
+export const storage: null = null;
 export const firebaseInitError: string | null = initErrorMsg;
 
 export function getFirebaseAnalytics(): Analytics | null {
@@ -258,7 +250,7 @@ export function isFirebaseConfigured(): boolean {
 }
 
 export function isFirebaseStorageConfigured(): boolean {
-  return Boolean(storageInstance && resolvedFirebaseConfig.storageBucket);
+  return false;
 }
 
 export function hasActiveCloudAuth(user?: User | null): user is User {
