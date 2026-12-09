@@ -1,6 +1,6 @@
 {
-  "name": "Business Management System",
-  "description": "Imported from GitHub",
+  "name": "MUN COMPUTER — Business Management System",
+  "description": "Enterprise business management system and CSC service center portal for customer applications, financial ledger, billing, reporting, and role-based security governance.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
