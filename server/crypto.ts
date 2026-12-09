@@ -6,51 +6,11 @@ import {
   getPreviousServerSecrets,
   getServerSecret,
   hmacOtp,
-  isExplicitProductionEnv,
   redactSensitiveErrorText,
   verifyTimingSafeHex,
 } from './captchaCrypto.js';
 
 export { generateCaptchaChallenge, generateToken, hmacOtp, redactSensitiveErrorText, verifyTimingSafeHex };
-
-export const TOTP_CIPHER_VERSION = 'v2' as const;
-export const TOTP_KEY_PRECEDENCE_POLICY = [
-  '1. TOTP_ENCRYPTION_KEY (64-hex raw 32-byte key or SHA-256 of passphrase)',
-  '2. SESSION_SECRET (:totp-secret-aes-256 SHA-256 domain-separated fallback)',
-  '3. JWT_SECRET (:totp-secret-aes-256 SHA-256 fallback when SESSION_SECRET unset)',
-  '4. Development-only deterministic fallback (STRICTLY DISABLED in Production)',
-] as const;
-
-export interface EncryptionConfigValidationResult {
-  valid: boolean;
-  isProduction: boolean;
-  usingDevFallback: boolean;
-  activeTotpKeySource:
-    | 'TOTP_ENCRYPTION_KEY'
-    | 'SESSION_SECRET_DERIVED'
-    | 'JWT_SECRET_DERIVED'
-    | 'DEV_FALLBACK'
-    | 'MISSING';
-  activeDataKeySource:
-    | 'DATA_ENCRYPTION_KEY'
-    | 'SESSION_SECRET_DERIVED'
-    | 'JWT_SECRET_DERIVED'
-    | 'DEV_FALLBACK'
-    | 'MISSING';
-  activeRecoveryHmacSource:
-    | 'RECOVERY_CODE_HMAC_KEY'
-    | 'SESSION_SECRET'
-    | 'JWT_SECRET'
-    | 'DEV_FALLBACK'
-    | 'MISSING';
-  totpPreviousKeyCount: number;
-  dataPreviousKeyCount: number;
-  sessionPreviousKeyCount: number;
-  recoveryPreviousKeyCount: number;
-  jwtSecretConfigured: boolean;
-  warnings: string[];
-  errors: string[];
-}
 
 const BCRYPT_COST = (() => {
   const parsed = Number(process.env.BCRYPT_COST);
@@ -101,22 +61,14 @@ function getAesKey(): Buffer {
   return deriveLegacyDataAesKey(getServerSecret());
 }
 
-function getCandidateServerSecrets(): string[] {
-  const raw = [
-    getServerSecret(),
-    (process.env.JWT_SECRET || '').trim(),
-    ...getPreviousServerSecrets(),
-  ].filter(Boolean);
-  return Array.from(new Set(raw));
-}
-
 function getCandidateDataAesKeys(): Buffer[] {
   const keys: Buffer[] = [getAesKey()];
   for (const prev of parseSecretList(process.env.DATA_ENCRYPTION_KEY_PREVIOUS)) {
     keys.push(keyFromRawMaterial(prev));
   }
-  for (const sec of getCandidateServerSecrets()) {
-    keys.push(deriveLegacyDataAesKey(sec));
+  keys.push(deriveLegacyDataAesKey(getServerSecret()));
+  for (const prevSess of getPreviousServerSecrets()) {
+    keys.push(deriveLegacyDataAesKey(prevSess));
   }
   return dedupeBuffers(keys);
 }
@@ -141,8 +93,9 @@ function getCandidateTotpAesKeys(): Buffer[] {
   for (const prev of parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS)) {
     keys.push(keyFromRawMaterial(prev));
   }
-  for (const sec of getCandidateServerSecrets()) {
-    keys.push(deriveLegacyTotpAesKey(sec));
+  keys.push(deriveLegacyTotpAesKey(getServerSecret()));
+  for (const prevSess of getPreviousServerSecrets()) {
+    keys.push(deriveLegacyTotpAesKey(prevSess));
   }
   return dedupeBuffers(keys);
 }
@@ -156,7 +109,8 @@ function getCandidateRecoveryHmacSecrets(): string[] {
   const rawList = [
     getPrimaryRecoveryHmacSecret(),
     ...parseSecretList(process.env.RECOVERY_CODE_HMAC_KEY_PREVIOUS),
-    ...getCandidateServerSecrets(),
+    getServerSecret(),
+    ...getPreviousServerSecrets(),
   ];
   return Array.from(new Set(rawList.filter(Boolean)));
 }
@@ -167,24 +121,9 @@ function decryptAesGcmWithCandidates(
   dataHex: string,
   candidates: Buffer[]
 ): string {
-  const isHex = (v: string) => /^[0-9a-fA-F]+$/.test(v);
-  if (
-    !isHex(ivHex) ||
-    ivHex.length !== 24 ||
-    !isHex(tagHex) ||
-    tagHex.length !== 32 ||
-    !isHex(dataHex) ||
-    dataHex.length < 2 ||
-    dataHex.length % 2 !== 0
-  ) {
-    throw new Error('Invalid AES-256-GCM IV, auth tag, or ciphertext encoding');
-  }
   const iv = Buffer.from(ivHex, 'hex');
   const tag = Buffer.from(tagHex, 'hex');
   const data = Buffer.from(dataHex, 'hex');
-  if (iv.length !== 12 || tag.length !== 16 || data.length === 0) {
-    throw new Error('Invalid AES-256-GCM IV, auth tag, or ciphertext byte length');
-  }
   let lastError: unknown;
   for (const key of candidates) {
     try {
@@ -199,117 +138,6 @@ function decryptAesGcmWithCandidates(
   throw lastError instanceof Error
     ? lastError
     : new Error('Unable to decrypt payload with configured keys');
-}
-
-export function validateEncryptionConfiguration(opts?: {
-  strict?: boolean;
-  requireDedicatedTotpKey?: boolean;
-}): EncryptionConfigValidationResult {
-  const isProd = isExplicitProductionEnv();
-  const sessionSecret = (process.env.SESSION_SECRET || '').trim();
-  const jwtSecret = (process.env.JWT_SECRET || '').trim();
-  const totpKey = (process.env.TOTP_ENCRYPTION_KEY || '').trim();
-  const dataKey = (process.env.DATA_ENCRYPTION_KEY || '').trim();
-  const recoveryKey = (process.env.RECOVERY_CODE_HMAC_KEY || '').trim();
-
-  const totpPrev = parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS);
-  const dataPrev = parseSecretList(process.env.DATA_ENCRYPTION_KEY_PREVIOUS);
-  const sessionPrev = parseSecretList(process.env.SESSION_SECRET_PREVIOUS);
-  const recoveryPrev = parseSecretList(process.env.RECOVERY_CODE_HMAC_KEY_PREVIOUS);
-
-  const errors: string[] = [];
-  const warnings: string[] = [];
-
-  let serverSecretReady = Boolean(sessionSecret || jwtSecret);
-  if (!serverSecretReady && isProd) {
-    errors.push(
-      'Production security secret is missing: configure SESSION_SECRET (or JWT_SECRET) in server environment variables.'
-    );
-  }
-  try {
-    getServerSecret({ enforceProduction: true });
-    serverSecretReady = true;
-  } catch (err) {
-    if (isProd) {
-      const msg = err instanceof Error ? err.message : 'Production security secret is missing.';
-      if (!errors.includes(msg)) errors.push(msg);
-    }
-  }
-
-  const activeTotpKeySource: EncryptionConfigValidationResult['activeTotpKeySource'] = totpKey
-    ? 'TOTP_ENCRYPTION_KEY'
-    : sessionSecret
-      ? 'SESSION_SECRET_DERIVED'
-      : jwtSecret
-        ? 'JWT_SECRET_DERIVED'
-        : isProd
-          ? 'MISSING'
-          : 'DEV_FALLBACK';
-
-  const activeDataKeySource: EncryptionConfigValidationResult['activeDataKeySource'] = dataKey
-    ? 'DATA_ENCRYPTION_KEY'
-    : sessionSecret
-      ? 'SESSION_SECRET_DERIVED'
-      : jwtSecret
-        ? 'JWT_SECRET_DERIVED'
-        : isProd
-          ? 'MISSING'
-          : 'DEV_FALLBACK';
-
-  const activeRecoveryHmacSource: EncryptionConfigValidationResult['activeRecoveryHmacSource'] =
-    recoveryKey
-      ? 'RECOVERY_CODE_HMAC_KEY'
-      : sessionSecret
-        ? 'SESSION_SECRET'
-        : jwtSecret
-          ? 'JWT_SECRET'
-          : isProd
-            ? 'MISSING'
-            : 'DEV_FALLBACK';
-
-  if (isProd && !totpKey) {
-    const msg =
-      'TOTP_ENCRYPTION_KEY is not separately set; TOTP encryption derives keys from SESSION_SECRET/JWT_SECRET fallback.';
-    if (opts?.requireDedicatedTotpKey) {
-      errors.push(msg);
-    } else {
-      warnings.push(msg);
-    }
-  }
-  if (totpKey && sessionSecret && totpKey === sessionSecret) {
-    warnings.push(
-      'TOTP_ENCRYPTION_KEY matches SESSION_SECRET verbatim; configure a distinct 64-hex key while preserving the prior value in TOTP_ENCRYPTION_KEY_PREVIOUS.'
-    );
-  }
-  if (totpKey && totpKey.length < 32) {
-    warnings.push(
-      'TOTP_ENCRYPTION_KEY is shorter than 32 characters; prefer a 64-hex (256-bit) key on next planned rotation.'
-    );
-  }
-
-  const usingDevFallback =
-    !isProd && (!serverSecretReady || (!totpKey && !sessionSecret && !jwtSecret));
-
-  const result: EncryptionConfigValidationResult = {
-    valid: errors.length === 0 && (serverSecretReady || !isProd),
-    isProduction: isProd,
-    usingDevFallback,
-    activeTotpKeySource,
-    activeDataKeySource,
-    activeRecoveryHmacSource,
-    totpPreviousKeyCount: totpPrev.length,
-    dataPreviousKeyCount: dataPrev.length,
-    sessionPreviousKeyCount: sessionPrev.length,
-    recoveryPreviousKeyCount: recoveryPrev.length,
-    jwtSecretConfigured: Boolean(jwtSecret),
-    warnings,
-    errors,
-  };
-
-  if (opts?.strict && !result.valid) {
-    throw new Error(result.errors.join(' '));
-  }
-  return result;
 }
 
 /**
@@ -368,14 +196,7 @@ export function encryptSensitiveField(plaintext: string): string {
 }
 
 export function decryptSensitiveField(payload: string): string {
-  if (typeof payload !== 'string' || !payload.trim()) {
-    throw new Error('Malformed encrypted payload');
-  }
-  const parts = payload.split(':');
-  if (parts.length !== 3) {
-    throw new Error('Malformed encrypted payload');
-  }
-  const [ivHex, tagHex, dataHex] = parts;
+  const [ivHex, tagHex, dataHex] = payload.split(':');
   if (!ivHex || !tagHex || !dataHex) {
     throw new Error('Malformed encrypted payload');
   }
@@ -386,55 +207,36 @@ export function decryptSensitiveField(payload: string): string {
  * AES-256-GCM authenticated encryption dedicated to TOTP secrets using TOTP_ENCRYPTION_KEY.
  */
 export function encryptTotpSecret(base32Secret: string): string {
-  if (typeof base32Secret !== 'string' || !base32Secret.trim()) {
-    throw new Error('Cannot encrypt empty TOTP secret');
-  }
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', getTotpAesKey(), iv);
   const encrypted = Buffer.concat([cipher.update(base32Secret, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return `${TOTP_CIPHER_VERSION}:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+  return `v2:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
 }
 
 export function decryptTotpSecret(payload: string): string {
-  if (typeof payload !== 'string' || !payload.trim()) {
-    throw new Error('Malformed encrypted TOTP payload');
+  if (!payload || typeof payload !== 'string') {
+    throw new Error('Empty TOTP payload');
   }
-  const parts = payload.split(':');
   if (!payload.startsWith('v2:')) {
-    if (parts.length !== 3) {
-      throw new Error('Malformed encrypted TOTP payload');
+    try {
+      return decryptSensitiveField(payload);
+    } catch {
+      if (/^[A-Z2-7]+=*$/i.test(payload) && payload.length >= 16) {
+        return payload;
+      }
+      throw new Error('Unable to decrypt authenticator secret.');
     }
-    const [ivHex, tagHex, dataHex] = parts;
-    if (!ivHex || !tagHex || !dataHex) {
-      throw new Error('Malformed encrypted payload');
-    }
-    const candidates = dedupeBuffers([
-      ...getCandidateDataAesKeys(),
-      ...getCandidateTotpAesKeys(),
-    ]);
-    const decrypted = decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates);
-    if (!decrypted) {
-      throw new Error('Decrypted TOTP secret is empty');
-    }
-    return decrypted;
   }
-  if (parts.length !== 4) {
-    throw new Error('Malformed encrypted TOTP payload');
-  }
-  const [, ivHex, tagHex, dataHex] = parts;
+  const [, ivHex, tagHex, dataHex] = payload.split(':');
   if (!ivHex || !tagHex || !dataHex) {
     throw new Error('Malformed encrypted TOTP payload');
   }
-  const candidates = dedupeBuffers([
-    ...getCandidateTotpAesKeys(),
-    ...getCandidateDataAesKeys(),
-  ]);
-  const decrypted = decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates);
-  if (!decrypted) {
-    throw new Error('Decrypted TOTP secret is empty');
+  try {
+    return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, getCandidateTotpAesKeys());
+  } catch (err) {
+    throw err instanceof Error ? err : new Error('Unable to decrypt authenticator secret.');
   }
-  return decrypted;
 }
 
 export function generateRecoveryCodes(count = 8): string[] {
@@ -529,7 +331,7 @@ export function signStoragePath(storagePath: string): string {
 
 export function verifyStoragePathSignature(storagePath: string, sig: string): boolean {
   if (!storagePath || !sig) return false;
-  const secrets = getCandidateServerSecrets();
+  const secrets = [getServerSecret(), ...getPreviousServerSecrets()];
   for (const secret of secrets) {
     const expected = crypto
       .createHmac('sha256', secret)
