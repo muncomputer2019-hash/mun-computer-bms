@@ -126,6 +126,10 @@ class MockQuery {
     return new MockQuery(this.db, this.collectionName, this.filters, n);
   }
 
+  orderBy(_field: string, _dir: 'asc' | 'desc' = 'asc'): MockQuery {
+    return this;
+  }
+
   async get(): Promise<MockQuerySnapshot> {
     return this.db.queryCollection(this.collectionName, this.filters, this.limitCount);
   }

@@ -153,7 +153,7 @@ export async function performFourLayerLogin(
   const smsOtp = step1.body?.data?.sandboxOtpPreview;
   assert.ok(ch2Id && smsOtp, 'Expected ch2 challengeId and sandboxOtpPreview');
 
-  // Verify SMS OTP -> Advances to Step 2 Google Authenticator TOTP
+  // Verify SMS OTP -> Direct Session & Login Success
   const stepSms = await postJson(
     baseUrl,
     '/api/auth/verify-sms-otp',
@@ -168,56 +168,12 @@ export async function performFourLayerLogin(
     200,
     `SMS OTP verification failed for ${userId}: ${stepSms.body?.message}`
   );
-  const ch3Id = stepSms.body?.data?.challengeId;
-  assert.ok(ch3Id, 'Expected ch3 challengeId');
+  assert.ok(stepSms.cookies.mun_session, 'Expected HttpOnly mun_session cookie');
+  assert.ok(stepSms.cookies.mun_csrf, 'Expected mun_csrf cookie');
 
-  const storeSecrets = getStoreSecretMap(store);
-  if (stepSms.body?.data?.manualSecret) {
-    storeSecrets.set(canonicalUserId, stepSms.body.data.manualSecret);
-  }
-  const userObj = store.findUserByUserId(canonicalUserId);
-  if (!storeSecrets.get(canonicalUserId) && userObj?.totpSecretEncrypted) {
-    storeSecrets.set(canonicalUserId, decryptTotpSecret(userObj.totpSecretEncrypted));
-  }
-  const secret = storeSecrets.get(canonicalUserId);
-  assert.ok(secret, `Expected TOTP secret to be cached for ${canonicalUserId}`);
-
-  // Reset lastTotpStepUsed in tests so multiple logins within 30s window succeed cleanly
-  if (userObj) {
-    userObj.lastTotpStepUsed = undefined;
-  }
-
-  const totp = new OTPAuth.TOTP({
-    issuer: 'MUN COMPUTER',
-    label: String(stepSms.body?.data?.accountLabel || canonicalUserId),
-    algorithm: 'SHA1',
-    digits: 6,
-    period: 30,
-    secret: OTPAuth.Secret.fromBase32(secret),
-  });
-  const totpCode = totp.generate();
-
-  // Step 2: TOTP -> issues session cookies
-  const step2 = await postJson(
-    baseUrl,
-    '/api/auth/verify-totp',
-    {
-      challengeId: ch3Id,
-      code: totpCode,
-    },
-    headers
-  );
-  assert.equal(
-    step2.status,
-    200,
-    `Step 2 verify-totp failed for ${userId}: ${step2.body?.message}`
-  );
-  assert.ok(step2.cookies.mun_session, 'Expected HttpOnly mun_session cookie');
-  assert.ok(step2.cookies.mun_csrf, 'Expected mun_csrf cookie');
-
-  let finalCookies: Record<string, string> = { ...step2.cookies };
-  let finalVerifyData = step2.body.data;
-  let finalUser = step2.body.data.user;
+  let finalCookies: Record<string, string> = { ...stepSms.cookies };
+  let finalVerifyData = stepSms.body.data;
+  let finalUser = stepSms.body.data.user;
   if (!options?.preserveMustChangePassword && finalUser?.mustChangePassword) {
     const rotatedPassword = `${effectivePassword}_Rotated#26`;
     const cookieHeader = Object.entries(finalCookies)
@@ -272,7 +228,7 @@ export async function performFourLayerLogin(
   return {
     cookies: finalCookies,
     user: finalUser,
-    session: step2.body.data.session,
+    session: stepSms.body.data.session,
     loginData: step1.body.data,
     smsData: step1.body.data,
     totpData: stepSms.body.data,

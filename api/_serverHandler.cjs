@@ -34347,6 +34347,13 @@ function getCandidateTotpAesKeys() {
   for (const prev of parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS)) {
     keys.push(keyFromRawMaterial(prev));
   }
+  const jwtSec = (process.env.JWT_SECRET || "").trim();
+  if (jwtSec) {
+    keys.push(deriveLegacyTotpAesKey(jwtSec));
+  }
+  for (const prevJwt of parseSecretList(process.env.JWT_SECRET_PREVIOUS)) {
+    keys.push(deriveLegacyTotpAesKey(prevJwt));
+  }
   try {
     keys.push(deriveLegacyTotpAesKey(getServerSecret()));
   } catch {

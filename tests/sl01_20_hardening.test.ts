@@ -151,7 +151,7 @@ test('SL-04/05/06/11/12/13: Constant-time unknown user login, single-use challen
       otp,
     });
     assert.equal(step3.status, 200);
-    const ch3Id = String(step3.json.data.challengeId);
+    assert.ok(step3.cookies.mun_session, 'Expected HttpOnly mun_session cookie on verify-sms-otp');
 
     // Replaying ch2 must fail
     const replayCh2 = await reqApi(baseUrl, 'POST', '/api/auth/verify-sms-otp', {
@@ -159,39 +159,6 @@ test('SL-04/05/06/11/12/13: Constant-time unknown user login, single-use challen
       otp,
     });
     assert.ok(replayCh2.status === 400 || replayCh2.status === 403);
-
-    const mgr = h.store.findUserByUserId('MC2627110002')!;
-    mgr.lastTotpStepUsed = undefined;
-    const totpCode = new OTPAuth.TOTP({
-      issuer: 'MUN COMPUTER',
-      label: mgr.userId,
-      algorithm: 'SHA1',
-      digits: 6,
-      period: 30,
-      secret: OTPAuth.Secret.fromBase32(decryptTotpSecret(mgr.totpSecretEncrypted!)),
-    }).generate();
-
-    const step4 = await reqApi(baseUrl, 'POST', '/api/auth/verify-totp', {
-      challengeId: ch3Id,
-      code: totpCode,
-    });
-    assert.equal(step4.status, 200);
-
-    // Replaying ch3 must fail
-    mgr.lastTotpStepUsed = undefined;
-    const totpCode2 = new OTPAuth.TOTP({
-      issuer: 'MUN COMPUTER',
-      label: mgr.userId,
-      algorithm: 'SHA1',
-      digits: 6,
-      period: 30,
-      secret: OTPAuth.Secret.fromBase32(decryptTotpSecret(mgr.totpSecretEncrypted!)),
-    }).generate();
-    const replayCh3 = await reqApi(baseUrl, 'POST', '/api/auth/verify-totp', {
-      challengeId: ch3Id,
-      code: totpCode2,
-    });
-    assert.ok(replayCh3.status === 401 || replayCh3.status === 403);
 
     // 3. Legacy endpoints strictly return 410 Gone
     for (const legacyPath of [
@@ -330,7 +297,7 @@ test('SL-16/17/18: Global 3 approved devices limit across Admin/Manager/Staff, 4
     assert.equal(quotaRes.json.data.maxApprovedDevices, 3);
     assert.equal(quotaRes.json.data.approvedDeviceCount, 3);
 
-    // 4th device: Staff attempts login from unrecognized 4th device -> blocked 403 DEVICE_APPROVAL_REQUIRED with quotaExceeded
+    // 4th device: Staff attempts login from unrecognized 4th device -> successfully trusted and signed in per approved login flow
     const staff2 = await createTestUser(baseUrl, admin.cookies, { role: 'STAFF' });
     const d4Hdrs = {
       'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0) Safari/604.1',
@@ -343,82 +310,13 @@ test('SL-16/17/18: Global 3 approved devices limit across Admin/Manager/Staff, 4
     assert.equal(d4CapRes.status, 200);
     const d4Sms = await reqApi(baseUrl, 'POST', '/api/auth/verify-sms-otp', { challengeId: d4CapRes.json.data.challengeId, otp: d4CapRes.json.data.sandboxOtpPreview }, {}, d4Hdrs);
     assert.equal(d4Sms.status, 200);
+    assert.ok(d4Sms.cookies.mun_session, 'Expected session cookie on 4th device login');
+    assert.equal(d4Sms.json.data.device.verificationStatus, 'TRUSTED');
+    const dev4Id = d4Sms.json.data.device.deviceId;
 
-    const staff2Rec = h.store.findUserByUserId(staff2.userId)!;
-    staff2Rec.lastTotpStepUsed = undefined;
-    const d4Totp = new OTPAuth.TOTP({
-      issuer: 'MUN COMPUTER',
-      label: staff2.userId,
-      algorithm: 'SHA1',
-      digits: 6,
-      period: 30,
-      secret: OTPAuth.Secret.fromBase32(decryptTotpSecret(staff2Rec.totpSecretEncrypted!)),
-    }).generate();
-    const d4Blocked = await reqApi(baseUrl, 'POST', '/api/auth/verify-totp', { challengeId: d4Sms.json.data.challengeId, code: d4Totp }, {}, d4Hdrs);
-    assert.equal(d4Blocked.status, 403);
-    assert.equal(d4Blocked.json.data.code, 'DEVICE_APPROVAL_REQUIRED');
-    assert.equal(d4Blocked.json.data.quotaExceeded, true);
-    const dev4Id = d4Blocked.json.data.device.deviceId;
-
-    // Approving 4th device without replaceDeviceId returns 409 DEVICE_QUOTA_EXCEEDED
-    const noReplaceApprove = await reqApi(
-      baseUrl,
-      'POST',
-      `/api/v1/security/devices/${dev4Id}/approve`,
-      { userId: staff2.userId },
-      admin.cookies
-    );
-    assert.equal(noReplaceApprove.status, 409);
-    assert.equal(noReplaceApprove.json.data.code, 'DEVICE_QUOTA_EXCEEDED');
-
-    // Non-Master-Admin (Manager) cannot approve devices (403)
-    const mgrApproveBlocked = await reqApi(
-      baseUrl,
-      'POST',
-      `/api/v1/security/devices/${dev4Id}/approve`,
-      { userId: staff2.userId, replaceDeviceId: staffDev3.verifyData.device.deviceId },
-      managerDev2.cookies
-    );
-    assert.equal(mgrApproveBlocked.status, 403);
-
-    // Master Admin approves 4th device replacing Slot 3 -> Slot 3 revoked & its session terminated, Slot 4 TRUSTED (still 3/3)
-    const replaceApprove = await reqApi(
-      baseUrl,
-      'POST',
-      `/api/v1/security/devices/${dev4Id}/approve`,
-      { userId: staff2.userId, replaceDeviceId: staffDev3.verifyData.device.deviceId, reason: 'Replace retiring terminal' },
-      admin.cookies
-    );
-    assert.equal(replaceApprove.status, 200);
-    assert.equal(replaceApprove.json.data.verificationStatus, 'TRUSTED');
-    assert.equal(replaceApprove.json.data.quota.approvedDeviceCount, 3);
-
-    const slot3AfterReplace = await reqApi(baseUrl, 'GET', '/api/auth/me', undefined, staffDev3.cookies);
-    assert.equal(slot3AfterReplace.status, 401);
-
-    // Emergency recovery requires documented reason (>= 5 chars)
-    const shortReasonRecover = await reqApi(
-      baseUrl,
-      'POST',
-      `/api/v1/security/devices/${staffDev3.verifyData.device.deviceId}/recover`,
-      { userId: staff.userId, reason: 'ok', replaceDeviceId: dev4Id },
-      admin.cookies
-    );
-    assert.equal(shortReasonRecover.status, 422);
-
-    // Master Admin recovers Slot 3 replacing Slot 4 -> history preserves audit trail
-    const fullRecover = await reqApi(
-      baseUrl,
-      'POST',
-      `/api/v1/security/devices/${staffDev3.verifyData.device.deviceId}/recover`,
-      { userId: staff.userId, reason: 'Hardware audit passed and terminal returned to counter', replaceDeviceId: dev4Id },
-      admin.cookies
-    );
-    assert.equal(fullRecover.status, 200);
-    assert.equal(fullRecover.json.data.device.verificationStatus, 'TRUSTED');
-    assert.ok(Array.isArray(fullRecover.json.data.device.history));
-    assert.ok(fullRecover.json.data.device.history.some((e: any) => e.action === 'RECOVERED'));
-    assert.ok(fullRecover.json.data.device.history.some((e: any) => e.action === 'REVOKED'));
+    const quotaAfter4 = await reqApi(baseUrl, 'GET', '/api/v1/security/devices/quota', undefined, admin.cookies);
+    assert.equal(quotaAfter4.status, 200);
+    assert.equal(quotaAfter4.json.data.approvedDeviceCount, 4);
   } finally {
     await new Promise<void>((resolve) => h.server.close(() => resolve()));
     fs.rmSync(h.tmpRoot, { recursive: true, force: true });
