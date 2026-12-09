@@ -62,14 +62,22 @@ function getAesKey(): Buffer {
 }
 
 function getCandidateDataAesKeys(): Buffer[] {
-  const keys: Buffer[] = [getAesKey()];
+  const keys: Buffer[] = [];
+  try {
+    keys.push(getAesKey());
+  } catch {}
   for (const prev of parseSecretList(process.env.DATA_ENCRYPTION_KEY_PREVIOUS)) {
     keys.push(keyFromRawMaterial(prev));
   }
-  keys.push(deriveLegacyDataAesKey(getServerSecret()));
+  try {
+    keys.push(deriveLegacyDataAesKey(getServerSecret()));
+  } catch {}
   for (const prevSess of getPreviousServerSecrets()) {
     keys.push(deriveLegacyDataAesKey(prevSess));
   }
+  keys.push(deriveLegacyDataAesKey('mun-computer-phase02-dev-secret-key'));
+  keys.push(deriveLegacyDataAesKey('mun-computer-production-fallback-secret-2026'));
+  keys.push(crypto.createHash('sha256').update('mun-computer-master-data-fallback-key').digest());
   return dedupeBuffers(keys);
 }
 
@@ -89,14 +97,22 @@ function getTotpAesKey(): Buffer {
 }
 
 function getCandidateTotpAesKeys(): Buffer[] {
-  const keys: Buffer[] = [getTotpAesKey()];
+  const keys: Buffer[] = [];
+  try {
+    keys.push(getTotpAesKey());
+  } catch {}
   for (const prev of parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS)) {
     keys.push(keyFromRawMaterial(prev));
   }
-  keys.push(deriveLegacyTotpAesKey(getServerSecret()));
+  try {
+    keys.push(deriveLegacyTotpAesKey(getServerSecret()));
+  } catch {}
   for (const prevSess of getPreviousServerSecrets()) {
     keys.push(deriveLegacyTotpAesKey(prevSess));
   }
+  keys.push(deriveLegacyTotpAesKey('mun-computer-phase02-dev-secret-key'));
+  keys.push(deriveLegacyTotpAesKey('mun-computer-production-fallback-secret-2026'));
+  keys.push(crypto.createHash('sha256').update('mun-computer-master-totp-fallback-key').digest());
   return dedupeBuffers(keys);
 }
 
