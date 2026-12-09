@@ -449,6 +449,15 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         manualSecret?: string;
         accountLabel?: string;
         issuer?: string;
+        user?: UserProfile;
+        permissions?: Record<string, boolean>;
+        csrfToken?: string;
+        accessToken?: string;
+        session?: {
+          expiresAt?: string;
+          rememberMe?: boolean;
+        };
+        device?: PendingDeviceInfo;
       }>('/api/auth/verify-sms-otp', {
         method: 'POST',
         body: JSON.stringify({
@@ -457,43 +466,38 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         }),
       });
       setOtpChallengeId('');
-      setTotpChallengeId(res.data.challengeId);
-      const shouldShowSetup = Boolean(
-        res.data.requiresSetup ||
-          ((res.data.totpVerified === false || res.data.totpEnabled === false) &&
-            (res.data.qrCodeDataUrl || res.data.otpauthUri || res.data.manualSecret))
-      );
-      if (shouldShowSetup) {
-        const issuer = res.data.issuer || 'MUN COMPUTER';
-        const accountLabel = res.data.accountLabel || userId.trim() || 'User';
-        const otpauthUri =
-          res.data.otpauthUri ||
-          (res.data.manualSecret
-            ? buildTotpOtpauthUri(res.data.manualSecret, accountLabel, issuer)
-            : undefined);
-        let qrCodeDataUrl = res.data.qrCodeDataUrl;
-        if (!qrCodeDataUrl && otpauthUri) {
-          try {
-            qrCodeDataUrl = await QRCode.toDataURL(otpauthUri, { width: 200, margin: 1 });
-          } catch {
-            qrCodeDataUrl = undefined;
-          }
-        }
-        setTotpSetup({
-          otpauthUri,
-          qrCodeDataUrl,
-          manualSecret: res.data.manualSecret,
-          accountLabel,
-          issuer,
+
+      if (res.data.csrfToken) setCsrfToken(res.data.csrfToken);
+      if (res.data.accessToken) setAuthToken(res.data.accessToken);
+
+      const errData = res.data as {
+        code?: string;
+        approvalRequired?: boolean;
+        quotaExceeded?: boolean;
+        approvedDeviceCount?: number;
+        maxApprovedDevices?: number;
+        device?: PendingDeviceInfo;
+      } | undefined;
+
+      if (errData?.code === 'DEVICE_APPROVAL_REQUIRED' && errData.device) {
+        setPendingDevice({
+          ...errData.device,
+          quotaExceeded: errData.quotaExceeded,
+          approvedDeviceCount: errData.approvedDeviceCount,
+          maxApprovedDevices: errData.maxApprovedDevices,
         });
-      } else {
-        setTotpSetup(null);
+        setStep('DEVICE_PENDING');
+        return;
       }
-      setTotpCode('');
-      setRecoveryCodeInput('');
-      setUseRecoveryMode(false);
-      setSuccessMsg(null);
-      setStep('TOTP');
+
+      if (res.data.user) {
+        onShowToast?.('success', 'Signed In', `Welcome back, ${res.data.user.fullName}`);
+        onLoginSuccess(res.data.user, res.data.permissions || {}, {
+          expiresAt: res.data.session?.expiresAt,
+          rememberMe: Boolean(res.data.session?.rememberMe ?? rememberMe),
+        });
+        return;
+      }
     } catch (err) {
       if (err instanceof SecurityApiError && (err.status === 401 || err.status === 403) && /Restart login/i.test(err.message)) {
         setOtpChallengeId('');
