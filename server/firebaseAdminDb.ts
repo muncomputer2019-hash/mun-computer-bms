@@ -1438,19 +1438,32 @@ export function sanitizeKey(raw: string): string {
   return raw.replace(/[.#$/[\]]/g, '_');
 }
 
+export function normalizeAuthUserId(rawUserId: string): string {
+  const upper = String(rawUserId || '').trim().toUpperCase();
+  return upper === 'MC262711001' ? 'MC2627110001' : upper;
+}
+
 export function toFirestoreChallengeDocId(prefix: 'ac' | 'oc', rawId: string): string {
   const digest = crypto.createHash('sha256').update(String(rawId || ''), 'utf8').digest('hex').slice(0, 48);
   return `${prefix}_${digest}`;
 }
 
-export async function syncUserRecordToFirebase(user: ServerUser): Promise<void> {
+export async function syncUserRecordToFirebase(
+  user: ServerUser,
+  opts?: { allowTotpReset?: boolean }
+): Promise<void> {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore('auth user write');
 
-  const safeId = sanitizeKey(user.userId);
+  const normalizedUserId = normalizeAuthUserId(user.userId) || String(user.userId || '').trim();
+  const safeId = sanitizeKey(normalizedUserId);
+  const allowTotpReset = Boolean(opts?.allowTotpReset);
+  const rawSecret = typeof user.totpSecretEncrypted === 'string' ? user.totpSecretEncrypted.trim() : '';
+  const hasNonEmptySecret = rawSecret.length > 0;
+
   const record: Record<string, unknown> = {
     id: user.id,
-    userId: user.userId,
+    userId: normalizedUserId,
     isMasterAdmin: Boolean(user.isMasterAdmin),
     fullName: user.fullName,
     role: user.role,
@@ -1477,7 +1490,7 @@ export async function syncUserRecordToFirebase(user: ServerUser): Promise<void> 
         ? user.passwordChanged
         : !(user.mustChangePassword || user.passwordMigrationRequired),
     totpEnabled: Boolean(user.totpEnabled),
-    totpSecretEncrypted: user.totpSecretEncrypted || '',
+    totpSecretEncrypted: rawSecret,
     totpEnrolledAt: user.totpEnrolledAt || '',
     lastTotpStepUsed: user.lastTotpStepUsed ?? null,
     recoveryCodeHashes: user.recoveryCodeHashes ?? [],
@@ -1492,8 +1505,50 @@ export async function syncUserRecordToFirebase(user: ServerUser): Promise<void> 
     firebaseUid: user.firebaseUid || '',
   };
 
+  const docRef = firestore.collection('auth_users').doc(safeId);
+  if (!allowTotpReset && (!user.totpEnabled || !hasNonEmptySecret)) {
+    let existingSnap: { exists: boolean; data: () => unknown } | null = null;
+    try {
+      existingSnap = await docRef.get();
+    } catch (readErr) {
+      throw formatAdminFirestoreError(`auth_users/${safeId}`, readErr);
+    }
+    const existingData = existingSnap?.exists
+      ? (existingSnap.data() as Partial<ServerUser> | undefined)
+      : undefined;
+    const existingSecret =
+      typeof existingData?.totpSecretEncrypted === 'string'
+        ? existingData.totpSecretEncrypted.trim()
+        : '';
+    if (existingData && existingSecret.length > 0 && (existingData.totpEnabled === true || !hasNonEmptySecret)) {
+      record.totpEnabled = Boolean(existingData.totpEnabled);
+      record.totpSecretEncrypted = existingSecret;
+      record.totpEnrolledAt = existingData.totpEnrolledAt || '';
+      record.lastTotpStepUsed = existingData.lastTotpStepUsed ?? null;
+      record.recoveryCodeHashes = Array.isArray(existingData.recoveryCodeHashes)
+        ? [...existingData.recoveryCodeHashes]
+        : [];
+      user.totpEnabled = Boolean(existingData.totpEnabled);
+      user.totpSecretEncrypted = existingSecret;
+      user.totpEnrolledAt =
+        typeof existingData.totpEnrolledAt === 'string' && existingData.totpEnrolledAt
+          ? existingData.totpEnrolledAt
+          : undefined;
+      user.lastTotpStepUsed =
+        typeof existingData.lastTotpStepUsed === 'number'
+          ? existingData.lastTotpStepUsed
+          : undefined;
+      if (Array.isArray(existingData.recoveryCodeHashes)) {
+        user.recoveryCodeHashes = [...existingData.recoveryCodeHashes];
+      }
+    } else if (user.totpEnabled && !hasNonEmptySecret) {
+      record.totpEnabled = false;
+      record.totpSecretEncrypted = '';
+    }
+  }
+
   try {
-    await firestore.collection('auth_users').doc(safeId).set(record, { merge: true });
+    await docRef.set(record, { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`auth_users/${safeId}`, err);
   }
@@ -2007,7 +2062,7 @@ function applyFirestoreUserRecord(
   rec: Partial<ServerUser>
 ): ServerUser | undefined {
   if (!rec || typeof rec.userId !== 'string' || !rec.userId.trim()) return undefined;
-  const upperId = rec.userId.toUpperCase();
+  const upperId = normalizeAuthUserId(rec.userId);
   if (
     (upperId === 'MC2627110003' ||
       upperId === 'MC2627110004' ||
@@ -2016,7 +2071,7 @@ function applyFirestoreUserRecord(
   ) {
     return undefined;
   }
-  const existing = target.users.find((u) => u.userId.toUpperCase() === upperId);
+  const existing = target.users.find((u) => normalizeAuthUserId(u.userId) === upperId);
   if (existing) {
     const seededHashes = new Set<string>([
       '$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS',
@@ -2284,8 +2339,8 @@ export async function refreshUserRecordFromFirebase(
 ): Promise<ServerUser | undefined> {
   const cleanId = String(userId || '').trim();
   if (!cleanId) return undefined;
-  const upperId = cleanId.toUpperCase();
-  const localMatch = target.users.find((u) => u.userId.toUpperCase() === upperId);
+  const upperId = normalizeAuthUserId(cleanId);
+  const localMatch = target.users.find((u) => normalizeAuthUserId(u.userId) === upperId);
   if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
     return localMatch;
   }
@@ -2294,12 +2349,15 @@ export async function refreshUserRecordFromFirebase(
   if (!enabled || !firestore) return localMatch;
 
   try {
-    const snap = await firestore.collection('auth_users').doc(sanitizeKey(upperId)).get();
+    let snap = await firestore.collection('auth_users').doc(sanitizeKey(upperId)).get();
+    if (!snap.exists && cleanId !== upperId) {
+      snap = await firestore.collection('auth_users').doc(sanitizeKey(cleanId)).get();
+    }
     if (!snap.exists) return localMatch;
     return applyFirestoreUserRecord(target, snap.data() as Partial<ServerUser>) ?? localMatch;
   } catch (err) {
     logSafeFirestoreSyncError(`auth_users refresh ${upperId}`, err);
-    return localMatch;
+    throw formatAdminFirestoreError(`auth_users/${sanitizeKey(upperId)}`, err);
   }
 }
 
@@ -2448,7 +2506,7 @@ export async function verifyActiveSessionInFirebase(
     return { checked: false, valid: true };
   }
   const safeTokenKey = sanitizeKey(tokenHash);
-  const safeUserKey = sanitizeKey(userId.toUpperCase());
+  const safeUserKey = sanitizeKey(normalizeAuthUserId(userId));
   const cleanDeviceId = (deviceId || '').trim();
   const [sessSnap, userSnap, deviceSnap] = await Promise.all([
     firestore.collection('auth_sessions').doc(safeTokenKey).get(),

@@ -39917,17 +39917,25 @@ async function checkFirebaseConnectionHealth() {
 function sanitizeKey(raw) {
   return raw.replace(/[.#$/[\]]/g, "_");
 }
+function normalizeAuthUserId(rawUserId) {
+  const upper = String(rawUserId || "").trim().toUpperCase();
+  return upper === "MC262711001" ? "MC2627110001" : upper;
+}
 function toFirestoreChallengeDocId(prefix, rawId) {
   const digest2 = import_node_crypto3.default.createHash("sha256").update(String(rawId || ""), "utf8").digest("hex").slice(0, 48);
   return `${prefix}_${digest2}`;
 }
-async function syncUserRecordToFirebase(user) {
+async function syncUserRecordToFirebase(user, opts) {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore("auth user write");
-  const safeId = sanitizeKey(user.userId);
+  const normalizedUserId = normalizeAuthUserId(user.userId) || String(user.userId || "").trim();
+  const safeId = sanitizeKey(normalizedUserId);
+  const allowTotpReset = Boolean(opts?.allowTotpReset);
+  const rawSecret = typeof user.totpSecretEncrypted === "string" ? user.totpSecretEncrypted.trim() : "";
+  const hasNonEmptySecret = rawSecret.length > 0;
   const record = {
     id: user.id,
-    userId: user.userId,
+    userId: normalizedUserId,
     isMasterAdmin: Boolean(user.isMasterAdmin),
     fullName: user.fullName,
     role: user.role,
@@ -39948,7 +39956,7 @@ async function syncUserRecordToFirebase(user) {
     isFirstLogin: typeof user.isFirstLogin === "boolean" ? user.isFirstLogin : Boolean(user.mustChangePassword || user.passwordMigrationRequired),
     passwordChanged: typeof user.passwordChanged === "boolean" ? user.passwordChanged : !(user.mustChangePassword || user.passwordMigrationRequired),
     totpEnabled: Boolean(user.totpEnabled),
-    totpSecretEncrypted: user.totpSecretEncrypted || "",
+    totpSecretEncrypted: rawSecret,
     totpEnrolledAt: user.totpEnrolledAt || "",
     lastTotpStepUsed: user.lastTotpStepUsed ?? null,
     recoveryCodeHashes: user.recoveryCodeHashes ?? [],
@@ -39962,8 +39970,36 @@ async function syncUserRecordToFirebase(user) {
     customRoleCode: user.customRoleCode || "",
     firebaseUid: user.firebaseUid || ""
   };
+  const docRef = firestore.collection("auth_users").doc(safeId);
+  if (!allowTotpReset && (!user.totpEnabled || !hasNonEmptySecret)) {
+    let existingSnap = null;
+    try {
+      existingSnap = await docRef.get();
+    } catch (readErr) {
+      throw formatAdminFirestoreError(`auth_users/${safeId}`, readErr);
+    }
+    const existingData = existingSnap?.exists ? existingSnap.data() : void 0;
+    const existingSecret = typeof existingData?.totpSecretEncrypted === "string" ? existingData.totpSecretEncrypted.trim() : "";
+    if (existingData && existingSecret.length > 0 && (existingData.totpEnabled === true || !hasNonEmptySecret)) {
+      record.totpEnabled = Boolean(existingData.totpEnabled);
+      record.totpSecretEncrypted = existingSecret;
+      record.totpEnrolledAt = existingData.totpEnrolledAt || "";
+      record.lastTotpStepUsed = existingData.lastTotpStepUsed ?? null;
+      record.recoveryCodeHashes = Array.isArray(existingData.recoveryCodeHashes) ? [...existingData.recoveryCodeHashes] : [];
+      user.totpEnabled = Boolean(existingData.totpEnabled);
+      user.totpSecretEncrypted = existingSecret;
+      user.totpEnrolledAt = typeof existingData.totpEnrolledAt === "string" && existingData.totpEnrolledAt ? existingData.totpEnrolledAt : void 0;
+      user.lastTotpStepUsed = typeof existingData.lastTotpStepUsed === "number" ? existingData.lastTotpStepUsed : void 0;
+      if (Array.isArray(existingData.recoveryCodeHashes)) {
+        user.recoveryCodeHashes = [...existingData.recoveryCodeHashes];
+      }
+    } else if (user.totpEnabled && !hasNonEmptySecret) {
+      record.totpEnabled = false;
+      record.totpSecretEncrypted = "";
+    }
+  }
   try {
-    await firestore.collection("auth_users").doc(safeId).set(record, { merge: true });
+    await docRef.set(record, { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`auth_users/${safeId}`, err);
   }
@@ -40362,11 +40398,11 @@ async function runGlobalDeviceQuotaTransaction(params) {
 }
 function applyFirestoreUserRecord(target, rec) {
   if (!rec || typeof rec.userId !== "string" || !rec.userId.trim()) return void 0;
-  const upperId = rec.userId.toUpperCase();
+  const upperId = normalizeAuthUserId(rec.userId);
   if ((upperId === "MC2627110003" || upperId === "MC2627110004" || upperId === "MC2627110005") && (rec.createdBy === "SYSTEM" || !rec.createdBy)) {
     return void 0;
   }
-  const existing = target.users.find((u) => u.userId.toUpperCase() === upperId);
+  const existing = target.users.find((u) => normalizeAuthUserId(u.userId) === upperId);
   if (existing) {
     const seededHashes = /* @__PURE__ */ new Set([
       "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
@@ -40537,8 +40573,8 @@ function applyFirestoreUserRecord(target, rec) {
 async function refreshUserRecordFromFirebase(target, userId) {
   const cleanId = String(userId || "").trim();
   if (!cleanId) return void 0;
-  const upperId = cleanId.toUpperCase();
-  const localMatch = target.users.find((u) => u.userId.toUpperCase() === upperId);
+  const upperId = normalizeAuthUserId(cleanId);
+  const localMatch = target.users.find((u) => normalizeAuthUserId(u.userId) === upperId);
   if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
     return localMatch;
   }
@@ -40546,12 +40582,15 @@ async function refreshUserRecordFromFirebase(target, userId) {
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   if (!enabled || !firestore) return localMatch;
   try {
-    const snap = await firestore.collection("auth_users").doc(sanitizeKey(upperId)).get();
+    let snap = await firestore.collection("auth_users").doc(sanitizeKey(upperId)).get();
+    if (!snap.exists && cleanId !== upperId) {
+      snap = await firestore.collection("auth_users").doc(sanitizeKey(cleanId)).get();
+    }
     if (!snap.exists) return localMatch;
     return applyFirestoreUserRecord(target, snap.data()) ?? localMatch;
   } catch (err) {
     logSafeFirestoreSyncError(`auth_users refresh ${upperId}`, err);
-    return localMatch;
+    throw formatAdminFirestoreError(`auth_users/${sanitizeKey(upperId)}`, err);
   }
 }
 var authHydrationPromises = /* @__PURE__ */ new WeakMap();
@@ -40661,7 +40700,7 @@ async function verifyActiveSessionInFirebase(tokenHash, userId, deviceId) {
     return { checked: false, valid: true };
   }
   const safeTokenKey = sanitizeKey(tokenHash);
-  const safeUserKey = sanitizeKey(userId.toUpperCase());
+  const safeUserKey = sanitizeKey(normalizeAuthUserId(userId));
   const cleanDeviceId = (deviceId || "").trim();
   const [sessSnap, userSnap, deviceSnap] = await Promise.all([
     firestore.collection("auth_sessions").doc(safeTokenKey).get(),
@@ -46452,13 +46491,20 @@ function buildDomainOps(domain, stores) {
   const include = (target) => domain === "all" || domain === target;
   if (include("security")) {
     const sec = stores.securityStore;
-    collectArrayDocs(ops, "auth_users", sec.users, (u) => String(u.userId || u.id));
-    collectArrayDocs(
-      ops,
-      "auth_sessions",
-      Array.from(sec.sessions.values()),
-      (s2) => String(s2.id || s2.sessionId)
-    );
+    if (domain === "all") {
+      collectArrayDocs(
+        ops,
+        "auth_users",
+        sec.users,
+        (u) => normalizeAuthUserId(String(u.userId || u.id))
+      );
+      collectArrayDocs(
+        ops,
+        "auth_sessions",
+        Array.from(sec.sessions.values()),
+        (s2) => String(s2.tokenHash || s2.id || s2.sessionId)
+      );
+    }
     collectArrayDocs(ops, "departments", sec.departments, (d) => String(d.code || d.id));
     collectArrayDocs(
       ops,
@@ -47189,6 +47235,9 @@ async function commitDomainToFirestore(domain, stores, opts) {
   const currentIdsByCol = /* @__PURE__ */ new Map();
   const curCscCustIds = /* @__PURE__ */ new Set();
   for (const op of ops) {
+    if (domain !== "all" && (op.collection === "auth_users" || op.collection === "auth_sessions")) {
+      continue;
+    }
     if (!isHydrated && UNHYDRATED_SKIP_COLS.has(op.collection)) {
       continue;
     }
@@ -48700,6 +48749,11 @@ function registerAuthRoutes(deps) {
     });
     if (!res.headersSent) {
       const safeDetail = formatSafeAuthErrorDetail(err);
+      if (err instanceof FirestorePersistenceError) {
+        return apiError2(res, `${fallbackMessage} (${safeDetail})`, err.statusCode, {
+          code: [err.code]
+        });
+      }
       return apiError2(res, `${fallbackMessage} (${safeDetail})`, 500);
     }
     return void 0;
@@ -49112,6 +49166,14 @@ function registerAuthRoutes(deps) {
     } catch (err) {
       console.error("[Auth Step 1 Error]", redactSensitiveErrorText(err));
       if (!res.headersSent) {
+        if (err instanceof FirestorePersistenceError) {
+          return apiError2(
+            res,
+            formatSafeAuthErrorDetail(err),
+            err.statusCode,
+            { code: [err.code] }
+          );
+        }
         return apiError2(
           res,
           "Internal server error while verifying account credentials. Please retry.",
@@ -50928,7 +50990,7 @@ function registerAuthRoutes(deps) {
       try {
         await assertRequiredAdminFirestoreWrite(
           `auth_users/${actor.userId} totp-setup`,
-          () => syncUserRecordToFirebase(actor)
+          () => syncUserRecordToFirebase(actor, { allowTotpReset: true })
         );
       } catch (err) {
         Object.assign(actor, prevActorSnap);
@@ -51094,7 +51156,7 @@ function registerAuthRoutes(deps) {
     try {
       await assertRequiredAdminFirestoreWrite(
         `auth_users/${actor.userId} totp-disable`,
-        () => syncUserRecordToFirebase(actor)
+        () => syncUserRecordToFirebase(actor, { allowTotpReset: true })
       );
     } catch (err) {
       Object.assign(actor, prevActorSnap);
@@ -51190,7 +51252,17 @@ function registerAuthRoutes(deps) {
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE")) {
         return apiError2(res, "Forbidden: Missing users.MANAGE permission to reset another user authenticator.", 403);
       }
-      const target = await refreshUserRecordFromFirebase(store, req.params.userId) || store.findUserByUserId(req.params.userId);
+      let target;
+      try {
+        target = await refreshUserRecordFromFirebase(store, req.params.userId) || store.findUserByUserId(req.params.userId);
+      } catch (err) {
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to load latest user record from Cloud Firestore.",
+          status
+        );
+      }
       if (!target) {
         return apiError2(res, "Target user not found.", 404);
       }
@@ -51223,7 +51295,7 @@ function registerAuthRoutes(deps) {
         await assertRequiredAdminFirestoreWrite(
           `admin/reset-authenticator ${target.userId}`,
           () => Promise.all([
-            syncUserRecordToFirebase(target),
+            syncUserRecordToFirebase(target, { allowTotpReset: true }),
             ...sessionsToSync.map((s2) => syncSessionRecordToFirebase(s2))
           ])
         );

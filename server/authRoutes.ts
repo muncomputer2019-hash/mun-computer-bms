@@ -237,6 +237,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     });
     if (!res.headersSent) {
       const safeDetail = formatSafeAuthErrorDetail(err);
+      if (err instanceof FirestorePersistenceError) {
+        return apiError(res, `${fallbackMessage} (${safeDetail})`, err.statusCode, {
+          code: [err.code],
+        });
+      }
       return apiError(res, `${fallbackMessage} (${safeDetail})`, 500);
     }
     return undefined;
@@ -723,6 +728,14 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     } catch (err) {
       console.error('[Auth Step 1 Error]', redactSensitiveErrorText(err));
       if (!res.headersSent) {
+        if (err instanceof FirestorePersistenceError) {
+          return apiError(
+            res,
+            formatSafeAuthErrorDetail(err),
+            err.statusCode,
+            { code: [err.code] }
+          );
+        }
         return apiError(
           res,
           'Internal server error while verifying account credentials. Please retry.',
@@ -2766,7 +2779,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       actor.updatedAt = new Date().toISOString();
       try {
         await assertRequiredAdminFirestoreWrite(`auth_users/${actor.userId} totp-setup`, () =>
-          syncUserRecordToFirebase(actor)
+          syncUserRecordToFirebase(actor, { allowTotpReset: true })
         );
       } catch (err) {
         Object.assign(actor, prevActorSnap);
@@ -2941,7 +2954,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     actor.updatedAt = new Date().toISOString();
     try {
       await assertRequiredAdminFirestoreWrite(`auth_users/${actor.userId} totp-disable`, () =>
-        syncUserRecordToFirebase(actor)
+        syncUserRecordToFirebase(actor, { allowTotpReset: true })
       );
     } catch (err) {
       Object.assign(actor, prevActorSnap);
@@ -3044,9 +3057,21 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, 'users', 'MANAGE')) {
         return apiError(res, 'Forbidden: Missing users.MANAGE permission to reset another user authenticator.', 403);
       }
-      const target =
-        (await refreshUserRecordFromFirebase(store, req.params.userId)) ||
-        store.findUserByUserId(req.params.userId);
+      let target: ServerUser | undefined;
+      try {
+        target =
+          (await refreshUserRecordFromFirebase(store, req.params.userId)) ||
+          store.findUserByUserId(req.params.userId);
+      } catch (err) {
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error
+            ? err.message
+            : 'Unable to load latest user record from Cloud Firestore.',
+          status
+        );
+      }
       if (!target) {
         return apiError(res, 'Target user not found.', 404);
       }
@@ -3082,7 +3107,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       try {
         await assertRequiredAdminFirestoreWrite(`admin/reset-authenticator ${target.userId}`, () =>
           Promise.all([
-            syncUserRecordToFirebase(target),
+            syncUserRecordToFirebase(target, { allowTotpReset: true }),
             ...sessionsToSync.map((s) => syncSessionRecordToFirebase(s)),
           ])
         );

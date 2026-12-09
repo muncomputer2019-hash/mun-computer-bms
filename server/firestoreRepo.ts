@@ -9,6 +9,7 @@ import {
   hydrateAuthStateFromFirebase,
   isFirebaseAdminActive,
   isTestRuntimeWithoutEmulator,
+  normalizeAuthUserId,
   preloadFirebaseAdminModules,
   requireAdminFirestore,
   sanitizeKey,
@@ -2149,13 +2150,20 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
   const ops: PendingDocOp[] = [];
   const include = (target: RepoDomain) => domain === 'all' || domain === target;
 
-  // 1. Security & RBAC (users, sessions, departments, 3-tier service permissions, logs)
+  // 1. Security & RBAC (departments, 3-tier service permissions, logs, counters).
+  // auth_users and auth_sessions are persisted directly via syncUserRecordToFirebase / syncSessionRecordToFirebase
+  // and must only be bulk-emitted during full restore/purge syncs (domain === 'all') so routine security
+  // commits on another warm instance never overwrite enrolled TOTP secrets with stale memory snapshots.
   if (include('security')) {
     const sec = stores.securityStore;
-    collectArrayDocs(ops, 'auth_users', sec.users, (u) => String(u.userId || u.id));
-    collectArrayDocs(ops, 'auth_sessions', Array.from(sec.sessions.values()), (s) =>
-      String(s.id || s.sessionId)
-    );
+    if (domain === 'all') {
+      collectArrayDocs(ops, 'auth_users', sec.users, (u) =>
+        normalizeAuthUserId(String(u.userId || u.id))
+      );
+      collectArrayDocs(ops, 'auth_sessions', Array.from(sec.sessions.values()), (s) =>
+        String(s.tokenHash || s.id || s.sessionId)
+      );
+    }
     collectArrayDocs(ops, 'departments', sec.departments, (d) => String(d.code || d.id));
     collectArrayDocs(ops, 'managerServiceAssignments', sec.managerServiceAssignments, (a) =>
       String(a.assignmentCode || a.id)
@@ -2789,6 +2797,9 @@ export async function commitDomainToFirestore(
   const curCscCustIds = new Set<string>();
 
   for (const op of ops) {
+    if (domain !== 'all' && (op.collection === 'auth_users' || op.collection === 'auth_sessions')) {
+      continue;
+    }
     if (!isHydrated && UNHYDRATED_SKIP_COLS.has(op.collection)) {
       continue;
     }
