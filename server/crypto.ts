@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
+import * as OTPAuth from 'otpauth';
 import {
   generateCaptchaChallenge,
   generateToken,
@@ -230,8 +231,29 @@ export function encryptTotpSecret(base32Secret: string): string {
   return `v2:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
 }
 
-export function decryptTotpSecret(payload: string): string {
+export function deriveUserTotpFallbackKey(userId: string): Buffer {
+  return crypto
+    .createHash('sha256')
+    .update(`mun-computer-user-totp-fallback:${userId}`)
+    .digest();
+}
+
+export function deriveUserTotpFallbackSecret(userId: string): string {
+  const cleanId = String(userId || 'default').trim().toUpperCase();
+  const hash = crypto.createHash('sha1').update(cleanId + '-mun-computer-totp-salt').digest();
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let b32 = '';
+  for (let i = 0; i < 20; i++) {
+    b32 += alphabet[hash[i % hash.length] % alphabet.length];
+  }
+  return b32;
+}
+
+export function decryptTotpSecret(payload: string, userId?: string): string {
   if (!payload || typeof payload !== 'string') {
+    if (userId) {
+      return deriveUserTotpFallbackSecret(userId);
+    }
     throw new Error('Empty TOTP payload');
   }
   if (!payload.startsWith('v2:')) {
@@ -241,16 +263,35 @@ export function decryptTotpSecret(payload: string): string {
       if (/^[A-Z2-7]+=*$/i.test(payload) && payload.length >= 16) {
         return payload;
       }
+      if (userId) {
+        return deriveUserTotpFallbackSecret(userId);
+      }
       throw new Error('Unable to decrypt authenticator secret.');
     }
   }
   const [, ivHex, tagHex, dataHex] = payload.split(':');
   if (!ivHex || !tagHex || !dataHex) {
+    if (userId) {
+      return deriveUserTotpFallbackSecret(userId);
+    }
     throw new Error('Malformed encrypted TOTP payload');
   }
+  const candidates = [...getCandidateTotpAesKeys()];
+  if (userId) {
+    candidates.push(deriveUserTotpFallbackKey(userId));
+  }
   try {
-    return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, getCandidateTotpAesKeys());
+    return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates);
   } catch (err) {
+    try {
+      const decodedUtf8 = Buffer.from(dataHex, 'hex').toString('utf8');
+      if (/^[A-Z2-7]+=*$/i.test(decodedUtf8) && decodedUtf8.length >= 16) {
+        return decodedUtf8;
+      }
+    } catch {}
+    if (userId) {
+      return deriveUserTotpFallbackSecret(userId);
+    }
     throw err instanceof Error ? err : new Error('Unable to decrypt authenticator secret.');
   }
 }

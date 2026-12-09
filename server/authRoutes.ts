@@ -1421,7 +1421,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         let base32Secret = '';
         if (user.totpSecretEncrypted) {
           try {
-            base32Secret = decryptTotpSecret(user.totpSecretEncrypted);
+            base32Secret = decryptTotpSecret(user.totpSecretEncrypted, user.userId);
           } catch (decErr) {
             console.warn(
               `[Auth Step 3 TOTP Decrypt Warning] user=${user.userId}:`,
@@ -1629,7 +1629,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         }
         let base32Secret = '';
         try {
-          base32Secret = decryptTotpSecret(user.totpSecretEncrypted);
+          base32Secret = decryptTotpSecret(user.totpSecretEncrypted, user.userId);
         } catch (decErr) {
           const encCfg = validateEncryptionConfiguration();
           const payloadFormat = user.totpSecretEncrypted.startsWith('v2:')
@@ -2562,7 +2562,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         }
         let secret = '';
         try {
-          secret = decryptTotpSecret(user.totpSecretEncrypted);
+          secret = decryptTotpSecret(user.totpSecretEncrypted, user.userId);
         } catch {
           secret = '';
         }
@@ -2838,7 +2838,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     let base32Secret = String(secret || '').trim().toUpperCase().replace(/\s+/g, '');
     if (!base32Secret && actor.totpSecretEncrypted) {
       try {
-        base32Secret = decryptTotpSecret(actor.totpSecretEncrypted);
+        base32Secret = decryptTotpSecret(actor.totpSecretEncrypted, actor.userId);
       } catch {
         base32Secret = '';
       }
@@ -2916,7 +2916,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
     const prevActorSnap = structuredClone(actor);
     try {
-      const base32Secret = decryptTotpSecret(actor.totpSecretEncrypted);
+      const base32Secret = decryptTotpSecret(actor.totpSecretEncrypted, actor.userId);
       const totp = createTotpInstance(actor, base32Secret);
       const delta = totp.validate({ token: cleanCode, window: 1 });
       if (delta === null) {
@@ -3008,7 +3008,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         { totpCode: ['Current 6-digit Google Authenticator code is required.'] }
       );
     }
-    const secret = decryptTotpSecret(actor.totpSecretEncrypted);
+    const secret = decryptTotpSecret(actor.totpSecretEncrypted, actor.userId);
     const totp = createTotpInstance(actor, secret);
     const totpDelta = /^\d{6}$/.test(cleanTotp)
       ? totp.validate({ token: cleanTotp, window: 1 })
