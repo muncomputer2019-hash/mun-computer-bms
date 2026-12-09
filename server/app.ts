@@ -12,6 +12,9 @@ import {
   redactSensitiveErrorText,
   sanitizeText,
   sha256,
+  TOTP_CIPHER_VERSION,
+  TOTP_KEY_PRECEDENCE_POLICY,
+  validateEncryptionConfiguration,
   verifyPassword,
 } from './crypto.js';
 import { getClientIp } from './clientIp.js';
@@ -219,6 +222,14 @@ export function createApp(
   // Explicitly disable Express trust proxy so Express never implicitly trusts arbitrary X-Forwarded-For values;
   // trusted client IP extraction is centralized in server/clientIp.ts.
   app.set('trust proxy', false);
+  if (!process.env.NODE_TEST_CONTEXT) {
+    const bootEncStatus = validateEncryptionConfiguration();
+    if (!bootEncStatus.valid) {
+      console.error('[Security Config Error]', bootEncStatus.errors.join(' '));
+    } else if (bootEncStatus.isProduction && bootEncStatus.warnings.length > 0) {
+      console.warn('[Security Config Warning]', bootEncStatus.warnings.join(' '));
+    }
+  }
   const persistedSecurity = hydrateSecurityStoreFromDisk(store);
   const phase03Store = options.phase03Store ?? new Phase03Store();
   if (!options.phase03Store) {
@@ -1386,6 +1397,7 @@ export function createApp(
             fbHealth.firestoreDatabaseId === effectiveFrontendDbId
         : fbHealth.projectId === 'appmuncomputerorg' && fbHealth.firestoreDatabaseId === '(default)'
     );
+    const encValidation = validateEncryptionConfiguration();
     let sessionSecretConfigured = false;
     try {
       sessionSecretConfigured = Boolean(getServerSecret());
@@ -1397,6 +1409,14 @@ export function createApp(
     const configWarnings: string[] = [];
     if (!sessionSecretConfigured) {
       configWarnings.push('SESSION_SECRET (or JWT_SECRET) is missing in production environment variables.');
+    }
+    for (const encErr of encValidation.errors) {
+      if (
+        !configWarnings.includes(encErr) &&
+        !(!sessionSecretConfigured && encErr.includes('SESSION_SECRET'))
+      ) {
+        configWarnings.push(encErr);
+      }
     }
     if (!fbHealth.adminInitialized) {
       configWarnings.push(
@@ -1436,6 +1456,14 @@ export function createApp(
       firebaseAdminError: fbHealth.error,
       firebasePreferRestActive: adminSummary.preferRestActive,
       sessionSecretConfigured,
+      encryptionConfigValid: encValidation.valid,
+      totpEncryptionKeyConfigured: encValidation.activeTotpKeySource === 'TOTP_ENCRYPTION_KEY',
+      totpKeyPrecedenceSource: encValidation.activeTotpKeySource,
+      totpPreviousKeyCount: encValidation.totpPreviousKeyCount,
+      sessionPreviousKeyCount: encValidation.sessionPreviousKeyCount,
+      dataPreviousKeyCount: encValidation.dataPreviousKeyCount,
+      totpCipherVersion: TOTP_CIPHER_VERSION,
+      totpKeyPrecedencePolicy: TOTP_KEY_PRECEDENCE_POLICY,
       fast2smsConfigured,
       fast2smsRoute: smsCfg.route,
       fast2smsTemplateConfigured,

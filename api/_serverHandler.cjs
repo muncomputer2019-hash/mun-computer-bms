@@ -34186,19 +34186,22 @@ var bcryptjs_default = {
 
 // server/captchaCrypto.ts
 var import_node_crypto = __toESM(require("node:crypto"), 1);
+function isExplicitProductionEnv() {
+  return process.env.NODE_ENV === "production" || process.env.VERCEL_ENV === "production" || process.env.APP_ENV === "production";
+}
 function isTestOrEmulatorDevRuntime() {
   if (process.env.NODE_ENV === "test" || Boolean(process.env.NODE_TEST_CONTEXT) || Boolean(process.env.VITEST)) {
     return true;
   }
-  const isProd = process.env.NODE_ENV === "production" || process.env.VERCEL_ENV === "production" || process.env.APP_ENV === "production";
-  return !isProd;
+  return !isExplicitProductionEnv();
 }
-function getServerSecret() {
+function getServerSecret(opts) {
   const configured = (process.env.SESSION_SECRET || process.env.JWT_SECRET || "").trim();
   if (configured) {
     return configured;
   }
-  if (isTestOrEmulatorDevRuntime()) {
+  const allowDevFallback = opts?.enforceProduction ? !isExplicitProductionEnv() : isTestOrEmulatorDevRuntime();
+  if (allowDevFallback) {
     return import_node_crypto.default.createHash("sha256").update("mun-computer-phase02-dev-secret-key").digest("hex");
   }
   throw new Error(
@@ -34267,6 +34270,13 @@ function generateCaptchaChallenge() {
 }
 
 // server/crypto.ts
+var TOTP_CIPHER_VERSION = "v2";
+var TOTP_KEY_PRECEDENCE_POLICY = [
+  "1. TOTP_ENCRYPTION_KEY (64-hex raw 32-byte key or SHA-256 of passphrase)",
+  "2. SESSION_SECRET (:totp-secret-aes-256 SHA-256 domain-separated fallback)",
+  "3. JWT_SECRET (:totp-secret-aes-256 SHA-256 fallback when SESSION_SECRET unset)",
+  "4. Development-only deterministic fallback (STRICTLY DISABLED in Production)"
+];
 var BCRYPT_COST = (() => {
   const parsed = Number(process.env.BCRYPT_COST);
   return Number.isFinite(parsed) ? Math.max(10, Math.min(14, Math.trunc(parsed))) : 12;
@@ -34355,9 +34365,16 @@ function getCandidateRecoveryHmacSecrets() {
   return Array.from(new Set(rawList.filter(Boolean)));
 }
 function decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates) {
+  const isHex = (v) => /^[0-9a-fA-F]+$/.test(v);
+  if (!isHex(ivHex) || ivHex.length !== 24 || !isHex(tagHex) || tagHex.length !== 32 || !isHex(dataHex) || dataHex.length < 2 || dataHex.length % 2 !== 0) {
+    throw new Error("Invalid AES-256-GCM IV, auth tag, or ciphertext encoding");
+  }
   const iv = Buffer.from(ivHex, "hex");
   const tag2 = Buffer.from(tagHex, "hex");
   const data = Buffer.from(dataHex, "hex");
+  if (iv.length !== 12 || tag2.length !== 16 || data.length === 0) {
+    throw new Error("Invalid AES-256-GCM IV, auth tag, or ciphertext byte length");
+  }
   let lastError;
   for (const key of candidates) {
     try {
@@ -34370,6 +34387,76 @@ function decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates) {
     }
   }
   throw lastError instanceof Error ? lastError : new Error("Unable to decrypt payload with configured keys");
+}
+function validateEncryptionConfiguration(opts) {
+  const isProd = isExplicitProductionEnv();
+  const sessionSecret = (process.env.SESSION_SECRET || "").trim();
+  const jwtSecret = (process.env.JWT_SECRET || "").trim();
+  const totpKey = (process.env.TOTP_ENCRYPTION_KEY || "").trim();
+  const dataKey = (process.env.DATA_ENCRYPTION_KEY || "").trim();
+  const recoveryKey = (process.env.RECOVERY_CODE_HMAC_KEY || "").trim();
+  const totpPrev = parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS);
+  const dataPrev = parseSecretList(process.env.DATA_ENCRYPTION_KEY_PREVIOUS);
+  const sessionPrev = parseSecretList(process.env.SESSION_SECRET_PREVIOUS);
+  const recoveryPrev = parseSecretList(process.env.RECOVERY_CODE_HMAC_KEY_PREVIOUS);
+  const errors = [];
+  const warnings = [];
+  let serverSecretReady = Boolean(sessionSecret || jwtSecret);
+  if (!serverSecretReady && isProd) {
+    errors.push(
+      "Production security secret is missing: configure SESSION_SECRET (or JWT_SECRET) in server environment variables."
+    );
+  }
+  try {
+    getServerSecret({ enforceProduction: true });
+    serverSecretReady = true;
+  } catch (err) {
+    if (isProd) {
+      const msg = err instanceof Error ? err.message : "Production security secret is missing.";
+      if (!errors.includes(msg)) errors.push(msg);
+    }
+  }
+  const activeTotpKeySource = totpKey ? "TOTP_ENCRYPTION_KEY" : sessionSecret ? "SESSION_SECRET_DERIVED" : jwtSecret ? "JWT_SECRET_DERIVED" : isProd ? "MISSING" : "DEV_FALLBACK";
+  const activeDataKeySource = dataKey ? "DATA_ENCRYPTION_KEY" : sessionSecret ? "SESSION_SECRET_DERIVED" : jwtSecret ? "JWT_SECRET_DERIVED" : isProd ? "MISSING" : "DEV_FALLBACK";
+  const activeRecoveryHmacSource = recoveryKey ? "RECOVERY_CODE_HMAC_KEY" : sessionSecret ? "SESSION_SECRET" : jwtSecret ? "JWT_SECRET" : isProd ? "MISSING" : "DEV_FALLBACK";
+  if (isProd && !totpKey) {
+    const msg = "TOTP_ENCRYPTION_KEY is not separately set; TOTP encryption derives keys from SESSION_SECRET/JWT_SECRET fallback.";
+    if (opts?.requireDedicatedTotpKey) {
+      errors.push(msg);
+    } else {
+      warnings.push(msg);
+    }
+  }
+  if (totpKey && sessionSecret && totpKey === sessionSecret) {
+    warnings.push(
+      "TOTP_ENCRYPTION_KEY matches SESSION_SECRET verbatim; configure a distinct 64-hex key while preserving the prior value in TOTP_ENCRYPTION_KEY_PREVIOUS."
+    );
+  }
+  if (totpKey && totpKey.length < 32) {
+    warnings.push(
+      "TOTP_ENCRYPTION_KEY is shorter than 32 characters; prefer a 64-hex (256-bit) key on next planned rotation."
+    );
+  }
+  const usingDevFallback = !isProd && (!serverSecretReady || !totpKey && !sessionSecret && !jwtSecret);
+  const result = {
+    valid: errors.length === 0 && (serverSecretReady || !isProd),
+    isProduction: isProd,
+    usingDevFallback,
+    activeTotpKeySource,
+    activeDataKeySource,
+    activeRecoveryHmacSource,
+    totpPreviousKeyCount: totpPrev.length,
+    dataPreviousKeyCount: dataPrev.length,
+    sessionPreviousKeyCount: sessionPrev.length,
+    recoveryPreviousKeyCount: recoveryPrev.length,
+    jwtSecretConfigured: Boolean(jwtSecret),
+    warnings,
+    errors
+  };
+  if (opts?.strict && !result.valid) {
+    throw new Error(result.errors.join(" "));
+  }
+  return result;
 }
 function hashPassword(password) {
   const salt = bcryptjs_default.genSaltSync(BCRYPT_COST);
@@ -34409,22 +34496,39 @@ function encryptSensitiveField(plaintext) {
   return `${iv.toString("hex")}:${tag2.toString("hex")}:${encrypted.toString("hex")}`;
 }
 function decryptSensitiveField(payload) {
-  const [ivHex, tagHex, dataHex] = payload.split(":");
+  if (typeof payload !== "string" || !payload.trim()) {
+    throw new Error("Malformed encrypted payload");
+  }
+  const parts = payload.split(":");
+  if (parts.length !== 3) {
+    throw new Error("Malformed encrypted payload");
+  }
+  const [ivHex, tagHex, dataHex] = parts;
   if (!ivHex || !tagHex || !dataHex) {
     throw new Error("Malformed encrypted payload");
   }
   return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, getCandidateDataAesKeys());
 }
 function encryptTotpSecret(base32Secret) {
+  if (typeof base32Secret !== "string" || !base32Secret.trim()) {
+    throw new Error("Cannot encrypt empty TOTP secret");
+  }
   const iv = import_node_crypto2.default.randomBytes(12);
   const cipher = import_node_crypto2.default.createCipheriv("aes-256-gcm", getTotpAesKey(), iv);
   const encrypted = Buffer.concat([cipher.update(base32Secret, "utf8"), cipher.final()]);
   const tag2 = cipher.getAuthTag();
-  return `v2:${iv.toString("hex")}:${tag2.toString("hex")}:${encrypted.toString("hex")}`;
+  return `${TOTP_CIPHER_VERSION}:${iv.toString("hex")}:${tag2.toString("hex")}:${encrypted.toString("hex")}`;
 }
 function decryptTotpSecret(payload) {
+  if (typeof payload !== "string" || !payload.trim()) {
+    throw new Error("Malformed encrypted TOTP payload");
+  }
+  const parts = payload.split(":");
   if (!payload.startsWith("v2:")) {
-    const [ivHex2, tagHex2, dataHex2] = payload.split(":");
+    if (parts.length !== 3) {
+      throw new Error("Malformed encrypted TOTP payload");
+    }
+    const [ivHex2, tagHex2, dataHex2] = parts;
     if (!ivHex2 || !tagHex2 || !dataHex2) {
       throw new Error("Malformed encrypted payload");
     }
@@ -34432,9 +34536,16 @@ function decryptTotpSecret(payload) {
       ...getCandidateDataAesKeys(),
       ...getCandidateTotpAesKeys()
     ]);
-    return decryptAesGcmWithCandidates(ivHex2, tagHex2, dataHex2, candidates2);
+    const decrypted2 = decryptAesGcmWithCandidates(ivHex2, tagHex2, dataHex2, candidates2);
+    if (!decrypted2) {
+      throw new Error("Decrypted TOTP secret is empty");
+    }
+    return decrypted2;
   }
-  const [, ivHex, tagHex, dataHex] = payload.split(":");
+  if (parts.length !== 4) {
+    throw new Error("Malformed encrypted TOTP payload");
+  }
+  const [, ivHex, tagHex, dataHex] = parts;
   if (!ivHex || !tagHex || !dataHex) {
     throw new Error("Malformed encrypted TOTP payload");
   }
@@ -34442,7 +34553,11 @@ function decryptTotpSecret(payload) {
     ...getCandidateTotpAesKeys(),
     ...getCandidateDataAesKeys()
   ]);
-  return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates);
+  const decrypted = decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates);
+  if (!decrypted) {
+    throw new Error("Decrypted TOTP secret is empty");
+  }
+  return decrypted;
 }
 function generateRecoveryCodes(count = 8) {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -49792,9 +49907,9 @@ function registerAuthRoutes(deps) {
       let qrCodeDataUrl;
       let manualSecret;
       let userSecretProvisioned = false;
-      if (requiresSetup) {
+      if (requiresSetup && !user.totpEnabled) {
         let base32Secret = "";
-        if (user.totpSecretEncrypted && !user.totpEnabled) {
+        if (user.totpSecretEncrypted) {
           try {
             base32Secret = decryptTotpSecret(user.totpSecretEncrypted);
           } catch (decErr) {
@@ -49979,8 +50094,10 @@ function registerAuthRoutes(deps) {
         try {
           base32Secret = decryptTotpSecret(user.totpSecretEncrypted);
         } catch (decErr) {
+          const encCfg = validateEncryptionConfiguration();
+          const payloadFormat = user.totpSecretEncrypted.startsWith("v2:") ? "v2" : user.totpSecretEncrypted.split(":").length === 3 ? "legacy3" : "malformed";
           console.error(
-            `[Auth Step 4 TOTP Decrypt Error] user=${user.userId}:`,
+            `[Auth Step 4 TOTP Decrypt Error] user=${user.userId} format=${payloadFormat} keySource=${encCfg.activeTotpKeySource} totpPrev=${encCfg.totpPreviousKeyCount} sessPrev=${encCfg.sessionPreviousKeyCount}:`,
             redactSensitiveErrorText(decErr)
           );
           challenge.totpAttempts = prevChallengeSnap.totpAttempts;
@@ -88658,6 +88775,14 @@ function apiError(res, message2, status = 400, errors) {
 function createApp(store = new SecurityStore(), options = {}) {
   const app = (0, import_express3.default)();
   app.set("trust proxy", false);
+  if (!process.env.NODE_TEST_CONTEXT) {
+    const bootEncStatus = validateEncryptionConfiguration();
+    if (!bootEncStatus.valid) {
+      console.error("[Security Config Error]", bootEncStatus.errors.join(" "));
+    } else if (bootEncStatus.isProduction && bootEncStatus.warnings.length > 0) {
+      console.warn("[Security Config Warning]", bootEncStatus.warnings.join(" "));
+    }
+  }
   const persistedSecurity = hydrateSecurityStoreFromDisk(store);
   const phase03Store = options.phase03Store ?? new Phase03Store();
   if (!options.phase03Store) {
@@ -89574,6 +89699,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     const firebaseFrontendBackendAligned = Boolean(
       effectiveFrontendProjectId ? fbHealth.projectId === effectiveFrontendProjectId && fbHealth.firestoreDatabaseId === effectiveFrontendDbId : fbHealth.projectId === "appmuncomputerorg" && fbHealth.firestoreDatabaseId === "(default)"
     );
+    const encValidation = validateEncryptionConfiguration();
     let sessionSecretConfigured = false;
     try {
       sessionSecretConfigured = Boolean(getServerSecret());
@@ -89585,6 +89711,11 @@ function createApp(store = new SecurityStore(), options = {}) {
     const configWarnings = [];
     if (!sessionSecretConfigured) {
       configWarnings.push("SESSION_SECRET (or JWT_SECRET) is missing in production environment variables.");
+    }
+    for (const encErr of encValidation.errors) {
+      if (!configWarnings.includes(encErr) && !(!sessionSecretConfigured && encErr.includes("SESSION_SECRET"))) {
+        configWarnings.push(encErr);
+      }
     }
     if (!fbHealth.adminInitialized) {
       configWarnings.push(
@@ -89624,6 +89755,14 @@ function createApp(store = new SecurityStore(), options = {}) {
       firebaseAdminError: fbHealth.error,
       firebasePreferRestActive: adminSummary.preferRestActive,
       sessionSecretConfigured,
+      encryptionConfigValid: encValidation.valid,
+      totpEncryptionKeyConfigured: encValidation.activeTotpKeySource === "TOTP_ENCRYPTION_KEY",
+      totpKeyPrecedenceSource: encValidation.activeTotpKeySource,
+      totpPreviousKeyCount: encValidation.totpPreviousKeyCount,
+      sessionPreviousKeyCount: encValidation.sessionPreviousKeyCount,
+      dataPreviousKeyCount: encValidation.dataPreviousKeyCount,
+      totpCipherVersion: TOTP_CIPHER_VERSION,
+      totpKeyPrecedencePolicy: TOTP_KEY_PRECEDENCE_POLICY,
       fast2smsConfigured,
       fast2smsRoute: smsCfg.route,
       fast2smsTemplateConfigured,

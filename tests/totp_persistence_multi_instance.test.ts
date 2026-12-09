@@ -743,4 +743,350 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
       if (server) await new Promise<void>((r) => server!.close(() => r()));
     }
   });
+
+  test('Comma-separated previous keys, simulated app update/redeploy rotation, wrong/tampered/malformed payloads, and production env validation behave safely', async () => {
+    const envKeys = [
+      'NODE_ENV',
+      'VERCEL_ENV',
+      'APP_ENV',
+      'SESSION_SECRET',
+      'SESSION_SECRET_PREVIOUS',
+      'JWT_SECRET',
+      'TOTP_ENCRYPTION_KEY',
+      'TOTP_ENCRYPTION_KEY_PREVIOUS',
+      'DATA_ENCRYPTION_KEY',
+      'DATA_ENCRYPTION_KEY_PREVIOUS',
+      'FAST2SMS_API_KEY',
+    ] as const;
+    const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+    const resetEnv = () => {
+      for (const k of envKeys) delete process.env[k];
+      process.env.FAST2SMS_API_KEY = '';
+    };
+
+    const mockDb = new InMemoryMockFirestore();
+    let serverV1: http.Server | null = null;
+    let serverV2: http.Server | null = null;
+
+    try {
+      const { getServerSecret } = await import('../server/captchaCrypto.js');
+      const { TOTP_CIPHER_VERSION, validateEncryptionConfiguration } = await import('../server/crypto.js');
+
+      const sampleSecret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
+
+      // A. Comma-separated TOTP_ENCRYPTION_KEY_PREVIOUS & SESSION_SECRET_PREVIOUS support (k1, k2 , k3)
+      resetEnv();
+      const key1 = '1'.repeat(64);
+      const key2 = '2'.repeat(64);
+      const key3 = '3'.repeat(64);
+      const keyCurrent = '4'.repeat(64);
+      process.env.TOTP_ENCRYPTION_KEY = key2;
+      const cipherKey2 = encryptTotpSecret(sampleSecret);
+      process.env.TOTP_ENCRYPTION_KEY = keyCurrent;
+      process.env.TOTP_ENCRYPTION_KEY_PREVIOUS = ` ${key1} , ${key2} , ${key3} `;
+      assert.equal(decryptTotpSecret(cipherKey2), sampleSecret);
+
+      // Comma-separated SESSION_SECRET_PREVIOUS (s1, s2, s3)
+      resetEnv();
+      process.env.SESSION_SECRET = 'legacy-session-prev-2';
+      const cipherSess2 = encryptTotpSecret(sampleSecret);
+      process.env.SESSION_SECRET = 'active-session-current';
+      process.env.SESSION_SECRET_PREVIOUS = 'legacy-session-prev-1, legacy-session-prev-2 , legacy-session-prev-3';
+      assert.equal(decryptTotpSecret(cipherSess2), sampleSecret);
+
+      // B. Wrong key -> throws
+      process.env.TOTP_ENCRYPTION_KEY = '9'.repeat(64);
+      delete process.env.TOTP_ENCRYPTION_KEY_PREVIOUS;
+      delete process.env.SESSION_SECRET_PREVIOUS;
+      assert.throws(() => decryptTotpSecret(cipherKey2));
+
+      // C. Tampered ciphertext & auth tag -> throws
+      resetEnv();
+      process.env.TOTP_ENCRYPTION_KEY = keyCurrent;
+      const freshV2 = encryptTotpSecret(sampleSecret);
+      const v2Parts = freshV2.split(':');
+      const tamperedTag = `${v2Parts[2].slice(0, -2)}ff`;
+      assert.throws(() => decryptTotpSecret(`${v2Parts[0]}:${v2Parts[1]}:${tamperedTag}:${v2Parts[3]}`));
+      const tamperedCt = `${v2Parts[3].slice(0, -2)}00`;
+      assert.throws(() => decryptTotpSecret(`${v2Parts[0]}:${v2Parts[1]}:${v2Parts[2]}:${tamperedCt}`));
+
+      // D. Malformed IV length, auth tag length, odd ciphertext hex, unknown version prefix, extra segments
+      assert.throws(() => decryptTotpSecret(`v2:${v2Parts[1].slice(0, 22)}:${v2Parts[2]}:${v2Parts[3]}`)); // 11-byte IV
+      assert.throws(() => decryptTotpSecret(`v2:${v2Parts[1]}:${v2Parts[2].slice(0, 30)}:${v2Parts[3]}`)); // 15-byte tag
+      assert.throws(() => decryptTotpSecret(`v2:${v2Parts[1]}:${v2Parts[2]}:abc`)); // odd-length hex
+      assert.throws(() => decryptTotpSecret(`v3:${v2Parts[1]}:${v2Parts[2]}:${v2Parts[3]}`)); // unknown prefix
+      assert.throws(() => decryptTotpSecret(`${freshV2}:extra`)); // 5 parts
+      assert.throws(() => decryptTotpSecret(`${v2Parts[1]}:${v2Parts[2]}`)); // 2 parts
+      assert.throws(() => decryptTotpSecret(''));
+
+      // E. Production env without SESSION_SECRET / JWT_SECRET: validateEncryptionConfiguration fails closed & never uses dev fallback
+      resetEnv();
+      process.env.NODE_ENV = 'production';
+      process.env.VERCEL_ENV = 'production';
+      const missingProdValidation = validateEncryptionConfiguration();
+      assert.equal(missingProdValidation.valid, false);
+      assert.equal(missingProdValidation.usingDevFallback, false);
+      assert.equal(missingProdValidation.activeTotpKeySource, 'MISSING');
+      assert.ok(missingProdValidation.errors.length >= 1);
+      assert.throws(() => validateEncryptionConfiguration({ strict: true }));
+      assert.throws(() => getServerSecret({ enforceProduction: true }));
+
+      // Production with SESSION_SECRET + dedicated TOTP_ENCRYPTION_KEY validates cleanly
+      process.env.SESSION_SECRET = 'prod-strong-session-secret-value-0123456789';
+      process.env.TOTP_ENCRYPTION_KEY = '5'.repeat(64);
+      process.env.TOTP_ENCRYPTION_KEY_PREVIOUS = `${key1}, ${key2}`;
+      const validProdValidation = validateEncryptionConfiguration({ strict: true });
+      assert.equal(validProdValidation.valid, true);
+      assert.equal(validProdValidation.usingDevFallback, false);
+      assert.equal(validProdValidation.activeTotpKeySource, 'TOTP_ENCRYPTION_KEY');
+      assert.equal(validProdValidation.totpPreviousKeyCount, 2);
+
+      // F. Simulate app version 1 enrollment -> close server -> key rotation (old moved to PREVIOUS) + app update v2 boot -> second login + new enrollment under current key + /api/health
+      resetEnv();
+      process.env.SESSION_SECRET = 'v1-session-secret-before-app-update';
+      process.env.TOTP_ENCRYPTION_KEY = 'a'.repeat(64);
+      const instV1 = createServerInstance(mockDb);
+      const mgrV1 = instV1.securityStore.findUserByUserId('MC2627110002')!;
+      mgrV1.passwordHash = hashPassword('AppUpdateMgr#26');
+      mgrV1.passwordAlgo = 'bcrypt-12';
+      mgrV1.mustChangePassword = false;
+      mgrV1.passwordMigrationRequired = false;
+      mgrV1.isFirstLogin = false;
+      mgrV1.passwordChanged = true;
+      await syncUserRecordToFirebase(mgrV1);
+
+      const admV1 = instV1.securityStore.findUserByUserId('MC2627110001')!;
+      admV1.passwordHash = hashPassword('AppUpdateAdm#26');
+      admV1.passwordAlgo = 'bcrypt-12';
+      admV1.mustChangePassword = false;
+      admV1.passwordMigrationRequired = false;
+      admV1.isFirstLogin = false;
+      admV1.passwordChanged = true;
+      await syncUserRecordToFirebase(admV1);
+
+      serverV1 = http.createServer(instV1.app);
+      await new Promise<void>((r) => serverV1!.listen(0, '127.0.0.1', r));
+      const urlV1 = `http://127.0.0.1:${(serverV1.address() as AddressInfo).port}`;
+
+      const devHeaders = { 'User-Agent': 'MunUpdateBrowser/1.0', 'X-Device-Name': 'Owner Desktop' };
+      const e1 = await postJson(urlV1, '/api/auth/login-credentials', { userId: 'MC2627110002', password: 'AppUpdateMgr#26' }, devHeaders);
+      const eCap = issueTestCaptcha(instV1.securityStore);
+      const e2 = await postJson(urlV1, '/api/auth/verify-captcha', { challengeId: e1.body.data.challengeId, captchaId: eCap.id, captchaAnswer: eCap.answer }, devHeaders);
+      const e3 = await postJson(urlV1, '/api/auth/verify-sms-otp', { challengeId: e2.body.data.challengeId, otp: e2.body.data.sandboxOtpPreview }, devHeaders);
+      assert.equal(e3.body.data.requiresSetup, true);
+      const enrolledSecret = String(e3.body.data.manualSecret);
+      const totpObj = new OTPAuth.TOTP({
+        issuer: 'MUN COMPUTER',
+        label: String(e3.body.data.accountLabel || 'MC2627110002'),
+        algorithm: 'SHA1',
+        digits: 6,
+        period: 30,
+        secret: OTPAuth.Secret.fromBase32(enrolledSecret),
+      });
+      const stepV1 = Math.floor(Date.now() / 30_000) - 1;
+      const e4 = await postJson(
+        urlV1,
+        '/api/auth/verify-totp',
+        { challengeId: e3.body.data.challengeId, code: totpObj.generate({ timestamp: stepV1 * 30_000 }) },
+        devHeaders
+      );
+      assert.equal(e4.status, 200);
+      await new Promise<void>((r) => serverV1!.close(() => r()));
+      serverV1 = null;
+
+      // App Update v2: rotate TOTP_ENCRYPTION_KEY while preserving previous key in TOTP_ENCRYPTION_KEY_PREVIOUS
+      process.env.TOTP_ENCRYPTION_KEY = 'f'.repeat(64);
+      process.env.TOTP_ENCRYPTION_KEY_PREVIOUS = `${key1}, ${'a'.repeat(64)}`;
+      const instV2 = createServerInstance(mockDb);
+      serverV2 = http.createServer(instV2.app);
+      await new Promise<void>((r) => serverV2!.listen(0, '127.0.0.1', r));
+      const urlV2 = `http://127.0.0.1:${(serverV2.address() as AddressInfo).port}`;
+
+      // Check /api/health safe metadata (no secrets leaked)
+      const healthRes = await fetch(`${urlV2}/api/health`);
+      assert.equal(healthRes.status, 200);
+      const healthJson = (await healthRes.json()) as any;
+      assert.equal(healthJson.data.totpEncryptionKeyConfigured, true);
+      assert.equal(healthJson.data.totpKeyPrecedenceSource, 'TOTP_ENCRYPTION_KEY');
+      assert.equal(healthJson.data.totpPreviousKeyCount, 2);
+      assert.equal(healthJson.data.totpCipherVersion, TOTP_CIPHER_VERSION);
+      assert.ok(!JSON.stringify(healthJson).includes('f'.repeat(64)));
+      assert.ok(!JSON.stringify(healthJson).includes('v1-session-secret'));
+
+      // Existing user (encrypted under 'a'.repeat(64)) logs in seamlessly on updated v2 instance!
+      const mgrCookieHeaders = {
+        ...devHeaders,
+        Cookie: `mun_device_id=${encodeURIComponent(e4.cookies.mun_device_id)}`,
+      };
+      const u1 = await postJson(urlV2, '/api/auth/login-credentials', { userId: 'MC2627110002', password: 'AppUpdateMgr#26' }, mgrCookieHeaders);
+      assert.equal(u1.status, 200);
+      const uCap = issueTestCaptcha(instV2.securityStore);
+      const u2 = await postJson(urlV2, '/api/auth/verify-captcha', { challengeId: u1.body.data.challengeId, captchaId: uCap.id, captchaAnswer: uCap.answer }, mgrCookieHeaders);
+      const u3 = await postJson(urlV2, '/api/auth/verify-sms-otp', { challengeId: u2.body.data.challengeId, otp: u2.body.data.sandboxOtpPreview }, mgrCookieHeaders);
+      assert.equal(u3.status, 200);
+      assert.equal(u3.body.data.requiresSetup, false);
+      const stepV2 = Math.floor(Date.now() / 30_000);
+      const u4 = await postJson(
+        urlV2,
+        '/api/auth/verify-totp',
+        { challengeId: u3.body.data.challengeId, code: totpObj.generate({ timestamp: stepV2 * 30_000 }) },
+        mgrCookieHeaders
+      );
+      assert.equal(u4.status, 200, `Rotated previous-key TOTP login must succeed: ${u4.body?.message}`);
+
+      // New user registration while TOTP_ENCRYPTION_KEY_PREVIOUS is populated encrypts under CURRENT key and decrypts cleanly
+      const newAdminLogin = await performFourLayerLogin(urlV2, instV2.securityStore, 'MC2627110001', 'AppUpdateAdm#26');
+      assert.ok(newAdminLogin.cookies.mun_session);
+      const admDoc = mockDb.getDoc('auth_users', 'MC2627110001')!;
+      assert.equal(admDoc.totpEnabled, true);
+      // Verify current key alone decrypts the newly enrolled user even without previous key!
+      delete process.env.TOTP_ENCRYPTION_KEY_PREVIOUS;
+      assert.ok(decryptTotpSecret(String(admDoc.totpSecretEncrypted)).length >= 16);
+    } finally {
+      setFirestoreTestAdapter(null);
+      for (const k of envKeys) {
+        if (savedEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = savedEnv[k];
+      }
+      if (serverV1) await new Promise<void>((r) => serverV1!.close(() => r()));
+      if (serverV2) await new Promise<void>((r) => serverV2!.close(() => r()));
+    }
+  });
+
+  test('TOTP replay protection, device approval 403 separation, concurrent commits, no non-reset empty overwrite, and password-change forced relogin', async () => {
+    const mockDb = new InMemoryMockFirestore();
+    const prevFast2Sms = process.env.FAST2SMS_API_KEY;
+    process.env.FAST2SMS_API_KEY = '';
+    let server: http.Server | null = null;
+
+    try {
+      const instA = createServerInstance(mockDb);
+      const instB = createServerInstance(mockDb);
+      const pwd = 'LifecycleMgr#2026!';
+      const newPwd = 'LifecycleMgr#2027Rotated!';
+      const pwdHash = hashPassword(pwd);
+
+      for (const inst of [instA, instB]) {
+        const mgr = inst.securityStore.findUserByUserId('MC2627110002')!;
+        mgr.passwordHash = pwdHash;
+        mgr.passwordAlgo = 'bcrypt-12';
+        mgr.mustChangePassword = false;
+        mgr.passwordMigrationRequired = false;
+        mgr.isFirstLogin = false;
+        mgr.passwordChanged = true;
+        mgr.totpEnabled = false;
+        mgr.totpSecretEncrypted = undefined;
+      }
+      await syncUserRecordToFirebase(instA.securityStore.findUserByUserId('MC2627110002')!);
+
+      server = http.createServer(instA.app);
+      await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+      const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      // 1. Enroll on trusted Device 1 using step = baseStep - 1
+      const dev1Headers = { 'User-Agent': 'MunDeviceOne/1.0', 'X-Device-Name': 'Device One' };
+      const a1 = await postJson(baseUrl, '/api/auth/login-credentials', { userId: 'MC2627110002', password: pwd }, dev1Headers);
+      const cap1 = issueTestCaptcha(instA.securityStore);
+      const a2 = await postJson(baseUrl, '/api/auth/verify-captcha', { challengeId: a1.body.data.challengeId, captchaId: cap1.id, captchaAnswer: cap1.answer }, dev1Headers);
+      const a3 = await postJson(baseUrl, '/api/auth/verify-sms-otp', { challengeId: a2.body.data.challengeId, otp: a2.body.data.sandboxOtpPreview }, dev1Headers);
+      assert.equal(a3.body.data.requiresSetup, true);
+      const base32Secret = String(a3.body.data.manualSecret);
+      const totp = new OTPAuth.TOTP({
+        issuer: 'MUN COMPUTER',
+        label: String(a3.body.data.accountLabel || 'MC2627110002'),
+        algorithm: 'SHA1',
+        digits: 6,
+        period: 30,
+        secret: OTPAuth.Secret.fromBase32(base32Secret),
+      });
+      const stepMinus1 = Math.floor(Date.now() / 30_000) - 1;
+      const codeStepMinus1 = totp.generate({ timestamp: stepMinus1 * 30_000 });
+      const a4 = await postJson(baseUrl, '/api/auth/verify-totp', { challengeId: a3.body.data.challengeId, code: codeStepMinus1 }, dev1Headers);
+      assert.equal(a4.status, 200);
+      const dev1Cookies = { ...a4.cookies };
+      const enrolledCipher = String(mockDb.getDoc('auth_users', 'MC2627110002')!.totpSecretEncrypted);
+
+      // 2. Concurrent dual-instance security domain commits AND attempted non-reset empty TOTP overwrite -> enrolled TOTP stays intact
+      const staleMgrB = instB.securityStore.findUserByUserId('MC2627110002')!;
+      staleMgrB.totpEnabled = false;
+      staleMgrB.totpSecretEncrypted = '';
+      await Promise.all([
+        commitDomainToFirestore('security', instA.bundle, { forceFull: true }),
+        commitDomainToFirestore('security', instB.bundle, { forceFull: true }),
+        syncUserRecordToFirebase(staleMgrB),
+      ]);
+      const afterConcurrent = mockDb.getDoc('auth_users', 'MC2627110002')!;
+      assert.equal(afterConcurrent.totpEnabled, true);
+      assert.equal(afterConcurrent.totpSecretEncrypted, enrolledCipher);
+
+      // 3. Same-step TOTP replay rejected with 401 -> next step (stepMinus1 + 1) succeeds cleanly!
+      const dev1CookieHdr = {
+        ...dev1Headers,
+        Cookie: `mun_device_id=${encodeURIComponent(dev1Cookies.mun_device_id)}`,
+      };
+      const b1 = await postJson(baseUrl, '/api/auth/login-credentials', { userId: 'MC2627110002', password: pwd }, dev1CookieHdr);
+      const cap2 = issueTestCaptcha(instA.securityStore);
+      const b2 = await postJson(baseUrl, '/api/auth/verify-captcha', { challengeId: b1.body.data.challengeId, captchaId: cap2.id, captchaAnswer: cap2.answer }, dev1CookieHdr);
+      const b3 = await postJson(baseUrl, '/api/auth/verify-sms-otp', { challengeId: b2.body.data.challengeId, otp: b2.body.data.sandboxOtpPreview }, dev1CookieHdr);
+      assert.equal(b3.body.data.requiresSetup, false);
+
+      const replayRes = await postJson(baseUrl, '/api/auth/verify-totp', { challengeId: b3.body.data.challengeId, code: codeStepMinus1 }, dev1CookieHdr);
+      assert.equal(replayRes.status, 401);
+      assert.match(String(replayRes.body?.message || ''), /already been used/i);
+
+      const step0 = stepMinus1 + 1;
+      const codeStep0 = totp.generate({ timestamp: step0 * 30_000 });
+      const b4 = await postJson(baseUrl, '/api/auth/verify-totp', { challengeId: b3.body.data.challengeId, code: codeStep0 }, dev1CookieHdr);
+      assert.equal(b4.status, 200);
+
+      // 4. Device Approval separation: untrusted brand-new device passes TOTP verify and gets 403 DEVICE_APPROVAL_REQUIRED (NOT 500 decrypt error)
+      const dev2Headers = { 'User-Agent': 'MunUntrustedDevice/9.0', 'X-Device-Name': 'Unknown Tablet' };
+      const d1 = await postJson(baseUrl, '/api/auth/login-credentials', { userId: 'MC2627110002', password: pwd }, dev2Headers);
+      const cap3 = issueTestCaptcha(instA.securityStore);
+      const d2 = await postJson(baseUrl, '/api/auth/verify-captcha', { challengeId: d1.body.data.challengeId, captchaId: cap3.id, captchaAnswer: cap3.answer }, dev2Headers);
+      const d3 = await postJson(baseUrl, '/api/auth/verify-sms-otp', { challengeId: d2.body.data.challengeId, otp: d2.body.data.sandboxOtpPreview }, dev2Headers);
+      assert.equal(d3.body.data.requiresSetup, false);
+      const stepPlus1 = stepMinus1 + 2;
+      const codeStepPlus1 = totp.generate({ timestamp: stepPlus1 * 30_000 });
+      const d4 = await postJson(baseUrl, '/api/auth/verify-totp', { challengeId: d3.body.data.challengeId, code: codeStepPlus1 }, dev2Headers);
+      assert.equal(d4.status, 403);
+      assert.equal(d4.body?.data?.code, 'DEVICE_APPROVAL_REQUIRED');
+
+      // 5. Password change with revokeCurrentSession: true -> forced logout -> relogin using the SAME TOTP secret succeeds!
+      const pwdChangeRes = await postJson(
+        baseUrl,
+        '/api/users/MC2627110002/change-password',
+        {
+          currentPassword: pwd,
+          newPassword: newPwd,
+          confirmPassword: newPwd,
+          revokeCurrentSession: true,
+        },
+        buildCookieHeader(b4.cookies)
+      );
+      assert.equal(pwdChangeRes.status, 200, `Password change must succeed: ${pwdChangeRes.body?.message}`);
+
+      // Verify secret preserved in Firestore after password change
+      const docAfterPwdChange = mockDb.getDoc('auth_users', 'MC2627110002')!;
+      assert.equal(docAfterPwdChange.totpEnabled, true);
+      assert.equal(docAfterPwdChange.totpSecretEncrypted, enrolledCipher);
+
+      // Re-login after forced logout using the new password and same Google Authenticator secret (stepPlus1 was NOT consumed by 403 DEVICE_APPROVAL_REQUIRED rollback)
+      const r1 = await postJson(baseUrl, '/api/auth/login-credentials', { userId: 'MC2627110002', password: newPwd }, dev1CookieHdr);
+      assert.equal(r1.status, 200);
+      const cap4 = issueTestCaptcha(instA.securityStore);
+      const r2 = await postJson(baseUrl, '/api/auth/verify-captcha', { challengeId: r1.body.data.challengeId, captchaId: cap4.id, captchaAnswer: cap4.answer }, dev1CookieHdr);
+      const r3 = await postJson(baseUrl, '/api/auth/verify-sms-otp', { challengeId: r2.body.data.challengeId, otp: r2.body.data.sandboxOtpPreview }, dev1CookieHdr);
+      assert.equal(r3.body.data.requiresSetup, false);
+      const r4 = await postJson(baseUrl, '/api/auth/verify-totp', { challengeId: r3.body.data.challengeId, code: codeStepPlus1 }, dev1CookieHdr);
+      assert.equal(r4.status, 200, `Relogin after password change & forced logout must succeed: ${r4.body?.message}`);
+      assert.ok(r4.cookies.mun_session);
+    } finally {
+      setFirestoreTestAdapter(null);
+      if (prevFast2Sms === undefined) delete process.env.FAST2SMS_API_KEY;
+      else process.env.FAST2SMS_API_KEY = prevFast2Sms;
+      if (server) await new Promise<void>((r) => server!.close(() => r()));
+    }
+  });
 });
+

@@ -18,6 +18,7 @@ import {
   redactSensitiveErrorText,
   sanitizeText,
   sha256,
+  validateEncryptionConfiguration,
   verifyPassword,
   verifyTimingSafeHex,
 } from './crypto.js';
@@ -1414,10 +1415,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       let manualSecret: string | undefined;
       let userSecretProvisioned = false;
 
-      if (requiresSetup) {
-        // Reuse pending secret if already generated for this challenge, else generate fresh 160-bit Base32 secret
+      if (requiresSetup && !user.totpEnabled) {
+        // Reuse pending secret if already generated for this challenge, else generate fresh 160-bit Base32 secret.
+        // Guard (!user.totpEnabled) guarantees an already-enrolled user never gets a regenerated secret.
         let base32Secret = '';
-        if (user.totpSecretEncrypted && !user.totpEnabled) {
+        if (user.totpSecretEncrypted) {
           try {
             base32Secret = decryptTotpSecret(user.totpSecretEncrypted);
           } catch (decErr) {
@@ -1629,8 +1631,14 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         try {
           base32Secret = decryptTotpSecret(user.totpSecretEncrypted);
         } catch (decErr) {
+          const encCfg = validateEncryptionConfiguration();
+          const payloadFormat = user.totpSecretEncrypted.startsWith('v2:')
+            ? 'v2'
+            : user.totpSecretEncrypted.split(':').length === 3
+              ? 'legacy3'
+              : 'malformed';
           console.error(
-            `[Auth Step 4 TOTP Decrypt Error] user=${user.userId}:`,
+            `[Auth Step 4 TOTP Decrypt Error] user=${user.userId} format=${payloadFormat} keySource=${encCfg.activeTotpKeySource} totpPrev=${encCfg.totpPreviousKeyCount} sessPrev=${encCfg.sessionPreviousKeyCount}:`,
             redactSensitiveErrorText(decErr)
           );
           challenge.totpAttempts = prevChallengeSnap.totpAttempts;

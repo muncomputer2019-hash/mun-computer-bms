@@ -1,5 +1,13 @@
 import crypto from 'node:crypto';
 
+export function isExplicitProductionEnv(): boolean {
+  return (
+    process.env.NODE_ENV === 'production' ||
+    process.env.VERCEL_ENV === 'production' ||
+    process.env.APP_ENV === 'production'
+  );
+}
+
 function isTestOrEmulatorDevRuntime(): boolean {
   if (
     process.env.NODE_ENV === 'test' ||
@@ -8,14 +16,10 @@ function isTestOrEmulatorDevRuntime(): boolean {
   ) {
     return true;
   }
-  const isProd =
-    process.env.NODE_ENV === 'production' ||
-    process.env.VERCEL_ENV === 'production' ||
-    process.env.APP_ENV === 'production';
-  return !isProd;
+  return !isExplicitProductionEnv();
 }
 
-export function getServerSecret(): string {
+export function getServerSecret(opts?: { enforceProduction?: boolean }): string {
   const configured = (
     process.env.SESSION_SECRET ||
     process.env.JWT_SECRET ||
@@ -24,7 +28,10 @@ export function getServerSecret(): string {
   if (configured) {
     return configured;
   }
-  if (isTestOrEmulatorDevRuntime()) {
+  const allowDevFallback = opts?.enforceProduction
+    ? !isExplicitProductionEnv()
+    : isTestOrEmulatorDevRuntime();
+  if (allowDevFallback) {
     return crypto
       .createHash('sha256')
       .update('mun-computer-phase02-dev-secret-key')
