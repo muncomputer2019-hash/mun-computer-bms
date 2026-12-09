@@ -61,14 +61,22 @@ function getAesKey(): Buffer {
   return deriveLegacyDataAesKey(getServerSecret());
 }
 
+function getCandidateServerSecrets(): string[] {
+  const raw = [
+    getServerSecret(),
+    (process.env.JWT_SECRET || '').trim(),
+    ...getPreviousServerSecrets(),
+  ].filter(Boolean);
+  return Array.from(new Set(raw));
+}
+
 function getCandidateDataAesKeys(): Buffer[] {
   const keys: Buffer[] = [getAesKey()];
   for (const prev of parseSecretList(process.env.DATA_ENCRYPTION_KEY_PREVIOUS)) {
     keys.push(keyFromRawMaterial(prev));
   }
-  keys.push(deriveLegacyDataAesKey(getServerSecret()));
-  for (const prevSess of getPreviousServerSecrets()) {
-    keys.push(deriveLegacyDataAesKey(prevSess));
+  for (const sec of getCandidateServerSecrets()) {
+    keys.push(deriveLegacyDataAesKey(sec));
   }
   return dedupeBuffers(keys);
 }
@@ -93,9 +101,8 @@ function getCandidateTotpAesKeys(): Buffer[] {
   for (const prev of parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS)) {
     keys.push(keyFromRawMaterial(prev));
   }
-  keys.push(deriveLegacyTotpAesKey(getServerSecret()));
-  for (const prevSess of getPreviousServerSecrets()) {
-    keys.push(deriveLegacyTotpAesKey(prevSess));
+  for (const sec of getCandidateServerSecrets()) {
+    keys.push(deriveLegacyTotpAesKey(sec));
   }
   return dedupeBuffers(keys);
 }
@@ -109,8 +116,7 @@ function getCandidateRecoveryHmacSecrets(): string[] {
   const rawList = [
     getPrimaryRecoveryHmacSecret(),
     ...parseSecretList(process.env.RECOVERY_CODE_HMAC_KEY_PREVIOUS),
-    getServerSecret(),
-    ...getPreviousServerSecrets(),
+    ...getCandidateServerSecrets(),
   ];
   return Array.from(new Set(rawList.filter(Boolean)));
 }
@@ -216,13 +222,25 @@ export function encryptTotpSecret(base32Secret: string): string {
 
 export function decryptTotpSecret(payload: string): string {
   if (!payload.startsWith('v2:')) {
-    return decryptSensitiveField(payload);
+    const [ivHex, tagHex, dataHex] = payload.split(':');
+    if (!ivHex || !tagHex || !dataHex) {
+      throw new Error('Malformed encrypted payload');
+    }
+    const candidates = dedupeBuffers([
+      ...getCandidateDataAesKeys(),
+      ...getCandidateTotpAesKeys(),
+    ]);
+    return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates);
   }
   const [, ivHex, tagHex, dataHex] = payload.split(':');
   if (!ivHex || !tagHex || !dataHex) {
     throw new Error('Malformed encrypted TOTP payload');
   }
-  return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, getCandidateTotpAesKeys());
+  const candidates = dedupeBuffers([
+    ...getCandidateTotpAesKeys(),
+    ...getCandidateDataAesKeys(),
+  ]);
+  return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates);
 }
 
 export function generateRecoveryCodes(count = 8): string[] {
@@ -317,7 +335,7 @@ export function signStoragePath(storagePath: string): string {
 
 export function verifyStoragePathSignature(storagePath: string, sig: string): boolean {
   if (!storagePath || !sig) return false;
-  const secrets = [getServerSecret(), ...getPreviousServerSecrets()];
+  const secrets = getCandidateServerSecrets();
   for (const secret of secrets) {
     const expected = crypto
       .createHmac('sha256', secret)

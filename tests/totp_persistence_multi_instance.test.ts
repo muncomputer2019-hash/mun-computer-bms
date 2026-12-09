@@ -22,7 +22,12 @@ import {
   setFirestoreTestAdapter,
   syncUserRecordToFirebase,
 } from '../server/firebaseAdminDb.js';
-import { decryptTotpSecret, hashPassword } from '../server/crypto.js';
+import {
+  decryptTotpSecret,
+  encryptSensitiveField,
+  encryptTotpSecret,
+  hashPassword,
+} from '../server/crypto.js';
 import { issueTestCaptcha, performFourLayerLogin, postJson } from './testAuthHelper.js';
 
 class InMemoryMockFirestore {
@@ -304,7 +309,7 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
         period: 30,
         secret: OTPAuth.Secret.fromBase32(enrolledBase32Secret),
       });
-      const firstStep = Math.floor(Date.now() / 30_000);
+      const firstStep = Math.floor(Date.now() / 30_000) - 1;
       const firstCode = totp.generate({ timestamp: firstStep * 30_000 });
 
       const l4 = await postJson(
@@ -427,7 +432,67 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
       const cloudAfterSecondLogin = mockDb.getDoc('auth_users', 'MC2627110002')!;
       assert.equal(cloudAfterSecondLogin.totpSecretEncrypted, enrolledEncryptedSecret);
       assert.equal(cloudAfterSecondLogin.totpEnabled, true);
-      assert.ok(Number(cloudAfterSecondLogin.lastTotpStepUsed) > enrolledStepUsed);
+      const stepAfterSecondLogin = Number(cloudAfterSecondLogin.lastTotpStepUsed);
+      assert.ok(stepAfterSecondLogin > enrolledStepUsed);
+
+      // 6. Third subsequent login (e.g. back on Instance A) using the exact same Google Authenticator secret
+      const thirdLoginHeaders: Record<string, string> = {
+        ...firstLoginHeaders,
+        ...(s4.cookies.mun_device_id
+          ? { Cookie: `mun_device_id=${encodeURIComponent(s4.cookies.mun_device_id)}` }
+          : deviceCookie
+            ? { Cookie: `mun_device_id=${encodeURIComponent(deviceCookie)}` }
+            : {}),
+      };
+
+      const t1 = await postJson(
+        urlA,
+        '/api/auth/login-credentials',
+        { userId: 'MC2627110002', password: mgrPwd },
+        thirdLoginHeaders
+      );
+      assert.equal(t1.status, 200);
+
+      const cap3 = issueTestCaptcha(instA.securityStore);
+      const t2 = await postJson(
+        urlA,
+        '/api/auth/verify-captcha',
+        { challengeId: t1.body.data.challengeId, captchaId: cap3.id, captchaAnswer: cap3.answer },
+        thirdLoginHeaders
+      );
+      assert.equal(t2.status, 200);
+
+      const t3 = await postJson(
+        urlA,
+        '/api/auth/verify-sms-otp',
+        { challengeId: t2.body.data.challengeId, otp: t2.body.data.sandboxOtpPreview },
+        thirdLoginHeaders
+      );
+      assert.equal(t3.status, 200);
+      assert.equal(t3.body.data.requiresSetup, false);
+      assert.equal(t3.body.data.totpEnabled, true);
+      assert.equal(t3.body.data.manualSecret, undefined);
+
+      const thirdStep = Math.max(stepAfterSecondLogin + 1, Math.floor(Date.now() / 30_000));
+      const thirdCode = totp.generate({ timestamp: thirdStep * 30_000 });
+
+      const t4 = await postJson(
+        urlA,
+        '/api/auth/verify-totp',
+        { challengeId: t3.body.data.challengeId, code: thirdCode },
+        thirdLoginHeaders
+      );
+      assert.equal(
+        t4.status,
+        200,
+        `Third subsequent login using existing Google Authenticator secret must succeed: ${t4.body?.message}`
+      );
+      assert.ok(t4.cookies.mun_session, 'Expected session cookie on third login');
+
+      const cloudAfterThirdLogin = mockDb.getDoc('auth_users', 'MC2627110002')!;
+      assert.equal(cloudAfterThirdLogin.totpSecretEncrypted, enrolledEncryptedSecret);
+      assert.equal(cloudAfterThirdLogin.totpEnabled, true);
+      assert.ok(Number(cloudAfterThirdLogin.lastTotpStepUsed) > stepAfterSecondLogin);
     } finally {
       setFirestoreTestAdapter(null);
       if (prevFast2Sms === undefined) delete process.env.FAST2SMS_API_KEY;
@@ -557,6 +622,124 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
       setFirestoreTestAdapter(null);
       if (prevFast2Sms === undefined) delete process.env.FAST2SMS_API_KEY;
       else process.env.FAST2SMS_API_KEY = prevFast2Sms;
+      if (server) await new Promise<void>((r) => server!.close(() => r()));
+    }
+  });
+
+  test('TOTP encryption/decryption supports candidate keys, key rotation, legacy/v2 cross-key fallback, and fails closed on mismatch', async () => {
+    const envKeys = [
+      'SESSION_SECRET',
+      'SESSION_SECRET_PREVIOUS',
+      'JWT_SECRET',
+      'TOTP_ENCRYPTION_KEY',
+      'TOTP_ENCRYPTION_KEY_PREVIOUS',
+      'DATA_ENCRYPTION_KEY',
+      'DATA_ENCRYPTION_KEY_PREVIOUS',
+      'FAST2SMS_API_KEY',
+    ] as const;
+    const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+    const mockDb = new InMemoryMockFirestore();
+    let server: http.Server | null = null;
+
+    const resetCryptoEnv = () => {
+      for (const k of envKeys) {
+        delete process.env[k];
+      }
+      process.env.FAST2SMS_API_KEY = '';
+    };
+
+    try {
+      const sampleSecret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
+
+      // A. Encrypt under SESSION_SECRET fallback -> decrypt after setting TOTP_ENCRYPTION_KEY + SESSION_SECRET_PREVIOUS
+      resetCryptoEnv();
+      process.env.SESSION_SECRET = 'legacy-session-secret-alpha-01';
+      const v2UnderSession = encryptTotpSecret(sampleSecret);
+      const legacyUnderSession = encryptSensitiveField(sampleSecret);
+
+      process.env.TOTP_ENCRYPTION_KEY = 'a'.repeat(64);
+      process.env.SESSION_SECRET = 'rotated-session-secret-beta-02';
+      process.env.SESSION_SECRET_PREVIOUS = 'legacy-session-secret-alpha-01';
+      assert.equal(decryptTotpSecret(v2UnderSession), sampleSecret);
+      assert.equal(decryptTotpSecret(legacyUnderSession), sampleSecret);
+
+      // B. Encrypt under JWT_SECRET fallback -> decrypt when both SESSION_SECRET and JWT_SECRET are present
+      resetCryptoEnv();
+      process.env.JWT_SECRET = 'legacy-jwt-secret-gamma-03';
+      const v2UnderJwt = encryptTotpSecret(sampleSecret);
+      process.env.SESSION_SECRET = 'active-session-secret-delta-04';
+      assert.equal(decryptTotpSecret(v2UnderJwt), sampleSecret);
+
+      // C. Encrypt under 64-hex TOTP_ENCRYPTION_KEY -> decrypt after rotation with TOTP_ENCRYPTION_KEY_PREVIOUS
+      resetCryptoEnv();
+      process.env.TOTP_ENCRYPTION_KEY = 'b'.repeat(64);
+      const v2UnderDedicatedKey = encryptTotpSecret(sampleSecret);
+      process.env.TOTP_ENCRYPTION_KEY = 'c'.repeat(64);
+      process.env.TOTP_ENCRYPTION_KEY_PREVIOUS = 'b'.repeat(64);
+      assert.equal(decryptTotpSecret(v2UnderDedicatedKey), sampleSecret);
+
+      // D. Complete key mismatch -> decryptTotpSecret throws fail-closed & /api/auth/verify-totp returns 500 without clearing Firestore
+      resetCryptoEnv();
+      process.env.SESSION_SECRET = 'active-key-for-session-signing-05';
+      process.env.TOTP_ENCRYPTION_KEY = 'd'.repeat(64);
+      const ciphertextFromOldKey = encryptTotpSecret(sampleSecret);
+
+      const inst = createServerInstance(mockDb);
+      const adm = inst.securityStore.findUserByUserId('MC2627110001')!;
+      adm.passwordHash = hashPassword('KeyMismatchAdmin#26');
+      adm.passwordAlgo = 'bcrypt-12';
+      adm.mustChangePassword = false;
+      adm.passwordMigrationRequired = false;
+      adm.isFirstLogin = false;
+      adm.passwordChanged = true;
+      adm.totpEnabled = true;
+      adm.totpSecretEncrypted = ciphertextFromOldKey;
+      await syncUserRecordToFirebase(adm);
+
+      // Rotate to an unmatched key WITHOUT adding the old key to *_PREVIOUS
+      process.env.TOTP_ENCRYPTION_KEY = 'e'.repeat(64);
+      assert.throws(() => decryptTotpSecret(ciphertextFromOldKey));
+
+      server = http.createServer(inst.app);
+      await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+      const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      const s1 = await postJson(baseUrl, '/api/auth/login-credentials', {
+        userId: 'MC2627110001',
+        password: 'KeyMismatchAdmin#26',
+      });
+      assert.equal(s1.status, 200);
+      const cap = issueTestCaptcha(inst.securityStore);
+      const s2 = await postJson(baseUrl, '/api/auth/verify-captcha', {
+        challengeId: s1.body.data.challengeId,
+        captchaId: cap.id,
+        captchaAnswer: cap.answer,
+      });
+      assert.equal(s2.status, 200);
+      const s3 = await postJson(baseUrl, '/api/auth/verify-sms-otp', {
+        challengeId: s2.body.data.challengeId,
+        otp: s2.body.data.sandboxOtpPreview,
+      });
+      assert.equal(s3.status, 200);
+      assert.equal(s3.body.data.requiresSetup, false);
+
+      const s4 = await postJson(baseUrl, '/api/auth/verify-totp', {
+        challengeId: s3.body.data.challengeId,
+        code: '123456',
+      });
+      assert.equal(s4.status, 500);
+      assert.match(String(s4.body?.message || ''), /unable to decrypt authenticator secret/i);
+
+      // Enrolled secret in Firestore MUST remain preserved on key mismatch (no auto-wipe)
+      const cloudDocAfterMismatch = mockDb.getDoc('auth_users', 'MC2627110001')!;
+      assert.equal(cloudDocAfterMismatch.totpEnabled, true);
+      assert.equal(cloudDocAfterMismatch.totpSecretEncrypted, ciphertextFromOldKey);
+    } finally {
+      setFirestoreTestAdapter(null);
+      for (const k of envKeys) {
+        if (savedEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = savedEnv[k];
+      }
       if (server) await new Promise<void>((r) => server!.close(() => r()));
     }
   });

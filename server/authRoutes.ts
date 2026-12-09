@@ -1420,7 +1420,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         if (user.totpSecretEncrypted && !user.totpEnabled) {
           try {
             base32Secret = decryptTotpSecret(user.totpSecretEncrypted);
-          } catch {
+          } catch (decErr) {
+            console.warn(
+              `[Auth Step 3 TOTP Decrypt Warning] user=${user.userId}:`,
+              redactSensitiveErrorText(decErr)
+            );
             base32Secret = '';
           }
         }
@@ -1624,7 +1628,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         let base32Secret = '';
         try {
           base32Secret = decryptTotpSecret(user.totpSecretEncrypted);
-        } catch {
+        } catch (decErr) {
+          console.error(
+            `[Auth Step 4 TOTP Decrypt Error] user=${user.userId}:`,
+            redactSensitiveErrorText(decErr)
+          );
           challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError(res, 'Unable to decrypt authenticator secret.', 500);
         }

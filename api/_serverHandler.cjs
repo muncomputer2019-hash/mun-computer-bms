@@ -34304,14 +34304,21 @@ function getAesKey() {
   }
   return deriveLegacyDataAesKey(getServerSecret());
 }
+function getCandidateServerSecrets() {
+  const raw = [
+    getServerSecret(),
+    (process.env.JWT_SECRET || "").trim(),
+    ...getPreviousServerSecrets()
+  ].filter(Boolean);
+  return Array.from(new Set(raw));
+}
 function getCandidateDataAesKeys() {
   const keys = [getAesKey()];
   for (const prev of parseSecretList(process.env.DATA_ENCRYPTION_KEY_PREVIOUS)) {
     keys.push(keyFromRawMaterial(prev));
   }
-  keys.push(deriveLegacyDataAesKey(getServerSecret()));
-  for (const prevSess of getPreviousServerSecrets()) {
-    keys.push(deriveLegacyDataAesKey(prevSess));
+  for (const sec of getCandidateServerSecrets()) {
+    keys.push(deriveLegacyDataAesKey(sec));
   }
   return dedupeBuffers(keys);
 }
@@ -34330,9 +34337,8 @@ function getCandidateTotpAesKeys() {
   for (const prev of parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS)) {
     keys.push(keyFromRawMaterial(prev));
   }
-  keys.push(deriveLegacyTotpAesKey(getServerSecret()));
-  for (const prevSess of getPreviousServerSecrets()) {
-    keys.push(deriveLegacyTotpAesKey(prevSess));
+  for (const sec of getCandidateServerSecrets()) {
+    keys.push(deriveLegacyTotpAesKey(sec));
   }
   return dedupeBuffers(keys);
 }
@@ -34344,8 +34350,7 @@ function getCandidateRecoveryHmacSecrets() {
   const rawList = [
     getPrimaryRecoveryHmacSecret(),
     ...parseSecretList(process.env.RECOVERY_CODE_HMAC_KEY_PREVIOUS),
-    getServerSecret(),
-    ...getPreviousServerSecrets()
+    ...getCandidateServerSecrets()
   ];
   return Array.from(new Set(rawList.filter(Boolean)));
 }
@@ -34419,13 +34424,25 @@ function encryptTotpSecret(base32Secret) {
 }
 function decryptTotpSecret(payload) {
   if (!payload.startsWith("v2:")) {
-    return decryptSensitiveField(payload);
+    const [ivHex2, tagHex2, dataHex2] = payload.split(":");
+    if (!ivHex2 || !tagHex2 || !dataHex2) {
+      throw new Error("Malformed encrypted payload");
+    }
+    const candidates2 = dedupeBuffers([
+      ...getCandidateDataAesKeys(),
+      ...getCandidateTotpAesKeys()
+    ]);
+    return decryptAesGcmWithCandidates(ivHex2, tagHex2, dataHex2, candidates2);
   }
   const [, ivHex, tagHex, dataHex] = payload.split(":");
   if (!ivHex || !tagHex || !dataHex) {
     throw new Error("Malformed encrypted TOTP payload");
   }
-  return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, getCandidateTotpAesKeys());
+  const candidates = dedupeBuffers([
+    ...getCandidateTotpAesKeys(),
+    ...getCandidateDataAesKeys()
+  ]);
+  return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates);
 }
 function generateRecoveryCodes(count = 8) {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -49780,7 +49797,11 @@ function registerAuthRoutes(deps) {
         if (user.totpSecretEncrypted && !user.totpEnabled) {
           try {
             base32Secret = decryptTotpSecret(user.totpSecretEncrypted);
-          } catch {
+          } catch (decErr) {
+            console.warn(
+              `[Auth Step 3 TOTP Decrypt Warning] user=${user.userId}:`,
+              redactSensitiveErrorText(decErr)
+            );
             base32Secret = "";
           }
         }
@@ -49957,7 +49978,11 @@ function registerAuthRoutes(deps) {
         let base32Secret = "";
         try {
           base32Secret = decryptTotpSecret(user.totpSecretEncrypted);
-        } catch {
+        } catch (decErr) {
+          console.error(
+            `[Auth Step 4 TOTP Decrypt Error] user=${user.userId}:`,
+            redactSensitiveErrorText(decErr)
+          );
           challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError2(res, "Unable to decrypt authenticator secret.", 500);
         }
