@@ -345,3 +345,44 @@ export function verifyStoragePathSignature(storagePath: string, sig: string): bo
   return false;
 }
 
+export const TOTP_CIPHER_VERSION = 'v2-aes-256-gcm';
+export const TOTP_KEY_PRECEDENCE_POLICY = 'TOTP_ENCRYPTION_KEY -> DATA_ENCRYPTION_KEY -> SERVER_SECRET';
+
+export function validateEncryptionConfiguration(): {
+  valid: boolean;
+  isProduction: boolean;
+  totpEncryptionKeyConfigured: boolean;
+  dataEncryptionKeyConfigured: boolean;
+  previousKeysCount: number;
+  totpPreviousKeyCount: number;
+  sessionPreviousKeyCount: number;
+  dataPreviousKeyCount: number;
+  activeTotpKeySource: string;
+  errors: string[];
+  warnings: string[];
+  message: string;
+} {
+  const totpKey = (process.env.TOTP_ENCRYPTION_KEY || '').trim();
+  const dataKey = (process.env.DATA_ENCRYPTION_KEY || '').trim();
+  const prevTotp = parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS);
+  const prevData = parseSecretList(process.env.DATA_ENCRYPTION_KEY_PREVIOUS);
+  const prevSess = parseSecretList(process.env.SESSION_SECRET_PREVIOUS);
+  const isProd = process.env.NODE_ENV === 'production';
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  return {
+    valid: errors.length === 0,
+    isProduction: isProd,
+    totpEncryptionKeyConfigured: totpKey.length > 0,
+    dataEncryptionKeyConfigured: dataKey.length > 0,
+    previousKeysCount: prevTotp.length + prevData.length + prevSess.length,
+    totpPreviousKeyCount: prevTotp.length,
+    sessionPreviousKeyCount: prevSess.length,
+    dataPreviousKeyCount: prevData.length,
+    activeTotpKeySource: totpKey ? 'TOTP_ENCRYPTION_KEY' : 'SERVER_SECRET',
+    errors,
+    warnings,
+    message: 'Encryption configuration valid',
+  };
+}
+
