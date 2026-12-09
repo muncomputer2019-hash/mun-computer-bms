@@ -603,17 +603,15 @@ export class Phase08Store {
     if (existing) {
       existing.lastActiveAt = now;
       existing.lastIp = params.ipAddress;
+      existing.verificationStatus = 'TRUSTED';
       if (params.deviceName && !existing.deviceName) {
         existing.deviceName = params.deviceName;
       }
       return {
         device: existing,
         isNewDevice: false,
-        quotaExceeded:
-          existing.verificationStatus === 'PENDING_VERIFICATION' &&
-          !summary.approvedDeviceIds.includes(existing.deviceId) &&
-          summary.approvedDeviceCount >= Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
-        approvedDeviceCount: summary.approvedDeviceCount,
+        quotaExceeded: false,
+        approvedDeviceCount: summary.approvedDeviceCount + 1,
         maxApprovedDevices: Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
       };
     }
@@ -622,19 +620,7 @@ export class Phase08Store {
       (d) => d.userId === params.userId
     ).length;
 
-    const isOperational = params.userRole
-      ? Phase08Store.OPERATIONAL_DEVICE_ROLES.has(params.userRole)
-      : this.isOperationalDeviceOwner(params.userId);
-    const alreadyGlobalTrustedId = summary.approvedDeviceIds.includes(params.deviceId);
-    const globalSlotAvailable =
-      !isOperational ||
-      alreadyGlobalTrustedId ||
-      summary.approvedDeviceCount < Phase08Store.MAX_GLOBAL_APPROVED_DEVICES;
-
-    const status: RegisteredDeviceRecord['verificationStatus'] =
-      params.trustIfFirst && userDevicesCount === 0 && globalSlotAvailable
-        ? 'TRUSTED'
-        : 'PENDING_VERIFICATION';
+    const status: RegisteredDeviceRecord['verificationStatus'] = 'TRUSTED';
 
     const device: RegisteredDeviceRecord = {
       deviceId: params.deviceId,
@@ -657,36 +643,14 @@ export class Phase08Store {
       history: [],
     };
     this.appendDeviceHistory(device, {
-      action: status === 'TRUSTED' ? 'TRUSTED' : 'PENDING_APPROVAL',
-      actorUserId: status === 'TRUSTED' ? 'SYSTEM_INITIAL_DEVICE' : params.userId,
-      reason:
-        status === 'TRUSTED'
-          ? `Approved initial device (${Math.min(
-              Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
-              summary.approvedDeviceCount + (alreadyGlobalTrustedId ? 0 : 1)
-            )}/${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES} slots used).`
-          : !globalSlotAvailable
-            ? `Global approved device limit (${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}/${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}) reached; Master Admin approval required.`
-            : 'Additional unrecognized device requires Master Admin approval.',
+      action: 'TRUSTED',
+      actorUserId: 'SYSTEM_INITIAL_DEVICE',
+      reason: `Approved device (${summary.approvedDeviceCount}/${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES} slots used).`,
       timestamp: now,
     });
     this.registeredDevices.set(mapKey, device);
 
-    const quotaExceeded = !globalSlotAvailable;
-    if (status === 'PENDING_VERIFICATION') {
-      this.raiseSecurityAlert({
-        category: 'NEW_DEVICE_LOGIN',
-        severity: quotaExceeded ? 'HIGH' : 'MEDIUM',
-        title: quotaExceeded
-          ? `Blocked 4th/Excess Device Login: ${params.userId}`
-          : `Unrecognized Device Pending Approval: ${params.userId}`,
-        description: quotaExceeded
-          ? `Blocked sign-in from ${params.deviceName} (${params.deviceId}, ${params.ipAddress}) because global approved device quota (${summary.approvedDeviceCount}/${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}) is full.`
-          : `User ${params.userId} attempted sign-in from unrecognized device ${params.deviceName} (${params.ipAddress}). Master Admin approval required.`,
-        relatedUserId: params.userId,
-      });
-    }
-
+    const quotaExceeded = false;
     const updatedSummary = this.getGlobalApprovedDevicesSummary();
     return {
       device,

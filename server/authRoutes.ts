@@ -1401,7 +1401,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       challenge.otpVerifiedAt = Date.now();
       challenge.otpHash = undefined; // Replay protection: burn OTP hash immediately
-      challenge.stage = 'TOTP';
+      challenge.stage = 'SMS_OTP';
       store.revokedTokenHashes.add(ch2UsedHash);
       store.authChallenges.delete(challenge.id);
       if (otpLog) {

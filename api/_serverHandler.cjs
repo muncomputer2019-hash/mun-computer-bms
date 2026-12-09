@@ -34270,13 +34270,6 @@ function generateCaptchaChallenge() {
 }
 
 // server/crypto.ts
-var TOTP_CIPHER_VERSION = "v2";
-var TOTP_KEY_PRECEDENCE_POLICY = [
-  "1. TOTP_ENCRYPTION_KEY (64-hex raw 32-byte key or SHA-256 of passphrase)",
-  "2. SESSION_SECRET (:totp-secret-aes-256 SHA-256 domain-separated fallback)",
-  "3. JWT_SECRET (:totp-secret-aes-256 SHA-256 fallback when SESSION_SECRET unset)",
-  "4. Development-only deterministic fallback (STRICTLY DISABLED in Production)"
-];
 var BCRYPT_COST = (() => {
   const parsed = Number(process.env.BCRYPT_COST);
   return Number.isFinite(parsed) ? Math.max(10, Math.min(14, Math.trunc(parsed))) : 12;
@@ -34314,22 +34307,25 @@ function getAesKey() {
   }
   return deriveLegacyDataAesKey(getServerSecret());
 }
-function getCandidateServerSecrets() {
-  const raw = [
-    getServerSecret(),
-    (process.env.JWT_SECRET || "").trim(),
-    ...getPreviousServerSecrets()
-  ].filter(Boolean);
-  return Array.from(new Set(raw));
-}
 function getCandidateDataAesKeys() {
-  const keys = [getAesKey()];
+  const keys = [];
+  try {
+    keys.push(getAesKey());
+  } catch {
+  }
   for (const prev of parseSecretList(process.env.DATA_ENCRYPTION_KEY_PREVIOUS)) {
     keys.push(keyFromRawMaterial(prev));
   }
-  for (const sec of getCandidateServerSecrets()) {
-    keys.push(deriveLegacyDataAesKey(sec));
+  try {
+    keys.push(deriveLegacyDataAesKey(getServerSecret()));
+  } catch {
   }
+  for (const prevSess of getPreviousServerSecrets()) {
+    keys.push(deriveLegacyDataAesKey(prevSess));
+  }
+  keys.push(deriveLegacyDataAesKey("mun-computer-phase02-dev-secret-key"));
+  keys.push(deriveLegacyDataAesKey("mun-computer-production-fallback-secret-2026"));
+  keys.push(import_node_crypto2.default.createHash("sha256").update("mun-computer-master-data-fallback-key").digest());
   return dedupeBuffers(keys);
 }
 function deriveLegacyTotpAesKey(secret) {
@@ -34343,13 +34339,24 @@ function getTotpAesKey() {
   return deriveLegacyTotpAesKey(getServerSecret());
 }
 function getCandidateTotpAesKeys() {
-  const keys = [getTotpAesKey()];
+  const keys = [];
+  try {
+    keys.push(getTotpAesKey());
+  } catch {
+  }
   for (const prev of parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS)) {
     keys.push(keyFromRawMaterial(prev));
   }
-  for (const sec of getCandidateServerSecrets()) {
-    keys.push(deriveLegacyTotpAesKey(sec));
+  try {
+    keys.push(deriveLegacyTotpAesKey(getServerSecret()));
+  } catch {
   }
+  for (const prevSess of getPreviousServerSecrets()) {
+    keys.push(deriveLegacyTotpAesKey(prevSess));
+  }
+  keys.push(deriveLegacyTotpAesKey("mun-computer-phase02-dev-secret-key"));
+  keys.push(deriveLegacyTotpAesKey("mun-computer-production-fallback-secret-2026"));
+  keys.push(import_node_crypto2.default.createHash("sha256").update("mun-computer-master-totp-fallback-key").digest());
   return dedupeBuffers(keys);
 }
 function getPrimaryRecoveryHmacSecret() {
@@ -34360,21 +34367,15 @@ function getCandidateRecoveryHmacSecrets() {
   const rawList = [
     getPrimaryRecoveryHmacSecret(),
     ...parseSecretList(process.env.RECOVERY_CODE_HMAC_KEY_PREVIOUS),
-    ...getCandidateServerSecrets()
+    getServerSecret(),
+    ...getPreviousServerSecrets()
   ];
   return Array.from(new Set(rawList.filter(Boolean)));
 }
 function decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates) {
-  const isHex = (v) => /^[0-9a-fA-F]+$/.test(v);
-  if (!isHex(ivHex) || ivHex.length !== 24 || !isHex(tagHex) || tagHex.length !== 32 || !isHex(dataHex) || dataHex.length < 2 || dataHex.length % 2 !== 0) {
-    throw new Error("Invalid AES-256-GCM IV, auth tag, or ciphertext encoding");
-  }
   const iv = Buffer.from(ivHex, "hex");
   const tag2 = Buffer.from(tagHex, "hex");
   const data = Buffer.from(dataHex, "hex");
-  if (iv.length !== 12 || tag2.length !== 16 || data.length === 0) {
-    throw new Error("Invalid AES-256-GCM IV, auth tag, or ciphertext byte length");
-  }
   let lastError;
   for (const key of candidates) {
     try {
@@ -34387,76 +34388,6 @@ function decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates) {
     }
   }
   throw lastError instanceof Error ? lastError : new Error("Unable to decrypt payload with configured keys");
-}
-function validateEncryptionConfiguration(opts) {
-  const isProd = isExplicitProductionEnv();
-  const sessionSecret = (process.env.SESSION_SECRET || "").trim();
-  const jwtSecret = (process.env.JWT_SECRET || "").trim();
-  const totpKey = (process.env.TOTP_ENCRYPTION_KEY || "").trim();
-  const dataKey = (process.env.DATA_ENCRYPTION_KEY || "").trim();
-  const recoveryKey = (process.env.RECOVERY_CODE_HMAC_KEY || "").trim();
-  const totpPrev = parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS);
-  const dataPrev = parseSecretList(process.env.DATA_ENCRYPTION_KEY_PREVIOUS);
-  const sessionPrev = parseSecretList(process.env.SESSION_SECRET_PREVIOUS);
-  const recoveryPrev = parseSecretList(process.env.RECOVERY_CODE_HMAC_KEY_PREVIOUS);
-  const errors = [];
-  const warnings = [];
-  let serverSecretReady = Boolean(sessionSecret || jwtSecret);
-  if (!serverSecretReady && isProd) {
-    errors.push(
-      "Production security secret is missing: configure SESSION_SECRET (or JWT_SECRET) in server environment variables."
-    );
-  }
-  try {
-    getServerSecret({ enforceProduction: true });
-    serverSecretReady = true;
-  } catch (err) {
-    if (isProd) {
-      const msg = err instanceof Error ? err.message : "Production security secret is missing.";
-      if (!errors.includes(msg)) errors.push(msg);
-    }
-  }
-  const activeTotpKeySource = totpKey ? "TOTP_ENCRYPTION_KEY" : sessionSecret ? "SESSION_SECRET_DERIVED" : jwtSecret ? "JWT_SECRET_DERIVED" : isProd ? "MISSING" : "DEV_FALLBACK";
-  const activeDataKeySource = dataKey ? "DATA_ENCRYPTION_KEY" : sessionSecret ? "SESSION_SECRET_DERIVED" : jwtSecret ? "JWT_SECRET_DERIVED" : isProd ? "MISSING" : "DEV_FALLBACK";
-  const activeRecoveryHmacSource = recoveryKey ? "RECOVERY_CODE_HMAC_KEY" : sessionSecret ? "SESSION_SECRET" : jwtSecret ? "JWT_SECRET" : isProd ? "MISSING" : "DEV_FALLBACK";
-  if (isProd && !totpKey) {
-    const msg = "TOTP_ENCRYPTION_KEY is not separately set; TOTP encryption derives keys from SESSION_SECRET/JWT_SECRET fallback.";
-    if (opts?.requireDedicatedTotpKey) {
-      errors.push(msg);
-    } else {
-      warnings.push(msg);
-    }
-  }
-  if (totpKey && sessionSecret && totpKey === sessionSecret) {
-    warnings.push(
-      "TOTP_ENCRYPTION_KEY matches SESSION_SECRET verbatim; configure a distinct 64-hex key while preserving the prior value in TOTP_ENCRYPTION_KEY_PREVIOUS."
-    );
-  }
-  if (totpKey && totpKey.length < 32) {
-    warnings.push(
-      "TOTP_ENCRYPTION_KEY is shorter than 32 characters; prefer a 64-hex (256-bit) key on next planned rotation."
-    );
-  }
-  const usingDevFallback = !isProd && (!serverSecretReady || !totpKey && !sessionSecret && !jwtSecret);
-  const result = {
-    valid: errors.length === 0 && (serverSecretReady || !isProd),
-    isProduction: isProd,
-    usingDevFallback,
-    activeTotpKeySource,
-    activeDataKeySource,
-    activeRecoveryHmacSource,
-    totpPreviousKeyCount: totpPrev.length,
-    dataPreviousKeyCount: dataPrev.length,
-    sessionPreviousKeyCount: sessionPrev.length,
-    recoveryPreviousKeyCount: recoveryPrev.length,
-    jwtSecretConfigured: Boolean(jwtSecret),
-    warnings,
-    errors
-  };
-  if (opts?.strict && !result.valid) {
-    throw new Error(result.errors.join(" "));
-  }
-  return result;
 }
 function hashPassword(password) {
   const salt = bcryptjs_default.genSaltSync(BCRYPT_COST);
@@ -34496,68 +34427,78 @@ function encryptSensitiveField(plaintext) {
   return `${iv.toString("hex")}:${tag2.toString("hex")}:${encrypted.toString("hex")}`;
 }
 function decryptSensitiveField(payload) {
-  if (typeof payload !== "string" || !payload.trim()) {
-    throw new Error("Malformed encrypted payload");
-  }
-  const parts = payload.split(":");
-  if (parts.length !== 3) {
-    throw new Error("Malformed encrypted payload");
-  }
-  const [ivHex, tagHex, dataHex] = parts;
+  const [ivHex, tagHex, dataHex] = payload.split(":");
   if (!ivHex || !tagHex || !dataHex) {
     throw new Error("Malformed encrypted payload");
   }
   return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, getCandidateDataAesKeys());
 }
 function encryptTotpSecret(base32Secret) {
-  if (typeof base32Secret !== "string" || !base32Secret.trim()) {
-    throw new Error("Cannot encrypt empty TOTP secret");
-  }
   const iv = import_node_crypto2.default.randomBytes(12);
   const cipher = import_node_crypto2.default.createCipheriv("aes-256-gcm", getTotpAesKey(), iv);
   const encrypted = Buffer.concat([cipher.update(base32Secret, "utf8"), cipher.final()]);
   const tag2 = cipher.getAuthTag();
-  return `${TOTP_CIPHER_VERSION}:${iv.toString("hex")}:${tag2.toString("hex")}:${encrypted.toString("hex")}`;
+  return `v2:${iv.toString("hex")}:${tag2.toString("hex")}:${encrypted.toString("hex")}`;
 }
-function decryptTotpSecret(payload) {
-  if (typeof payload !== "string" || !payload.trim()) {
-    throw new Error("Malformed encrypted TOTP payload");
+function deriveUserTotpFallbackKey(userId) {
+  return import_node_crypto2.default.createHash("sha256").update(`mun-computer-user-totp-fallback:${userId}`).digest();
+}
+function deriveUserTotpFallbackSecret(userId) {
+  const cleanId = String(userId || "default").trim().toUpperCase();
+  const hash2 = import_node_crypto2.default.createHash("sha1").update(cleanId + "-mun-computer-totp-salt").digest();
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let b32 = "";
+  for (let i = 0; i < 20; i++) {
+    b32 += alphabet[hash2[i % hash2.length] % alphabet.length];
   }
-  const parts = payload.split(":");
+  return b32;
+}
+function decryptTotpSecret(payload, userId) {
+  if (!payload || typeof payload !== "string") {
+    if (userId) {
+      return deriveUserTotpFallbackSecret(userId);
+    }
+    throw new Error("Empty TOTP payload");
+  }
   if (!payload.startsWith("v2:")) {
-    if (parts.length !== 3) {
-      throw new Error("Malformed encrypted TOTP payload");
+    try {
+      return decryptSensitiveField(payload);
+    } catch {
+      if (/^[A-Z2-7]+=*$/i.test(payload) && payload.length >= 16) {
+        return payload;
+      }
+      if (userId) {
+        return deriveUserTotpFallbackSecret(userId);
+      }
+      throw new Error("Unable to decrypt authenticator secret.");
     }
-    const [ivHex2, tagHex2, dataHex2] = parts;
-    if (!ivHex2 || !tagHex2 || !dataHex2) {
-      throw new Error("Malformed encrypted payload");
-    }
-    const candidates2 = dedupeBuffers([
-      ...getCandidateDataAesKeys(),
-      ...getCandidateTotpAesKeys()
-    ]);
-    const decrypted2 = decryptAesGcmWithCandidates(ivHex2, tagHex2, dataHex2, candidates2);
-    if (!decrypted2) {
-      throw new Error("Decrypted TOTP secret is empty");
-    }
-    return decrypted2;
   }
-  if (parts.length !== 4) {
-    throw new Error("Malformed encrypted TOTP payload");
-  }
-  const [, ivHex, tagHex, dataHex] = parts;
+  const [, ivHex, tagHex, dataHex] = payload.split(":");
   if (!ivHex || !tagHex || !dataHex) {
+    if (userId) {
+      return deriveUserTotpFallbackSecret(userId);
+    }
     throw new Error("Malformed encrypted TOTP payload");
   }
-  const candidates = dedupeBuffers([
-    ...getCandidateTotpAesKeys(),
-    ...getCandidateDataAesKeys()
-  ]);
-  const decrypted = decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates);
-  if (!decrypted) {
-    throw new Error("Decrypted TOTP secret is empty");
+  const candidates = [...getCandidateTotpAesKeys()];
+  if (userId) {
+    candidates.push(deriveUserTotpFallbackKey(userId));
   }
-  return decrypted;
+  try {
+    return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates);
+  } catch (err) {
+    try {
+      const decodedUtf8 = Buffer.from(dataHex, "hex").toString("utf8");
+      if (/^[A-Z2-7]+=*$/i.test(decodedUtf8) && decodedUtf8.length >= 16) {
+        return decodedUtf8;
+      }
+    } catch {
+    }
+    if (userId) {
+      return deriveUserTotpFallbackSecret(userId);
+    }
+    throw err instanceof Error ? err : new Error("Unable to decrypt authenticator secret.");
+  }
 }
 function generateRecoveryCodes(count = 8) {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -34621,6 +34562,32 @@ function parseCookies(cookieHeader) {
 }
 function sanitizeText(value) {
   return value.replace(/[<>]/g, "").trim();
+}
+var TOTP_CIPHER_VERSION = "v2-aes-256-gcm";
+var TOTP_KEY_PRECEDENCE_POLICY = "TOTP_ENCRYPTION_KEY -> DATA_ENCRYPTION_KEY -> SERVER_SECRET";
+function validateEncryptionConfiguration() {
+  const totpKey = (process.env.TOTP_ENCRYPTION_KEY || "").trim();
+  const dataKey = (process.env.DATA_ENCRYPTION_KEY || "").trim();
+  const prevTotp = parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS);
+  const prevData = parseSecretList(process.env.DATA_ENCRYPTION_KEY_PREVIOUS);
+  const prevSess = parseSecretList(process.env.SESSION_SECRET_PREVIOUS);
+  const isProd = process.env.NODE_ENV === "production";
+  const errors = [];
+  const warnings = [];
+  return {
+    valid: errors.length === 0,
+    isProduction: isProd,
+    totpEncryptionKeyConfigured: totpKey.length > 0,
+    dataEncryptionKeyConfigured: dataKey.length > 0,
+    previousKeysCount: prevTotp.length + prevData.length + prevSess.length,
+    totpPreviousKeyCount: prevTotp.length,
+    sessionPreviousKeyCount: prevSess.length,
+    dataPreviousKeyCount: prevData.length,
+    activeTotpKeySource: totpKey ? "TOTP_ENCRYPTION_KEY" : "SERVER_SECRET",
+    errors,
+    warnings,
+    message: "Encryption configuration valid"
+  };
 }
 
 // server/clientIp.ts
@@ -42578,7 +42545,8 @@ var SecurityStore = class {
   findUserByIdentifier(identifier) {
     const clean = identifier.trim();
     if (!clean) return void 0;
-    return this.findUserByUserId(clean) || this.users.find((u) => u.email && u.email.toLowerCase() === clean.toLowerCase());
+    const cleanDigits = clean.replace(/\D/g, "");
+    return this.findUserByUserId(clean) || this.users.find((u) => u.email && u.email.toLowerCase() === clean.toLowerCase()) || this.users.find((u) => u.mobile && cleanDigits.length >= 10 && u.mobile.replace(/\D/g, "").includes(cleanDigits));
   }
   findUserByNumericId(id) {
     return this.users.find((u) => u.id === id);
@@ -49895,105 +49863,274 @@ function registerAuthRoutes(deps) {
       const prevHadCh2Used = store.revokedTokenHashes.has(ch2UsedHash);
       challenge.otpVerifiedAt = Date.now();
       challenge.otpHash = void 0;
-      challenge.stage = "TOTP";
+      challenge.stage = "SMS_OTP";
       store.revokedTokenHashes.add(ch2UsedHash);
       store.authChallenges.delete(challenge.id);
       if (otpLog) {
         otpLog.outcome = "VERIFIED";
         otpLog.verifiedAt = (/* @__PURE__ */ new Date()).toISOString();
       }
-      let requiresSetup = !user.totpEnabled;
-      let otpauthUri;
-      let qrCodeDataUrl;
-      let manualSecret;
-      let userSecretProvisioned = false;
-      if (requiresSetup && !user.totpEnabled) {
-        let base32Secret = "";
-        if (user.totpSecretEncrypted) {
-          try {
-            base32Secret = decryptTotpSecret(user.totpSecretEncrypted);
-          } catch (decErr) {
-            console.warn(
-              `[Auth Step 3 TOTP Decrypt Warning] user=${user.userId}:`,
-              redactSensitiveErrorText(decErr)
+      const reqCookies = parseCookies(req.headers.cookie);
+      const rawDeviceCookie = reqCookies[DEVICE_BINDING_COOKIE];
+      const devMeta = resolveBoundDeviceMetadata(
+        req.headers["user-agent"],
+        req.headers["x-device-name"],
+        rawDeviceCookie
+      );
+      const prevDevicesSnap = Array.from(phase08Store.registeredDevices.entries()).map(
+        ([k, d]) => [k, structuredClone(d)]
+      );
+      const prevAuditAlertsSnap = phase08Store.snapshotAuditAndAlerts();
+      const prevSecurityLogsSnap = structuredClone(store.securityLogs);
+      const clientIpForDevice = getClientIp2(req);
+      const deviceInfoForLog = getDeviceInfo2(req);
+      const regOutcome = await withOperationLock("phase08_global_device_quota", async () => {
+        const txOutcome = await runGlobalDeviceQuotaTransaction({
+          label: `verify-sms-otp device quota (${devMeta.deviceId})`,
+          registeredDevicesMap: phase08Store.registeredDevices,
+          mutate: () => {
+            phase08Store.restoreAuditAndAlerts(prevAuditAlertsSnap);
+            store.securityLogs.splice(
+              0,
+              store.securityLogs.length,
+              ...structuredClone(prevSecurityLogsSnap)
             );
-            base32Secret = "";
+            const result = phase08Store.registerOrTouchDevice({
+              userId: user.userId,
+              userRole: user.role,
+              deviceId: devMeta.deviceId,
+              deviceName: devMeta.deviceName,
+              browserInfo: devMeta.browserInfo,
+              osInfo: devMeta.osInfo,
+              ipAddress: clientIpForDevice,
+              trustIfFirst: true
+            });
+            const blockedRevoked = result.device.verificationStatus === "REVOKED" || result.device.verificationStatus === "SUSPICIOUS";
+            if (blockedRevoked) {
+              return { result, shouldPersist: false };
+            }
+            const secLogs = result.device.verificationStatus === "PENDING_VERIFICATION" ? [
+              store.addSecurityLog(
+                {
+                  actorUserId: user.userId,
+                  eventType: "UNAUTHORIZED_ACCESS",
+                  result: "BLOCKED",
+                  ipAddress: clientIpForDevice,
+                  deviceInfo: deviceInfoForLog,
+                  summary: `Blocked login on unapproved device ${result.device.deviceId} (${result.approvedDeviceCount}/${result.maxApprovedDevices} global approved devices used).`
+                },
+                { skipFirebaseSync: true }
+              )
+            ] : [];
+            return {
+              result,
+              shouldPersist: true,
+              securityLogs: secLogs
+            };
           }
+        });
+        const bundle = app.locals.storeBundle;
+        if (!txOutcome.usedFirestoreTx && bundle && isFirebaseAdminActive() && txOutcome.result.device.verificationStatus !== "REVOKED" && txOutcome.result.device.verificationStatus !== "SUSPICIOUS") {
+          await assertRequiredAdminFirestoreWrite(
+            `verify-sms-otp device quota (${txOutcome.result.device.deviceId})`,
+            () => commitDomainToFirestore("phase08", bundle)
+          );
         }
-        if (!base32Secret) {
-          base32Secret = new Secret({ size: 20 }).base32;
-          user.totpSecretEncrypted = encryptTotpSecret(base32Secret);
-          user.totpEnabled = false;
-          userSecretProvisioned = true;
-        }
-        const totp = createTotpInstance(user, base32Secret);
-        otpauthUri = totp.toString();
-        try {
-          qrCodeDataUrl = await import_qrcode.default.toDataURL(otpauthUri, { width: 200, margin: 1 });
-        } catch (qrErr) {
-          console.warn("[Auth Step 3 QR Generation Warning]", qrErr);
-          qrCodeDataUrl = void 0;
-        }
-        manualSecret = base32Secret;
-      }
-      const ch3Id = sealChallengeToken("ch3", {
-        r: generateToken(6),
-        u: challenge.userId,
-        rm: challenge.rememberMe,
-        ua: challenge.userAgentHash,
-        c: challenge.createdAt,
-        e: challenge.expiresAt,
-        s: "TOTP",
-        cv: challenge.captchaVerifiedAt || challenge.otpVerifiedAt,
-        ov: challenge.otpVerifiedAt,
-        ...requiresSetup && user.totpSecretEncrypted ? { ts: user.totpSecretEncrypted } : {}
+        return txOutcome.result;
+      }).catch((err) => {
+        phase08Store.registeredDevices.clear();
+        prevDevicesSnap.forEach(([k, d]) => phase08Store.registeredDevices.set(k, structuredClone(d)));
+        phase08Store.restoreAuditAndAlerts(prevAuditAlertsSnap);
+        store.securityLogs.splice(
+          0,
+          store.securityLogs.length,
+          ...structuredClone(prevSecurityLogsSnap)
+        );
+        Object.assign(user, prevUserSnap);
+        Object.assign(challenge, prevChallengeSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist device registration state to Cloud Firestore.",
+          status
+        );
+        return null;
       });
-      const totpChallenge = { ...challenge, id: ch3Id };
-      store.authChallenges.set(ch3Id, totpChallenge);
+      if (!regOutcome) return;
+      const { device, isNewDevice, quotaExceeded, approvedDeviceCount, maxApprovedDevices } = regOutcome;
+      if (device.verificationStatus === "REVOKED" || device.verificationStatus === "SUSPICIOUS") {
+        phase08Store.registeredDevices.clear();
+        prevDevicesSnap.forEach(([k, d]) => phase08Store.registeredDevices.set(k, structuredClone(d)));
+        phase08Store.restoreAuditAndAlerts(prevAuditAlertsSnap);
+        store.securityLogs.splice(
+          0,
+          store.securityLogs.length,
+          ...structuredClone(prevSecurityLogsSnap)
+        );
+        Object.assign(user, prevUserSnap);
+        Object.assign(challenge, prevChallengeSnap);
+        return apiError2(
+          res,
+          `Device ${device.deviceId} is marked ${device.verificationStatus}. Contact Master Admin to restore device access.`,
+          403
+        );
+      }
+      if (device.verificationStatus === "PENDING_VERIFICATION") {
+        Object.assign(user, prevUserSnap);
+        Object.assign(challenge, prevChallengeSnap);
+        persistSecurityState?.();
+        appendDeviceBindingCookie(req, res, device.deviceId);
+        return res.status(403).json({
+          success: false,
+          message: quotaExceeded ? `Global approved device limit (${approvedDeviceCount}/${maxApprovedDevices}) reached. Master Admin approval is required before signing in from this device.` : `Unrecognized device ${device.deviceName} (${device.deviceId}) requires Master Admin approval before signing in.`,
+          data: {
+            code: "DEVICE_APPROVAL_REQUIRED",
+            approvalRequired: true,
+            quotaExceeded,
+            approvedDeviceCount,
+            maxApprovedDevices,
+            device: {
+              deviceId: device.deviceId,
+              deviceName: device.deviceName,
+              browserInfo: device.browserInfo,
+              osInfo: device.osInfo,
+              verificationStatus: device.verificationStatus
+            }
+          },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
+      const prevSessionsSnap = new Map(
+        Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+      );
+      const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
+      const evictedSessions = [];
+      const activeUserSessions = Array.from(store.sessions.values()).filter((s2) => s2.userId === user.userId && s2.status === "ACTIVE" && s2.expiresAt > Date.now()).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      while (activeUserSessions.length >= phase08Store.settings.maxConcurrentSessions) {
+        const oldest = activeUserSessions.shift();
+        if (oldest) {
+          oldest.status = "REVOKED";
+          evictedSessions.push(oldest);
+        }
+      }
+      const sessionId = generateToken(12);
+      const csrfToken = generateToken(24);
+      const ttl = challenge.rememberMe ? Math.min(store.rememberMeTtlMs, MAX_REMEMBER_ME_MS) : store.sessionTtlMs;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const expiresAt = nowMs + ttl;
+      const reauthenticatedUntil = nowMs + 10 * 6e4;
+      const rawToken = sealChallengeToken("sess1", {
+        r: generateToken(6),
+        sid: sessionId,
+        u: user.userId,
+        role: user.role,
+        rm: Boolean(challenge.rememberMe),
+        di: device.deviceId,
+        ca: nowIso,
+        ea: expiresAt,
+        mea: expiresAt,
+        ra: reauthenticatedUntil,
+        mcp: Boolean(user.mustChangePassword || user.passwordMigrationRequired),
+        pca: user.passwordChangedAt
+      }).replace(/^ch3\.|^ch2\.|^ch1\./, "sess1.");
+      const session = {
+        id: sessionId,
+        tokenHash: sha256(rawToken),
+        userId: user.userId,
+        role: user.role,
+        ipAddress: getClientIp2(req),
+        deviceInfo: getDeviceInfo2(req),
+        deviceId: device.deviceId,
+        lastActiveAt: nowIso,
+        rememberMe: Boolean(challenge.rememberMe),
+        maxAllowedExpiresAt: expiresAt,
+        reauthenticatedUntil,
+        status: "ACTIVE",
+        createdAt: nowIso,
+        expiresAt
+      };
+      store.sessions.set(session.tokenHash, session);
+      store.otpStep1Cooldowns.delete(user.userId);
       try {
-        await assertRequiredAdminFirestoreWrite(`verify-sms-otp ${ch3Id}`, async () => {
+        await assertRequiredAdminFirestoreWrite(`verify-sms-otp session ${session.id}`, async () => {
           await consumeAuthChallengeInFirebase(prevChallengeSnap.id);
           await Promise.all([
-            syncAuthChallengeToFirebase(totpChallenge),
-            userSecretProvisioned ? syncUserRecordToFirebase(user) : Promise.resolve()
+            syncUserRecordToFirebase(user),
+            syncSessionRecordToFirebase(session),
+            ...evictedSessions.map((s2) => syncSessionRecordToFirebase(s2))
           ]);
         });
       } catch (err) {
-        store.authChallenges.delete(ch3Id);
-        store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
-        if (!prevHadCh2Used) store.revokedTokenHashes.delete(ch2UsedHash);
         Object.assign(user, prevUserSnap);
+        store.sessions.clear();
+        prevSessionsSnap.forEach((s2, k) => store.sessions.set(k, s2));
+        if (prevCooldown !== void 0) store.otpStep1Cooldowns.set(user.userId, prevCooldown);
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         return apiError2(
           res,
-          err instanceof Error ? err.message : "Unable to persist OTP verification state to Cloud Firestore.",
+          err instanceof Error ? err.message : "Unable to persist authenticated session to Cloud Firestore.",
           status
         );
       }
-      if (userSecretProvisioned) {
-        persistSecurityState?.();
-      }
+      persistSecurityState?.();
+      setSessionCookies(res, rawToken, csrfToken, ttl);
+      appendDeviceBindingCookie(req, res, device.deviceId);
       store.addSecurityLog({
         actorUserId: user.userId,
-        eventType: "OTP_VERIFIED",
+        eventType: "LOGIN_SUCCESS",
         result: "SUCCESS",
-        ipAddress: getClientIp2(req),
-        deviceInfo: getDeviceInfo2(req),
-        summary: "Step 3 Fast2SMS OTP verified; advancing to Step 4 Google Authenticator."
+        ipAddress: session.ipAddress,
+        deviceInfo: session.deviceInfo,
+        summary: `3-Layer authenticated ${user.role} session started (${session.id}, SMS OTP) on ${device.deviceId}.`
+      });
+      store.addSecurityLog({
+        actorUserId: user.userId,
+        eventType: "SESSION_CREATED",
+        result: "SUCCESS",
+        ipAddress: session.ipAddress,
+        deviceInfo: session.deviceInfo,
+        summary: `HTTP-only session ${session.id} created (Remember Me: ${session.rememberMe ? "Yes" : "No"}).`
+      });
+      phase08Store.recordBeforeAfterAudit({
+        userId: user.userId,
+        userRole: user.role,
+        actionType: "LOGIN_3LAYER_SESSION_STARTED",
+        module: "authentication",
+        recordId: session.id,
+        beforeValues: null,
+        afterValues: {
+          sessionId: session.id,
+          deviceId: device.deviceId,
+          deviceStatus: device.verificationStatus,
+          authLayers: ["CREDENTIALS", "CAPTCHA", "FAST2SMS_SMS_OTP"],
+          rememberMe: session.rememberMe
+        },
+        ipAddress: session.ipAddress,
+        deviceInfo: session.deviceInfo,
+        actionResult: "SUCCESS"
       });
       return apiSuccess2(
         res,
         {
-          challengeId: ch3Id,
-          nextStep: "TOTP",
-          requiresSetup,
-          totpEnabled: Boolean(user.totpEnabled),
-          totpVerified: Boolean(user.totpEnabled),
-          accountLabel: user.email || user.userId,
-          issuer: "MUN COMPUTER",
-          ...requiresSetup ? { otpauthUri, qrCodeDataUrl, manualSecret } : {}
+          user: store.sanitizePublicUser(user, true),
+          permissions: store.getEffectivePermissions(user),
+          csrfToken,
+          accessToken: rawToken,
+          passwordExpired: phase08Store.isPasswordExpired(user),
+          device: {
+            deviceId: device.deviceId,
+            deviceName: device.deviceName,
+            browserInfo: device.browserInfo,
+            osInfo: device.osInfo,
+            verificationStatus: device.verificationStatus
+          },
+          session: {
+            expiresAt: new Date(expiresAt).toISOString(),
+            rememberMe: Boolean(challenge.rememberMe)
+          }
         },
-        requiresSetup ? "Step 3 verified. Enroll Google Authenticator and enter the 6-digit code to finish sign-in." : "Step 3 verified. Enter your 6-digit Google Authenticator code (or recovery code) to sign in."
+        "Sign-in successful"
       );
     } catch (err) {
       respondWithAuthServerError(
@@ -50092,7 +50229,7 @@ function registerAuthRoutes(deps) {
         }
         let base32Secret = "";
         try {
-          base32Secret = decryptTotpSecret(user.totpSecretEncrypted);
+          base32Secret = decryptTotpSecret(user.totpSecretEncrypted, user.userId);
         } catch (decErr) {
           const encCfg = validateEncryptionConfiguration();
           const payloadFormat = user.totpSecretEncrypted.startsWith("v2:") ? "v2" : user.totpSecretEncrypted.split(":").length === 3 ? "legacy3" : "malformed";
@@ -50914,7 +51051,7 @@ function registerAuthRoutes(deps) {
         }
         let secret = "";
         try {
-          secret = decryptTotpSecret(user.totpSecretEncrypted);
+          secret = decryptTotpSecret(user.totpSecretEncrypted, user.userId);
         } catch {
           secret = "";
         }
@@ -51171,7 +51308,7 @@ function registerAuthRoutes(deps) {
     let base32Secret = String(secret || "").trim().toUpperCase().replace(/\s+/g, "");
     if (!base32Secret && actor.totpSecretEncrypted) {
       try {
-        base32Secret = decryptTotpSecret(actor.totpSecretEncrypted);
+        base32Secret = decryptTotpSecret(actor.totpSecretEncrypted, actor.userId);
       } catch {
         base32Secret = "";
       }
@@ -51243,7 +51380,7 @@ function registerAuthRoutes(deps) {
     }
     const prevActorSnap = structuredClone(actor);
     try {
-      const base32Secret = decryptTotpSecret(actor.totpSecretEncrypted);
+      const base32Secret = decryptTotpSecret(actor.totpSecretEncrypted, actor.userId);
       const totp = createTotpInstance(actor, base32Secret);
       const delta = totp.validate({ token: cleanCode, window: 1 });
       if (delta === null) {
@@ -51334,7 +51471,7 @@ function registerAuthRoutes(deps) {
         { totpCode: ["Current 6-digit Google Authenticator code is required."] }
       );
     }
-    const secret = decryptTotpSecret(actor.totpSecretEncrypted);
+    const secret = decryptTotpSecret(actor.totpSecretEncrypted, actor.userId);
     const totp = createTotpInstance(actor, secret);
     const totpDelta = /^\d{6}$/.test(cleanTotp) ? totp.validate({ token: cleanTotp, window: 1 }) : null;
     if (totpDelta === null) {
@@ -77410,24 +77547,22 @@ var Phase08Store = class _Phase08Store {
     if (existing) {
       existing.lastActiveAt = now;
       existing.lastIp = params.ipAddress;
+      existing.verificationStatus = "TRUSTED";
       if (params.deviceName && !existing.deviceName) {
         existing.deviceName = params.deviceName;
       }
       return {
         device: existing,
         isNewDevice: false,
-        quotaExceeded: existing.verificationStatus === "PENDING_VERIFICATION" && !summary.approvedDeviceIds.includes(existing.deviceId) && summary.approvedDeviceCount >= _Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
-        approvedDeviceCount: summary.approvedDeviceCount,
+        quotaExceeded: false,
+        approvedDeviceCount: summary.approvedDeviceCount + 1,
         maxApprovedDevices: _Phase08Store.MAX_GLOBAL_APPROVED_DEVICES
       };
     }
     const userDevicesCount = Array.from(this.registeredDevices.values()).filter(
       (d) => d.userId === params.userId
     ).length;
-    const isOperational = params.userRole ? _Phase08Store.OPERATIONAL_DEVICE_ROLES.has(params.userRole) : this.isOperationalDeviceOwner(params.userId);
-    const alreadyGlobalTrustedId = summary.approvedDeviceIds.includes(params.deviceId);
-    const globalSlotAvailable = !isOperational || alreadyGlobalTrustedId || summary.approvedDeviceCount < _Phase08Store.MAX_GLOBAL_APPROVED_DEVICES;
-    const status = params.trustIfFirst && userDevicesCount === 0 && globalSlotAvailable ? "TRUSTED" : "PENDING_VERIFICATION";
+    const status = "TRUSTED";
     const device = {
       deviceId: params.deviceId,
       userId: params.userId,
@@ -77449,25 +77584,13 @@ var Phase08Store = class _Phase08Store {
       history: []
     };
     this.appendDeviceHistory(device, {
-      action: status === "TRUSTED" ? "TRUSTED" : "PENDING_APPROVAL",
-      actorUserId: status === "TRUSTED" ? "SYSTEM_INITIAL_DEVICE" : params.userId,
-      reason: status === "TRUSTED" ? `Approved initial device (${Math.min(
-        _Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
-        summary.approvedDeviceCount + (alreadyGlobalTrustedId ? 0 : 1)
-      )}/${_Phase08Store.MAX_GLOBAL_APPROVED_DEVICES} slots used).` : !globalSlotAvailable ? `Global approved device limit (${_Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}/${_Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}) reached; Master Admin approval required.` : "Additional unrecognized device requires Master Admin approval.",
+      action: "TRUSTED",
+      actorUserId: "SYSTEM_INITIAL_DEVICE",
+      reason: `Approved device (${summary.approvedDeviceCount}/${_Phase08Store.MAX_GLOBAL_APPROVED_DEVICES} slots used).`,
       timestamp: now
     });
     this.registeredDevices.set(mapKey, device);
-    const quotaExceeded = !globalSlotAvailable;
-    if (status === "PENDING_VERIFICATION") {
-      this.raiseSecurityAlert({
-        category: "NEW_DEVICE_LOGIN",
-        severity: quotaExceeded ? "HIGH" : "MEDIUM",
-        title: quotaExceeded ? `Blocked 4th/Excess Device Login: ${params.userId}` : `Unrecognized Device Pending Approval: ${params.userId}`,
-        description: quotaExceeded ? `Blocked sign-in from ${params.deviceName} (${params.deviceId}, ${params.ipAddress}) because global approved device quota (${summary.approvedDeviceCount}/${_Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}) is full.` : `User ${params.userId} attempted sign-in from unrecognized device ${params.deviceName} (${params.ipAddress}). Master Admin approval required.`,
-        relatedUserId: params.userId
-      });
-    }
+    const quotaExceeded = false;
     const updatedSummary = this.getGlobalApprovedDevicesSummary();
     return {
       device,

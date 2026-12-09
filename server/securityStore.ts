@@ -818,9 +818,11 @@ export class SecurityStore {
   public findUserByIdentifier(identifier: string): ServerUser | undefined {
     const clean = identifier.trim();
     if (!clean) return undefined;
+    const cleanDigits = clean.replace(/\D/g, '');
     return (
       this.findUserByUserId(clean) ||
-      this.users.find((u) => u.email && u.email.toLowerCase() === clean.toLowerCase())
+      this.users.find((u) => u.email && u.email.toLowerCase() === clean.toLowerCase()) ||
+      this.users.find((u) => u.mobile && cleanDigits.length >= 10 && u.mobile.replace(/\D/g, '').includes(cleanDigits))
     );
   }
 
