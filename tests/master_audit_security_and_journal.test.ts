@@ -709,7 +709,7 @@ test('Master Audit D [MockFirestore][Integration]: Cross-instance cap1., ch1., c
     });
     assert.equal(ch1ReplayOnB.status, 403);
 
-    // Advance ch2Id on Instance B -> completes 3-layer login across instances!
+    // Advance ch2Id -> ch3Id on Instance B (Layer 3 -> Layer 4 TOTP required)
     const step3OnB = await fetch(`${urlB}/api/auth/verify-sms-otp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'User-Agent': 'AuditCrossInstanceUA' },
@@ -717,10 +717,11 @@ test('Master Audit D [MockFirestore][Integration]: Cross-instance cap1., ch1., c
     });
     assert.equal(step3OnB.status, 200);
     const step3Json = (await step3OnB.json()) as {
-      data: { accessToken: string; user: { userId: string } };
+      data: { challengeId: string; nextStep: string };
     };
-    assert.ok(step3Json.data.accessToken, 'Expected accessToken after SMS OTP verification');
-    assert.equal(step3Json.data.user.userId, 'MC2627110001');
+    assert.equal(step3Json.data.nextStep, 'TOTP');
+    const ch3Id = step3Json.data.challengeId;
+    assert.ok(ch3Id.startsWith('ch3.'), 'Expected ch3 TOTP challenge after SMS OTP verification');
 
     // Replay consumed ch2Id on Instance A -> must return 403
     const ch2ReplayOnA = await fetch(`${urlA}/api/auth/verify-sms-otp`, {
@@ -730,11 +731,42 @@ test('Master Audit D [MockFirestore][Integration]: Cross-instance cap1., ch1., c
     });
     assert.equal(ch2ReplayOnA.status, 403);
 
+    // Complete Layer 4 TOTP verification on Instance B across instances!
+    const currentStep = Math.floor(Date.now() / 30_000);
+    const loginTotpObj = new OTPAuth.TOTP({
+      issuer: 'MUN COMPUTER',
+      label: adminB.userId,
+      algorithm: 'SHA1',
+      digits: 6,
+      period: 30,
+      secret: totpSecret,
+    });
+    const loginTotpCode = loginTotpObj.generate({ timestamp: currentStep * 30_000 });
+    const step4OnB = await fetch(`${urlB}/api/auth/verify-totp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'AuditCrossInstanceUA' },
+      body: JSON.stringify({ challengeId: ch3Id, code: loginTotpCode }),
+    });
+    assert.equal(step4OnB.status, 200);
+    const step4Json = (await step4OnB.json()) as {
+      data: { accessToken: string; user: { userId: string } };
+    };
+    assert.ok(step4Json.data.accessToken, 'Expected accessToken after TOTP verification');
+    assert.equal(step4Json.data.user.userId, 'MC2627110001');
+
+    // Replay consumed ch3Id on Instance A -> must return 403
+    const ch3ReplayOnA = await fetch(`${urlA}/api/auth/verify-totp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'AuditCrossInstanceUA' },
+      body: JSON.stringify({ challengeId: ch3Id, code: loginTotpCode }),
+    });
+    assert.equal(ch3ReplayOnA.status, 403);
+
     // Cross-instance post-login TOTP enrollment on B + verification/replay check on A
     const authedHeaders = {
       'Content-Type': 'application/json',
       'User-Agent': 'AuditCrossInstanceUA',
-      Authorization: `Bearer ${step3Json.data.accessToken}`,
+      Authorization: `Bearer ${step4Json.data.accessToken}`,
     };
     const setupRes = await fetch(`${urlB}/api/auth/totp/setup`, {
       method: 'POST',
@@ -751,8 +783,8 @@ test('Master Audit D [MockFirestore][Integration]: Cross-instance cap1., ch1., c
       period: 30,
       secret: OTPAuth.Secret.fromBase32(setupJson.data.manualSecret),
     });
-    const currentStep = Math.floor(Date.now() / 30_000);
-    const confirmCode = totpObj.generate({ timestamp: currentStep * 30_000 });
+    const confirmStep = currentStep + 1;
+    const confirmCode = totpObj.generate({ timestamp: confirmStep * 30_000 });
     const confirmOnB = await fetch(`${urlB}/api/auth/totp/confirm-setup`, {
       method: 'POST',
       headers: authedHeaders,

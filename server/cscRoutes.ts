@@ -93,7 +93,7 @@ export function registerCscRoutes(
       const now = new Date().toISOString();
       const cid = cscStore.nextCustomerId();
       const newCust: ErpCustomer = {
-        id: Date.now(),
+        id: erpStore.nextNumericId('customer'),
         customerId: cid,
         referenceNo: `MCR-${cid.replace(/^CSC-CUST-/, '')}`,
         fullName: cscCust.fullName,

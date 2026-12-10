@@ -455,7 +455,34 @@ async function attemptFourLayerLoginWithDeviceCookie(
     cookieJar,
     headers
   );
-  return l3;
+  assert.equal(l3.status, 200, `L3 failed: ${JSON.stringify(l3.body)}`);
+  assert.equal(l3.body?.data?.nextStep, 'TOTP');
+  const ch3Id = l3.body.data.challengeId;
+  const userRec = store.findUserByUserId(userId);
+  let base32Secret = String(l3.body?.data?.manualSecret || '');
+  if (!base32Secret && userRec?.totpSecretEncrypted) {
+    base32Secret = decryptTotpSecret(userRec.totpSecretEncrypted, userId);
+  }
+  assert.ok(base32Secret, `Expected TOTP base32 secret for ${userId}`);
+  if (userRec) {
+    userRec.lastTotpStepUsed = undefined;
+  }
+  const code = new OTPAuth.TOTP({
+    issuer: String(l3.body?.data?.issuer || 'MUN COMPUTER'),
+    label: String(l3.body?.data?.accountLabel || userRec?.email || userId),
+    algorithm: 'SHA1',
+    digits: 6,
+    period: 30,
+    secret: OTPAuth.Secret.fromBase32(base32Secret),
+  }).generate();
+  return reqApi(
+    baseUrl,
+    'POST',
+    '/api/auth/verify-totp',
+    { challengeId: ch3Id, code },
+    cookieJar,
+    headers
+  );
 }
 
 // ============================================================================
@@ -1020,13 +1047,17 @@ test('SL-22 & SL-23: True cross-instance shared-Firestore cold-start & 4-way con
     ]);
 
     const approvedCount = results.filter((r) => r.status === 200).length;
-    assert.equal(approvedCount, 4, `Expected all 4 concurrent device logins to auto-trust cleanly, got ${approvedCount}`);
+    const blockedCount = results.filter(
+      (r) => r.status === 403 && r.body?.data?.code === 'DEVICE_APPROVAL_REQUIRED'
+    ).length;
+    assert.equal(approvedCount, 3, `Expected exactly 3 approved logins under global cap, got ${approvedCount}`);
+    assert.equal(blockedCount, 1, `Expected 4th concurrent login to return 403 DEVICE_APPROVAL_REQUIRED, got ${blockedCount}`);
 
     const sentinel = sharedFs.__collections.get('systemSecurity')?.get('global_device_quota');
     assert.ok(sentinel, 'systemSecurity/global_device_quota sentinel doc must be persisted');
-    assert.equal(sentinel.approvedDeviceCount, 4);
+    assert.equal(sentinel.approvedDeviceCount, 3);
 
-    // SL-22 Cold-start test: fresh 3rd instance with empty RAM registeredDevices hydrates Firestore cleanly!
+    // SL-22 Cold-start test: fresh 3rd instance with empty RAM registeredDevices hydrates Firestore cleanly and blocks 5th device!
     const hCold = await startHarness();
     try {
       assert.equal(hCold.phase08Store.registeredDevices.size, 0, 'Cold instance starts empty');
@@ -1046,10 +1077,12 @@ test('SL-22 & SL-23: True cross-instance shared-Firestore cold-start & 4-way con
         d5,
         'Cold-Dev5'
       );
-      assert.equal(coldRes.status, 200, 'Cold-start instance MUST hydrate Firestore and auto-trust 5th device cleanly');
-      assert.equal(coldRes.body?.data?.device?.verificationStatus, 'TRUSTED');
+      assert.equal(coldRes.status, 403, 'Cold-start instance MUST hydrate Firestore 3/3 quota and block 5th device with 403');
+      assert.equal(coldRes.body?.data?.code, 'DEVICE_APPROVAL_REQUIRED');
+      assert.equal(coldRes.body?.data?.quotaExceeded, true);
+      assert.equal(coldRes.body?.data?.device?.verificationStatus, 'PENDING_VERIFICATION');
       const sentinelAfter5 = sharedFs.__collections.get('systemSecurity')?.get('global_device_quota');
-      assert.equal(sentinelAfter5?.approvedDeviceCount, 5);
+      assert.equal(sentinelAfter5?.approvedDeviceCount, 3);
     } finally {
       await hCold.close();
     }
@@ -1124,17 +1157,11 @@ test('SL-24 & SL-25: 4th-device Master Admin /reject workflow, duplicate /approv
       signDeviceBindingToken(d4Id),
       'Dev4'
     );
-    assert.equal(s2Login.status, 200);
-    // Mark d4 as PENDING_VERIFICATION in both RAM and shared Firestore to verify Master Admin /reject, rollback, and audit flows
+    assert.equal(s2Login.status, 403);
+    assert.equal(s2Login.body?.data?.code, 'DEVICE_APPROVAL_REQUIRED');
     const d4Rec = h.phase08Store.registeredDevices.get(`MC2627550002:${d4Id}`)!;
     assert.ok(d4Rec);
-    d4Rec.verificationStatus = 'PENDING_VERIFICATION';
-    const d4Doc = sharedFs.__collections.get('registeredDevices')?.get(`MC2627550002:${d4Id}`);
-    if (d4Doc) d4Doc.verificationStatus = 'PENDING_VERIFICATION';
-    const quotaDoc = sharedFs.__collections.get('systemSecurity')?.get('global_device_quota');
-    if (quotaDoc?.devices?.[`MC2627550002:${d4Id}`]) {
-      quotaDoc.devices[`MC2627550002:${d4Id}`].verificationStatus = 'PENDING_VERIFICATION';
-    }
+    assert.equal(d4Rec.verificationStatus, 'PENDING_VERIFICATION');
 
     // Duplicate approve on already-TRUSTED device returns 409 DEVICE_ALREADY_APPROVED
     const dupApprove = await reqApi(

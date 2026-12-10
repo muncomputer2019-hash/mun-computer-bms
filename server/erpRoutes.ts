@@ -6139,6 +6139,10 @@ export function registerErpRoutes(
 
     const item = erp.followUps.find((f) => f.id === Number(req.params.id));
     if (!item) return fail(res, 'Follow-up not found.', 404);
+    const parentApp = erp.applications.find((a) => a.applicationNo === item.applicationNo);
+    if (parentApp && !canAccessApplication(actor, parentApp)) {
+      return fail(res, 'Forbidden.', 403);
+    }
     if (['Pending', 'Completed', 'Rescheduled', 'Cancelled'].includes(String(req.body?.status))) {
       item.status = req.body.status;
     }

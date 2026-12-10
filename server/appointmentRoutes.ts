@@ -876,6 +876,22 @@ export function registerAppointmentRoutes(
       return next();
     };
 
+  const canModifyAppointmentRecord = (actor: ServerUser, record: AppointmentRecord): boolean => {
+    if (
+      securityStore.isMasterAdminUser(actor) ||
+      actor.role === 'ADMIN' ||
+      actor.role === 'MANAGER' ||
+      securityStore.hasPermission(actor, 'appointments', 'APPROVE') ||
+      securityStore.hasPermission(actor, 'appointments', 'ASSIGN')
+    ) {
+      return true;
+    }
+    if (record.assignedStaffId && record.assignedStaffId !== actor.userId) {
+      return false;
+    }
+    return true;
+  };
+
   const dispatchAppointmentNotifications = async (params: {
     record: AppointmentRecord;
     eventKey: 'APPOINTMENT_CONFIRMED' | 'APPOINTMENT_RESCHEDULED' | 'APPOINTMENT_CANCELLED';
@@ -2616,6 +2632,9 @@ export function registerAppointmentRoutes(
       if (!record) {
         return { errorStatus: 404, errorMessage: 'Appointment not found.' };
       }
+      if (!canModifyAppointmentRecord(actor, record)) {
+        return { errorStatus: 403, errorMessage: 'Forbidden: Appointment is assigned to another staff member.' };
+      }
       const prevRecordSnapshot = {
         ...record,
         auditHistory: [...record.auditHistory],
@@ -2898,6 +2917,9 @@ export function registerAppointmentRoutes(
       if (!record) {
         return { errorStatus: 404, errorMessage: 'Appointment not found.' };
       }
+      if (!canModifyAppointmentRecord(actor, record)) {
+        return { errorStatus: 403, errorMessage: 'Forbidden: Appointment is assigned to another staff member.' };
+      }
       if (record.status === 'Completed' || record.status === 'Cancelled') {
         return {
           errorStatus: 400,
@@ -3076,6 +3098,9 @@ export function registerAppointmentRoutes(
       if (!record) {
         return { errorStatus: 404, errorMessage: 'Appointment not found.' };
       }
+      if (!canModifyAppointmentRecord(actor, record)) {
+        return { errorStatus: 403, errorMessage: 'Forbidden: Appointment is assigned to another staff member.' };
+      }
       if (record.status === 'Cancelled' && targetStatus !== 'Cancelled') {
         return { errorStatus: 400, errorMessage: 'Cancelled appointments cannot be reopened. Create a new booking instead.' };
       }
@@ -3151,6 +3176,17 @@ export function registerAppointmentRoutes(
     );
     if (!record) {
       return fail(res, 'Appointment not found.', 404);
+    }
+    if (!canModifyAppointmentRecord(actor, record)) {
+      return fail(res, 'Forbidden: Appointment is assigned to another staff member.', 403);
+    }
+    const canAssignOthers =
+      securityStore.isMasterAdminUser(actor) ||
+      actor.role === 'ADMIN' ||
+      actor.role === 'MANAGER' ||
+      securityStore.hasPermission(actor, 'appointments', 'ASSIGN');
+    if (!canAssignOthers && assignedStaffId && assignedStaffId.toUpperCase() !== actor.userId.toUpperCase()) {
+      return fail(res, 'Forbidden: Missing appointments.ASSIGN permission to assign appointments to other staff.', 403);
     }
 
     const staffUser = assignedStaffId ? securityStore.findUserByUserId(assignedStaffId) : undefined;
@@ -3390,11 +3426,18 @@ export function registerAppointmentRoutes(
   };
 
   const isPortalAppointmentOwner = (record: AppointmentRecord, actor: ServerUser): boolean => {
-    if (actor.role !== 'CUSTOMER' && securityStore.hasPermission(actor, 'appointments', 'VIEW')) return true;
     const prof = resolvePortalActorProfile(actor);
     if (record.createdBy === actor.userId) return true;
     if (prof.resolvedMobile && record.mobile === prof.resolvedMobile) return true;
     if (prof.resolvedCustomerId && record.existingCustomerId?.toUpperCase() === prof.resolvedCustomerId.toUpperCase()) return true;
+    if (
+      actor.role !== 'CUSTOMER' &&
+      (securityStore.isMasterAdminUser(actor) ||
+        actor.role === 'MANAGER' ||
+        securityStore.hasPermission(actor, 'appointments', 'APPROVE'))
+    ) {
+      return true;
+    }
     return false;
   };
 

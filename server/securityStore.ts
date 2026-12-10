@@ -822,7 +822,12 @@ export class SecurityStore {
     return (
       this.findUserByUserId(clean) ||
       this.users.find((u) => u.email && u.email.toLowerCase() === clean.toLowerCase()) ||
-      this.users.find((u) => u.mobile && cleanDigits.length >= 10 && u.mobile.replace(/\D/g, '').includes(cleanDigits))
+      this.users.find((u) => {
+        if (!u.mobile || cleanDigits.length < 10) return false;
+        const uDigits = u.mobile.replace(/\D/g, '');
+        if (uDigits.length < 10) return false;
+        return uDigits.slice(-10) === cleanDigits.slice(-10);
+      })
     );
   }
 

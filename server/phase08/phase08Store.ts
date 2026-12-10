@@ -603,17 +603,16 @@ export class Phase08Store {
     if (existing) {
       existing.lastActiveAt = now;
       existing.lastIp = params.ipAddress;
-      if (existing.verificationStatus === 'PENDING_VERIFICATION') {
-        existing.verificationStatus = 'TRUSTED';
-      }
       if (params.deviceName && !existing.deviceName) {
         existing.deviceName = params.deviceName;
       }
       return {
         device: existing,
         isNewDevice: false,
-        quotaExceeded: false,
-        approvedDeviceCount: summary.approvedDeviceCount + 1,
+        quotaExceeded:
+          existing.verificationStatus === 'PENDING_VERIFICATION' &&
+          summary.approvedDeviceCount >= Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
+        approvedDeviceCount: summary.approvedDeviceCount,
         maxApprovedDevices: Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
       };
     }
@@ -621,8 +620,20 @@ export class Phase08Store {
     const userDevicesCount = Array.from(this.registeredDevices.values()).filter(
       (d) => d.userId === params.userId
     ).length;
+    const isOperational = params.userRole
+      ? Phase08Store.OPERATIONAL_DEVICE_ROLES.has(params.userRole)
+      : this.isOperationalDeviceOwner(params.userId);
+    const isTrustedSharedDevice =
+      isOperational && summary.approvedDeviceIds.includes(params.deviceId);
+    const underGlobalQuota =
+      summary.approvedDeviceCount < Phase08Store.MAX_GLOBAL_APPROVED_DEVICES;
 
-    const status: RegisteredDeviceRecord['verificationStatus'] = 'TRUSTED';
+    const status: RegisteredDeviceRecord['verificationStatus'] =
+      !isOperational ||
+      isTrustedSharedDevice ||
+      (params.trustIfFirst !== false && userDevicesCount === 0 && underGlobalQuota)
+        ? 'TRUSTED'
+        : 'PENDING_VERIFICATION';
 
     const device: RegisteredDeviceRecord = {
       deviceId: params.deviceId,
@@ -634,7 +645,12 @@ export class Phase08Store {
       verificationStatus: status,
       firstSeenAt: now,
       lastActiveAt: now,
-      verifiedBy: status === 'TRUSTED' ? 'SYSTEM_INITIAL_DEVICE' : null,
+      verifiedBy:
+        status === 'TRUSTED'
+          ? isTrustedSharedDevice
+            ? 'SYSTEM_SHARED_TRUSTED_DEVICE'
+            : 'SYSTEM_INITIAL_DEVICE'
+          : null,
       verifiedAt: status === 'TRUSTED' ? now : null,
       revokedBy: null,
       revokedAt: null,
@@ -645,15 +661,31 @@ export class Phase08Store {
       history: [],
     };
     this.appendDeviceHistory(device, {
-      action: 'TRUSTED',
-      actorUserId: 'SYSTEM_INITIAL_DEVICE',
-      reason: `Approved device (${summary.approvedDeviceCount}/${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES} slots used).`,
+      action: status === 'TRUSTED' ? 'TRUSTED' : 'PENDING_APPROVAL',
+      actorUserId:
+        status === 'TRUSTED'
+          ? isTrustedSharedDevice
+            ? 'SYSTEM_SHARED_TRUSTED_DEVICE'
+            : 'SYSTEM_INITIAL_DEVICE'
+          : 'SYSTEM_DEVICE_GUARD',
+      reason:
+        status === 'TRUSTED'
+          ? isTrustedSharedDevice
+            ? `Matched pre-approved physical device (${summary.approvedDeviceCount}/${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES} slots used).`
+            : `Initial approved operational device (${summary.approvedDeviceCount + (isOperational ? 1 : 0)}/${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES} slots used).`
+          : underGlobalQuota
+            ? `Unrecognized additional device awaiting Master Admin approval (${summary.approvedDeviceCount}/${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES} global slots used).`
+            : `Global approved device quota (${summary.approvedDeviceCount}/${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}) reached; Master Admin approval required.`,
       timestamp: now,
     });
     this.registeredDevices.set(mapKey, device);
 
-    const quotaExceeded = false;
     const updatedSummary = this.getGlobalApprovedDevicesSummary();
+    const quotaExceeded =
+      isOperational &&
+      !isTrustedSharedDevice &&
+      !underGlobalQuota &&
+      status === 'PENDING_VERIFICATION';
     return {
       device,
       isNewDevice: true,

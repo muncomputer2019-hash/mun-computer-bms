@@ -675,10 +675,30 @@ test('15. Storage outage fails closed with 503 AND legitimate 4-layer auth succe
       otp: capturedOtp,
     });
     assert.equal(verifyOtpRes.status, 200);
-    assert.ok(verifyOtpRes.body.data.accessToken);
+    assert.equal(verifyOtpRes.body.data.nextStep, 'TOTP');
+    assert.ok(verifyOtpRes.body.data.challengeId?.startsWith('ch3.'));
+    assert.ok(verifyOtpRes.body.data.manualSecret);
+
+    const mgrTotp = new OTPAuth.TOTP({
+      issuer: 'MUN COMPUTER',
+      label: String(verifyOtpRes.body.data.accountLabel || 'MC2627110002'),
+      algorithm: 'SHA1',
+      digits: 6,
+      period: 30,
+      secret: OTPAuth.Secret.fromBase32(String(verifyOtpRes.body.data.manualSecret)),
+    });
+    const mgrUser = store.findUserByUserId('MC2627110002');
+    if (mgrUser) mgrUser.lastTotpStepUsed = undefined;
+
+    const verifyTotpRes = await reqJson(baseUrl, 'POST', '/api/auth/verify-totp', {
+      challengeId: verifyOtpRes.body.data.challengeId,
+      code: mgrTotp.generate(),
+    });
+    assert.equal(verifyTotpRes.status, 200);
+    assert.ok(verifyTotpRes.body.data.accessToken);
 
     const meRes = await reqJson(baseUrl, 'GET', '/api/auth/me', undefined, {
-      Authorization: `Bearer ${verifyOtpRes.body.data.accessToken}`,
+      Authorization: `Bearer ${verifyTotpRes.body.data.accessToken}`,
     });
     assert.equal(meRes.status, 200);
     assert.equal(meRes.body.data.user.userId, 'MC2627110002');

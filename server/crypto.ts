@@ -77,9 +77,6 @@ function getCandidateDataAesKeys(): Buffer[] {
   for (const prevSess of getPreviousServerSecrets()) {
     keys.push(deriveLegacyDataAesKey(prevSess));
   }
-  keys.push(deriveLegacyDataAesKey('mun-computer-phase02-dev-secret-key'));
-  keys.push(deriveLegacyDataAesKey('mun-computer-production-fallback-secret-2026'));
-  keys.push(crypto.createHash('sha256').update('mun-computer-master-data-fallback-key').digest());
   return dedupeBuffers(keys);
 }
 
@@ -119,9 +116,6 @@ function getCandidateTotpAesKeys(): Buffer[] {
   for (const prevSess of getPreviousServerSecrets()) {
     keys.push(deriveLegacyTotpAesKey(prevSess));
   }
-  keys.push(deriveLegacyTotpAesKey('mun-computer-phase02-dev-secret-key'));
-  keys.push(deriveLegacyTotpAesKey('mun-computer-production-fallback-secret-2026'));
-  keys.push(crypto.createHash('sha256').update('mun-computer-master-totp-fallback-key').digest());
   return dedupeBuffers(keys);
 }
 
@@ -249,32 +243,11 @@ export function encryptTotpSecret(base32Secret: string): string {
   return `v2:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
 }
 
-export function deriveUserTotpFallbackKey(userId: string): Buffer {
-  return crypto
-    .createHash('sha256')
-    .update(`mun-computer-user-totp-fallback:${userId}`)
-    .digest();
-}
-
-export function deriveUserTotpFallbackSecret(userId: string): string {
-  const cleanId = String(userId || 'default').trim().toUpperCase();
-  const hash = crypto.createHash('sha1').update(cleanId + '-mun-computer-totp-salt').digest();
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-  let b32 = '';
-  for (let i = 0; i < 20; i++) {
-    b32 += alphabet[hash[i % hash.length] % alphabet.length];
-  }
-  return b32;
-}
-
-export function decryptTotpSecret(payload: string, userId?: string): string {
+export function decryptTotpSecret(payload: string, _userId?: string): string {
   if (!payload || typeof payload !== 'string') {
     throw new Error('Empty TOTP payload');
   }
   if (!payload.startsWith('v2:')) {
-    if (!payload.includes(':') && /^[A-Z2-7]+=*$/i.test(payload) && payload.length >= 16) {
-      return payload;
-    }
     const parts = payload.split(':');
     if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
       throw new Error('Malformed encrypted payload');
@@ -283,7 +256,6 @@ export function decryptTotpSecret(payload: string, userId?: string): string {
     const candidates = dedupeBuffers([
       ...getCandidateDataAesKeys(),
       ...getCandidateTotpAesKeys(),
-      ...(userId ? [deriveUserTotpFallbackKey(userId)] : []),
     ]);
     return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates);
   }
@@ -295,7 +267,6 @@ export function decryptTotpSecret(payload: string, userId?: string): string {
   const candidates = dedupeBuffers([
     ...getCandidateTotpAesKeys(),
     ...getCandidateDataAesKeys(),
-    ...(userId ? [deriveUserTotpFallbackKey(userId)] : []),
   ]);
   return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates);
 }
@@ -372,7 +343,11 @@ export function parseCookies(cookieHeader?: string): Record<string, string> {
     if (idx > -1) {
       const key = pair.slice(0, idx).trim();
       const val = pair.slice(idx + 1).trim();
-      out[key] = decodeURIComponent(val);
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
     }
   });
   return out;

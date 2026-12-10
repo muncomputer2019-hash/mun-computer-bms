@@ -415,7 +415,27 @@ test('Phase 08 Scenarios 13-19: Multi-channel OTP, Devices, Concurrent Sessions,
     assert.equal(trustRes.status, 200);
     assert.equal(trustRes.json.data.verificationStatus, 'TRUSTED');
 
-    // Login on brand-new unrecognized 2nd device -> completes 3-layer login cleanly without mandatory device approval block
+    // Login on brand-new unrecognized 2nd device -> blocked cleanly with 403 DEVICE_APPROVAL_REQUIRED until Master Admin approves
+    await assert.rejects(
+      () =>
+        loginAs(baseUrl, h.store, staffUser.userId, staffUser.password, {
+          userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/17.0',
+          deviceName: 'Backoffice Laptop',
+        }),
+      /TOTP verification failed.*Master Admin approval/i
+    );
+    const pendingBackoffice = Array.from(h.phase08Store.registeredDevices.values()).find(
+      (d) => d.userId === staffUser.userId && d.verificationStatus === 'PENDING_VERIFICATION'
+    );
+    assert.ok(pendingBackoffice, 'Expected PENDING_VERIFICATION record for unrecognized 2nd device');
+    const approveBackoffice = await reqApi(
+      baseUrl,
+      'POST',
+      `/api/v1/security/devices/${pendingBackoffice!.deviceId}/verify`,
+      { userId: staffUser.userId, replaceDeviceId: pendingDeviceId },
+      admin.cookies
+    );
+    assert.equal(approveBackoffice.status, 200);
     const staffDev2 = await loginAs(baseUrl, h.store, staffUser.userId, staffUser.password, {
       userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/17.0',
       deviceName: 'Backoffice Laptop',

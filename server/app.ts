@@ -1008,14 +1008,10 @@ export function createApp(
       return { ok: false, status: 401, message: 'Session invalidated after password change.' };
     }
 
-    // Enforce registered device revocation status across active sessions (instant lock on revocation)
+    // Enforce registered device approval & revocation status across active sessions
     if (session.deviceId) {
       const regDevice = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
-      if (
-        regDevice &&
-        (regDevice.verificationStatus === 'REVOKED' ||
-          regDevice.verificationStatus === 'SUSPICIOUS')
-      ) {
+      if (regDevice && regDevice.verificationStatus !== 'TRUSTED') {
         session.status = 'REVOKED';
         store.revokedTokenHashes.add(tokenHash);
         store.revokedTokenHashes.add(session.tokenHash);
@@ -1195,14 +1191,10 @@ export function createApp(
       }
     }
 
-    // Enforce registered device revocation status across active sessions (instant lock on revocation)
+    // Enforce registered device approval & revocation status across active sessions
     if (session.deviceId) {
       const regDevice = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
-      if (
-        regDevice &&
-        (regDevice.verificationStatus === 'REVOKED' ||
-          regDevice.verificationStatus === 'SUSPICIOUS')
-      ) {
+      if (regDevice && regDevice.verificationStatus !== 'TRUSTED') {
         session.status = 'REVOKED';
         store.revokedTokenHashes.add(session.tokenHash);
         store.revokedTokenHashes.add(sha256(rawToken));
@@ -4097,9 +4089,16 @@ export function createApp(
       '/api/reports/archives/:archiveCode/download',
       '/api/reports/archives/:archiveCode/reprint',
       '/api/reports/generate',
+      '/api/reports/export/pdf',
+      '/api/reports/export/excel',
+      '/api/reports/schedules/:scheduleCode/run',
       '/api/v1/reports/archives/:archiveCode/download',
       '/api/v1/reports/archives/:archiveCode/reprint',
       '/api/v1/reports/generate',
+      '/api/v1/reports/export/pdf',
+      '/api/v1/reports/export/excel',
+      '/api/v1/reports/schedules/:scheduleCode/run',
+      '/api/csc/reports/generate',
     ],
     createLazyHydrationMiddleware('report_blobs')
   );
@@ -4158,10 +4157,21 @@ export function createApp(
       '/api/v1/security/backups/:backupCode/verify',
       '/api/v1/security/restore/preview',
       '/api/v1/security/restore/execute',
+      '/api/v1/security/purge-demo-data',
       '/api/phase08/restore/preview',
       '/api/phase08/restore/execute',
     ],
     createLazyHydrationMiddleware('backup_bundles')
+  );
+  app.use(
+    [
+      '/api/security/restore/execute',
+      '/api/v1/security/restore/execute',
+      '/api/v1/security/purge-demo-data',
+      '/api/phase08/restore/execute',
+    ],
+    createLazyHydrationMiddleware('report_blobs'),
+    createLazyHydrationMiddleware('qa_registry')
   );
   registerPhase08Routes(
     app,

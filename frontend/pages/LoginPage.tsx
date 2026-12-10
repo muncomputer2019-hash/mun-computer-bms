@@ -467,10 +467,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       });
       setOtpChallengeId('');
 
-      if (res.data.csrfToken) setCsrfToken(res.data.csrfToken);
-      if (res.data.accessToken) setAuthToken(res.data.accessToken);
-
-      if (res.data.user) {
+      if (res.data.user && res.data.nextStep !== 'TOTP') {
         onShowToast?.('success', 'Signed In', `Welcome back, ${res.data.user.fullName}`);
         onLoginSuccess(res.data.user, res.data.permissions || {}, {
           expiresAt: res.data.session?.expiresAt,
@@ -478,6 +475,37 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         });
         return;
       }
+
+      setTotpChallengeId(res.data.challengeId);
+      if (res.data.requiresSetup && res.data.manualSecret) {
+        const accountLabel = res.data.accountLabel || userId.trim();
+        const issuer = res.data.issuer || 'MUN COMPUTER';
+        const otpauthUri =
+          res.data.otpauthUri ||
+          `otpauth://totp/${encodeURIComponent(issuer)}:${encodeURIComponent(accountLabel)}?secret=${encodeURIComponent(res.data.manualSecret)}&issuer=${encodeURIComponent(issuer)}`;
+        let qrCodeDataUrl = res.data.qrCodeDataUrl;
+        if (!qrCodeDataUrl) {
+          try {
+            qrCodeDataUrl = await QRCode.toDataURL(otpauthUri, { width: 200, margin: 1 });
+          } catch {
+            qrCodeDataUrl = undefined;
+          }
+        }
+        setTotpSetup({
+          otpauthUri,
+          qrCodeDataUrl,
+          manualSecret: res.data.manualSecret,
+          accountLabel,
+          issuer,
+        });
+      } else {
+        setTotpSetup(null);
+      }
+      setTotpCode('');
+      setRecoveryCodeInput('');
+      setUseRecoveryMode(false);
+      setSuccessMsg(null);
+      setStep('TOTP');
     } catch (err) {
       if (err instanceof SecurityApiError && (err.status === 401 || err.status === 403) && /Restart login/i.test(err.message)) {
         setOtpChallengeId('');
@@ -551,6 +579,24 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       });
     } catch (err) {
       if (err instanceof SecurityApiError) {
+        const errData = err.data as {
+          code?: string;
+          approvalRequired?: boolean;
+          quotaExceeded?: boolean;
+          approvedDeviceCount?: number;
+          maxApprovedDevices?: number;
+          device?: PendingDeviceInfo;
+        } | undefined;
+        if (errData?.code === 'DEVICE_APPROVAL_REQUIRED' && errData.device) {
+          setPendingDevice({
+            ...errData.device,
+            quotaExceeded: errData.quotaExceeded,
+            approvedDeviceCount: errData.approvedDeviceCount,
+            maxApprovedDevices: errData.maxApprovedDevices,
+          });
+          setStep('DEVICE_PENDING');
+          return;
+        }
         setErrorMsg(err.message);
       } else {
         setErrorMsg(

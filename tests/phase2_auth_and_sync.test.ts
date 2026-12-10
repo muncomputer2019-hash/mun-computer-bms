@@ -840,7 +840,7 @@ test('Gate B Task 1-3: Cookie-backed reload restoration, CSRF enforcement, and s
   }
 });
 
-test('Gate B Task 4-5: Non-blocking PENDING_VERIFICATION device handling vs enforced REVOKED/SUSPICIOUS lock and preserved 3-layer login + TOTP status', async () => {
+test('Gate B Task 4-5: Blocked PENDING_VERIFICATION & REVOKED/SUSPICIOUS device handling and preserved 4-layer TOTP login + TOTP status', async () => {
   const store = new SecurityStore();
   const phase03Store = new Phase03Store();
   const erpStore = new ErpStore(store, phase03Store);
@@ -885,27 +885,22 @@ test('Gate B Task 4-5: Non-blocking PENDING_VERIFICATION device handling vs enfo
     const regDevice = phase08Store.registeredDevices.get(`MC2627110001:${deviceId}`)!;
     assert.ok(regDevice, 'Device record must exist under composite userId:deviceId key');
 
-    // 1. Legacy PENDING_VERIFICATION status MUST NOT block session-status, refresh, or protected routes
+    // 1. PENDING_VERIFICATION MUST block session-status and protected routes (unapproved device cannot reuse or hold sessions)
     regDevice.verificationStatus = 'PENDING_VERIFICATION';
     const pendingStatusRes = await fetch(`${baseUrl}/api/auth/session-status`, {
       headers: { Cookie: cookieHeader },
     });
     assert.equal(pendingStatusRes.status, 200);
     const pendingStatusBody = (await pendingStatusRes.json()) as any;
-    assert.equal(pendingStatusBody.data.authenticated, true);
+    assert.equal(pendingStatusBody.data.authenticated, false);
+    assert.equal(pendingStatusBody.data.reason, 'REVOKED_DEVICE');
 
     const pendingCustRes = await fetch(`${baseUrl}/api/erp/customers`, {
       headers: { Cookie: cookieHeader },
     });
-    assert.equal(pendingCustRes.status, 200);
+    assert.equal(pendingCustRes.status, 401);
 
-    // TOTP management status remains reachable post-login
-    const totpStatusRes = await fetch(`${baseUrl}/api/auth/totp/status`, {
-      headers: { Cookie: cookieHeader },
-    });
-    assert.equal(totpStatusRes.status, 200);
-
-    // 2. Re-touch auto-trusts PENDING_VERIFICATION without clobbering REVOKED
+    // 2. Re-touch NEVER auto-promotes PENDING_VERIFICATION -> TRUSTED without Master Admin approval
     phase08Store.registerOrTouchDevice({
       userId: 'MC2627110001',
       deviceId,
@@ -914,7 +909,19 @@ test('Gate B Task 4-5: Non-blocking PENDING_VERIFICATION device handling vs enfo
       osInfo: 'Windows',
       ipAddress: '127.0.0.1',
     });
-    assert.equal(regDevice.verificationStatus, 'TRUSTED');
+    assert.equal(regDevice.verificationStatus, 'PENDING_VERIFICATION');
+
+    // TOTP status remains reachable once device is restored to TRUSTED and fresh session established
+    regDevice.verificationStatus = 'TRUSTED';
+    const freshLogin = await performFourLayerLogin(baseUrl, store, 'MC2627110001', 'GateBDevice!2026', {
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/131.0',
+      deviceName: 'Device Policy PC',
+    });
+    const freshCookieHeader = `mun_session=${encodeURIComponent(freshLogin.cookies.mun_session)}; mun_csrf=${encodeURIComponent(freshLogin.cookies.mun_csrf)}`;
+    const totpStatusRes = await fetch(`${baseUrl}/api/auth/totp/status`, {
+      headers: { Cookie: freshCookieHeader },
+    });
+    assert.equal(totpStatusRes.status, 200);
 
     // 3. Explicit REVOKED lock remains strictly enforced on session-status, protected routes, and re-touch
     regDevice.verificationStatus = 'REVOKED';
@@ -929,7 +936,7 @@ test('Gate B Task 4-5: Non-blocking PENDING_VERIFICATION device handling vs enfo
     assert.equal(regDevice.verificationStatus, 'REVOKED');
 
     const revokedStatusRes = await fetch(`${baseUrl}/api/auth/session-status`, {
-      headers: { Cookie: cookieHeader },
+      headers: { Cookie: freshCookieHeader },
     });
     assert.equal(revokedStatusRes.status, 200);
     const revokedStatusBody = (await revokedStatusRes.json()) as any;
@@ -937,7 +944,7 @@ test('Gate B Task 4-5: Non-blocking PENDING_VERIFICATION device handling vs enfo
     assert.equal(revokedStatusBody.data.reason, 'REVOKED_DEVICE');
 
     const revokedCustRes = await fetch(`${baseUrl}/api/erp/customers`, {
-      headers: { Cookie: cookieHeader },
+      headers: { Cookie: freshCookieHeader },
     });
     assert.equal(revokedCustRes.status, 401);
   } finally {

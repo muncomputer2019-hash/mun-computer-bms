@@ -153,7 +153,7 @@ export async function performFourLayerLogin(
   const smsOtp = step1.body?.data?.sandboxOtpPreview;
   assert.ok(ch2Id && smsOtp, 'Expected ch2 challengeId and sandboxOtpPreview');
 
-  // Verify SMS OTP -> Direct Session & Login Success
+  // Layer 3: Verify SMS OTP -> Advances to Layer 4 TOTP
   const stepSms = await postJson(
     baseUrl,
     '/api/auth/verify-sms-otp',
@@ -168,12 +168,58 @@ export async function performFourLayerLogin(
     200,
     `SMS OTP verification failed for ${userId}: ${stepSms.body?.message}`
   );
-  assert.ok(stepSms.cookies.mun_session, 'Expected HttpOnly mun_session cookie');
-  assert.ok(stepSms.cookies.mun_csrf, 'Expected mun_csrf cookie');
+  assert.equal(
+    stepSms.body?.data?.nextStep,
+    'TOTP',
+    `Expected Layer 4 nextStep=TOTP for ${userId}, got ${JSON.stringify(stepSms.body?.data)}`
+  );
+  const ch3Id = stepSms.body?.data?.challengeId;
+  assert.ok(ch3Id, 'Expected ch3 challengeId for TOTP');
 
-  let finalCookies: Record<string, string> = { ...stepSms.cookies };
-  let finalVerifyData = stepSms.body.data;
-  let finalUser = stepSms.body.data.user;
+  // Layer 4: Verify Google Authenticator TOTP -> Issues Session Cookies
+  const storeSecrets = getStoreSecretMap(store);
+  const userRec = store.findUserByUserId(canonicalUserId);
+  if (stepSms.body?.data?.manualSecret) {
+    storeSecrets.set(canonicalUserId.toUpperCase(), String(stepSms.body.data.manualSecret));
+  }
+  let base32Secret = storeSecrets.get(canonicalUserId.toUpperCase()) || '';
+  if (!base32Secret && userRec?.totpSecretEncrypted) {
+    base32Secret = decryptTotpSecret(userRec.totpSecretEncrypted, canonicalUserId);
+    storeSecrets.set(canonicalUserId.toUpperCase(), base32Secret);
+  }
+  assert.ok(base32Secret, `Expected TOTP base32 secret for ${canonicalUserId}`);
+  if (userRec) {
+    userRec.lastTotpStepUsed = undefined;
+  }
+  const totpToken = new OTPAuth.TOTP({
+    issuer: String(stepSms.body?.data?.issuer || 'MUN COMPUTER'),
+    label: String(stepSms.body?.data?.accountLabel || userRec?.email || canonicalUserId),
+    algorithm: 'SHA1',
+    digits: 6,
+    period: 30,
+    secret: OTPAuth.Secret.fromBase32(base32Secret),
+  }).generate();
+
+  const stepTotp = await postJson(
+    baseUrl,
+    '/api/auth/verify-totp',
+    {
+      challengeId: ch3Id,
+      code: totpToken,
+    },
+    headers
+  );
+  assert.equal(
+    stepTotp.status,
+    200,
+    `TOTP verification failed for ${userId}: ${stepTotp.body?.message}`
+  );
+  assert.ok(stepTotp.cookies.mun_session, 'Expected HttpOnly mun_session cookie');
+  assert.ok(stepTotp.cookies.mun_csrf, 'Expected mun_csrf cookie');
+
+  let finalCookies: Record<string, string> = { ...stepTotp.cookies };
+  let finalVerifyData = stepTotp.body.data;
+  let finalUser = stepTotp.body.data.user;
   if (!options?.preserveMustChangePassword && finalUser?.mustChangePassword) {
     const rotatedPassword = `${effectivePassword}_Rotated#26`;
     const cookieHeader = Object.entries(finalCookies)
@@ -228,7 +274,7 @@ export async function performFourLayerLogin(
   return {
     cookies: finalCookies,
     user: finalUser,
-    session: stepSms.body.data.session,
+    session: stepTotp.body.data.session,
     loginData: step1.body.data,
     smsData: step1.body.data,
     totpData: stepSms.body.data,

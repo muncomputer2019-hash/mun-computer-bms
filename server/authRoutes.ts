@@ -1401,7 +1401,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       challenge.otpVerifiedAt = Date.now();
       challenge.otpHash = undefined; // Replay protection: burn OTP hash immediately
-      challenge.stage = 'SMS_OTP';
+      challenge.stage = 'TOTP';
       store.revokedTokenHashes.add(ch2UsedHash);
       store.authChallenges.delete(challenge.id);
       if (otpLog) {
@@ -1409,261 +1409,107 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         otpLog.verifiedAt = new Date().toISOString();
       }
 
-      // Atomic device tracking, global 3-device quota & Master Admin approval policy
-      const reqCookies = parseCookies(req.headers.cookie);
-      const rawDeviceCookie = reqCookies[DEVICE_BINDING_COOKIE];
-      const devMeta = resolveBoundDeviceMetadata(
-        req.headers['user-agent'],
-        req.headers['x-device-name'] as string | undefined,
-        rawDeviceCookie
-      );
-      const prevDevicesSnap = Array.from(phase08Store.registeredDevices.entries()).map(
-        ([k, d]) => [k, structuredClone(d)] as const
-      );
-      const prevAuditAlertsSnap = phase08Store.snapshotAuditAndAlerts();
-      const prevSecurityLogsSnap = structuredClone(store.securityLogs);
-      const clientIpForDevice = getClientIp(req);
-      const deviceInfoForLog = getDeviceInfo(req);
+      const requiresSetup = !user.totpEnabled;
+      let otpauthUri: string | undefined;
+      let qrCodeDataUrl: string | undefined;
+      let manualSecret: string | undefined;
+      let userSecretProvisioned = false;
 
-      const regOutcome = await withOperationLock('phase08_global_device_quota', async () => {
-        const txOutcome = await runGlobalDeviceQuotaTransaction({
-          label: `verify-sms-otp device quota (${devMeta.deviceId})`,
-          registeredDevicesMap: phase08Store.registeredDevices as unknown as Map<
-            string,
-            GlobalDeviceQuotaRecordLike
-          >,
-          mutate: () => {
-            phase08Store.restoreAuditAndAlerts(prevAuditAlertsSnap);
-            store.securityLogs.splice(
-              0,
-              store.securityLogs.length,
-              ...structuredClone(prevSecurityLogsSnap)
+      if (requiresSetup) {
+        // Reuse pending secret if already generated for this challenge, else generate fresh 160-bit Base32 secret
+        let base32Secret = '';
+        if (user.totpSecretEncrypted && !user.totpEnabled) {
+          try {
+            base32Secret = decryptTotpSecret(user.totpSecretEncrypted, user.userId);
+          } catch (decErr) {
+            console.warn(
+              `[Auth Step 3 TOTP Decrypt Warning] user=${user.userId}:`,
+              redactSensitiveErrorText(decErr)
             );
-            const result = phase08Store.registerOrTouchDevice({
-              userId: user.userId,
-              userRole: user.role,
-              deviceId: devMeta.deviceId,
-              deviceName: devMeta.deviceName,
-              browserInfo: devMeta.browserInfo,
-              osInfo: devMeta.osInfo,
-              ipAddress: clientIpForDevice,
-              trustIfFirst: true,
-            });
-            const blockedRevoked =
-              result.device.verificationStatus === 'REVOKED' ||
-              result.device.verificationStatus === 'SUSPICIOUS';
-            if (blockedRevoked) {
-              return { result, shouldPersist: false };
-            }
-            return {
-              result,
-              shouldPersist: true,
-              securityLogs: [],
-            };
-          },
-        });
-        const bundle = app.locals.storeBundle as StoreBundle | undefined;
-        if (
-          !txOutcome.usedFirestoreTx &&
-          bundle &&
-          isFirebaseAdminActive() &&
-          txOutcome.result.device.verificationStatus !== 'REVOKED' &&
-          txOutcome.result.device.verificationStatus !== 'SUSPICIOUS'
-        ) {
-          await assertRequiredAdminFirestoreWrite(
-            `verify-sms-otp device quota (${txOutcome.result.device.deviceId})`,
-            () => commitDomainToFirestore('phase08', bundle)
-          );
+            base32Secret = '';
+          }
         }
-        return txOutcome.result;
-      }).catch((err: unknown) => {
-        phase08Store.registeredDevices.clear();
-        prevDevicesSnap.forEach(([k, d]) => phase08Store.registeredDevices.set(k, structuredClone(d)));
-        phase08Store.restoreAuditAndAlerts(prevAuditAlertsSnap);
-        store.securityLogs.splice(
-          0,
-          store.securityLogs.length,
-          ...structuredClone(prevSecurityLogsSnap)
-        );
-        Object.assign(user, prevUserSnap);
-        Object.assign(challenge, prevChallengeSnap);
-        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-        apiError(
-          res,
-          err instanceof Error
-            ? err.message
-            : 'Unable to persist device registration state to Cloud Firestore.',
-          status
-        );
-        return null;
-      });
-      if (!regOutcome) return;
-      const { device } = regOutcome;
+        if (!base32Secret) {
+          base32Secret = new OTPAuth.Secret({ size: 20 }).base32;
+          user.totpSecretEncrypted = encryptTotpSecret(base32Secret);
+          user.totpEnabled = false;
+          userSecretProvisioned = true;
+        }
 
-      if (device.verificationStatus === 'REVOKED' || device.verificationStatus === 'SUSPICIOUS') {
-        phase08Store.registeredDevices.clear();
-        prevDevicesSnap.forEach(([k, d]) => phase08Store.registeredDevices.set(k, structuredClone(d)));
-        phase08Store.restoreAuditAndAlerts(prevAuditAlertsSnap);
-        store.securityLogs.splice(
-          0,
-          store.securityLogs.length,
-          ...structuredClone(prevSecurityLogsSnap)
-        );
-        Object.assign(user, prevUserSnap);
-        Object.assign(challenge, prevChallengeSnap);
-        return apiError(
-          res,
-          `Device ${device.deviceId} is marked ${device.verificationStatus}. Contact Master Admin to restore device access.`,
-          403
-        );
+        const totp = createTotpInstance(user, base32Secret);
+        otpauthUri = totp.toString();
+        try {
+          qrCodeDataUrl = await QRCode.toDataURL(otpauthUri, { width: 200, margin: 1 });
+        } catch (qrErr) {
+          console.warn('[Auth Step 3 QR Generation Warning]', qrErr);
+          qrCodeDataUrl = undefined;
+        }
+        manualSecret = base32Secret;
       }
 
-      const prevSessionsSnap = new Map(
-        Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
-      );
-      const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
-
-      // Enforce concurrent session limit cleanly (evict oldest session beyond limit)
-      const evictedSessions: ServerSession[] = [];
-      const activeUserSessions = Array.from(store.sessions.values())
-        .filter((s) => s.userId === user.userId && s.status === 'ACTIVE' && s.expiresAt > Date.now())
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-      while (activeUserSessions.length >= phase08Store.settings.maxConcurrentSessions) {
-        const oldest = activeUserSessions.shift();
-        if (oldest) {
-          oldest.status = 'REVOKED';
-          evictedSessions.push(oldest);
-        }
-      }
-
-      // Issue brand-new cryptographically secure Session ID + self-hydrating sealed token
-      const sessionId = generateToken(12);
-      const csrfToken = generateToken(24);
-      const ttl = challenge.rememberMe
-        ? Math.min(store.rememberMeTtlMs, MAX_REMEMBER_ME_MS)
-        : store.sessionTtlMs;
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-      const expiresAt = nowMs + ttl;
-      const reauthenticatedUntil = nowMs + 10 * 60_000;
-      const rawToken = sealChallengeToken('sess1' as never, {
+      const ch3Id = sealChallengeToken('ch3', {
         r: generateToken(6),
-        sid: sessionId,
-        u: user.userId,
-        role: user.role,
-        rm: Boolean(challenge.rememberMe),
-        di: device.deviceId,
-        ca: nowIso,
-        ea: expiresAt,
-        mea: expiresAt,
-        ra: reauthenticatedUntil,
-        mcp: Boolean(user.mustChangePassword || user.passwordMigrationRequired),
-        pca: user.passwordChangedAt,
-      }).replace(/^ch3\.|^ch2\.|^ch1\./, 'sess1.');
-
-      const session: ServerSession = {
-        id: sessionId,
-        tokenHash: sha256(rawToken),
-        userId: user.userId,
-        role: user.role,
-        ipAddress: getClientIp(req),
-        deviceInfo: getDeviceInfo(req),
-        deviceId: device.deviceId,
-        lastActiveAt: nowIso,
-        rememberMe: Boolean(challenge.rememberMe),
-        maxAllowedExpiresAt: expiresAt,
-        reauthenticatedUntil,
-        status: 'ACTIVE',
-        createdAt: nowIso,
-        expiresAt,
-      };
-
-      store.sessions.set(session.tokenHash, session);
-      store.otpStep1Cooldowns.delete(user.userId);
+        u: challenge.userId,
+        rm: challenge.rememberMe,
+        ua: challenge.userAgentHash,
+        c: challenge.createdAt,
+        e: challenge.expiresAt,
+        s: 'TOTP',
+        cv: challenge.captchaVerifiedAt || challenge.otpVerifiedAt,
+        ov: challenge.otpVerifiedAt,
+        ...(requiresSetup && user.totpSecretEncrypted ? { ts: user.totpSecretEncrypted } : {}),
+      });
+      const totpChallenge: AuthChallenge = { ...challenge, id: ch3Id };
+      store.authChallenges.set(ch3Id, totpChallenge);
 
       try {
-        await assertRequiredAdminFirestoreWrite(`verify-sms-otp session ${session.id}`, async () => {
+        await assertRequiredAdminFirestoreWrite(`verify-sms-otp ${ch3Id}`, async () => {
           await consumeAuthChallengeInFirebase(prevChallengeSnap.id);
           await Promise.all([
-            syncUserRecordToFirebase(user),
-            syncSessionRecordToFirebase(session),
-            ...evictedSessions.map((s) => syncSessionRecordToFirebase(s)),
+            syncAuthChallengeToFirebase(totpChallenge),
+            userSecretProvisioned ? syncUserRecordToFirebase(user) : Promise.resolve(),
           ]);
         });
       } catch (err) {
+        store.authChallenges.delete(ch3Id);
+        store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
+        if (!prevHadCh2Used) store.revokedTokenHashes.delete(ch2UsedHash);
         Object.assign(user, prevUserSnap);
-        store.sessions.clear();
-        prevSessionsSnap.forEach((s, k) => store.sessions.set(k, s));
-        if (prevCooldown !== undefined) store.otpStep1Cooldowns.set(user.userId, prevCooldown);
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         return apiError(
           res,
-          err instanceof Error ? err.message : 'Unable to persist authenticated session to Cloud Firestore.',
+          err instanceof Error ? err.message : 'Unable to persist OTP verification state to Cloud Firestore.',
           status
         );
       }
 
-      persistSecurityState?.();
-      setSessionCookies(res, rawToken, csrfToken, ttl);
-      appendDeviceBindingCookie(req, res, device.deviceId);
-
+      if (userSecretProvisioned) {
+        persistSecurityState?.();
+      }
       store.addSecurityLog({
         actorUserId: user.userId,
-        eventType: 'LOGIN_SUCCESS',
+        eventType: 'OTP_VERIFIED',
         result: 'SUCCESS',
-        ipAddress: session.ipAddress,
-        deviceInfo: session.deviceInfo,
-        summary: `3-Layer authenticated ${user.role} session started (${session.id}, SMS OTP) on ${device.deviceId}.`,
-      });
-      store.addSecurityLog({
-        actorUserId: user.userId,
-        eventType: 'SESSION_CREATED',
-        result: 'SUCCESS',
-        ipAddress: session.ipAddress,
-        deviceInfo: session.deviceInfo,
-        summary: `HTTP-only session ${session.id} created (Remember Me: ${session.rememberMe ? 'Yes' : 'No'}).`,
-      });
-      phase08Store.recordBeforeAfterAudit({
-        userId: user.userId,
-        userRole: user.role,
-        actionType: 'LOGIN_3LAYER_SESSION_STARTED',
-        module: 'authentication',
-        recordId: session.id,
-        beforeValues: null,
-        afterValues: {
-          sessionId: session.id,
-          deviceId: device.deviceId,
-          deviceStatus: device.verificationStatus,
-          authLayers: ['CREDENTIALS', 'CAPTCHA', 'FAST2SMS_SMS_OTP'],
-          rememberMe: session.rememberMe,
-        },
-        ipAddress: session.ipAddress,
-        deviceInfo: session.deviceInfo,
-        actionResult: 'SUCCESS',
+        ipAddress: getClientIp(req),
+        deviceInfo: getDeviceInfo(req),
+        summary: 'Step 3 Fast2SMS OTP verified; advancing to Step 4 Google Authenticator.',
       });
 
       return apiSuccess(
         res,
         {
-          user: store.sanitizePublicUser(user, true),
-          permissions: store.getEffectivePermissions(user),
-          csrfToken,
-          accessToken: rawToken,
-          passwordExpired: phase08Store.isPasswordExpired(user),
-          device: {
-            deviceId: device.deviceId,
-            deviceName: device.deviceName,
-            browserInfo: device.browserInfo,
-            osInfo: device.osInfo,
-            verificationStatus: device.verificationStatus,
-          },
-          session: {
-            id: session.id,
-            expiresAt: new Date(expiresAt).toISOString(),
-            rememberMe: Boolean(challenge.rememberMe),
-          },
+          challengeId: ch3Id,
+          nextStep: 'TOTP',
+          requiresSetup,
+          totpEnabled: Boolean(user.totpEnabled),
+          totpVerified: Boolean(user.totpEnabled),
+          accountLabel: user.email || user.userId,
+          issuer: 'MUN COMPUTER',
+          ...(requiresSetup ? { otpauthUri, qrCodeDataUrl, manualSecret } : {}),
         },
-        'Sign-in successful'
+        requiresSetup
+          ? 'Step 3 verified. Enroll Google Authenticator and enter the 6-digit code to finish sign-in.'
+          : 'Step 3 verified. Enter your 6-digit Google Authenticator code (or recovery code) to sign in.'
       );
     } catch (err) {
       respondWithAuthServerError(
@@ -1900,10 +1746,26 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             if (blockedRevoked) {
               return { result, shouldPersist: false };
             }
+            const secLogs =
+              result.device.verificationStatus === 'PENDING_VERIFICATION'
+                ? [
+                    store.addSecurityLog(
+                      {
+                        actorUserId: user.userId,
+                        eventType: 'UNAUTHORIZED_ACCESS',
+                        result: 'BLOCKED',
+                        ipAddress: clientIpForDevice,
+                        deviceInfo: deviceInfoForLog,
+                        summary: `Blocked login on unapproved device ${result.device.deviceId} (${result.approvedDeviceCount}/${result.maxApprovedDevices} global approved devices used).`,
+                      },
+                      { skipFirebaseSync: true }
+                    ),
+                  ]
+                : [];
             return {
               result,
               shouldPersist: true,
-              securityLogs: [],
+              securityLogs: secLogs,
             };
           },
         });
@@ -1943,7 +1805,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return null;
       });
       if (!regOutcome) return;
-      const { device, isNewDevice } = regOutcome;
+      const { device, isNewDevice, quotaExceeded, approvedDeviceCount, maxApprovedDevices } =
+        regOutcome;
 
       if (device.verificationStatus === 'REVOKED' || device.verificationStatus === 'SUSPICIOUS') {
         phase08Store.registeredDevices.clear();
@@ -1961,6 +1824,34 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           `Device ${device.deviceId} is marked ${device.verificationStatus}. Contact Master Admin to restore device access.`,
           403
         );
+      }
+
+      if (device.verificationStatus === 'PENDING_VERIFICATION') {
+        Object.assign(user, prevUserSnap);
+        Object.assign(challenge, prevChallengeSnap);
+        persistSecurityState?.();
+        appendDeviceBindingCookie(req, res, device.deviceId);
+        return res.status(403).json({
+          success: false,
+          message: quotaExceeded
+            ? `Global approved device limit (${approvedDeviceCount}/${maxApprovedDevices}) reached. Master Admin approval is required before signing in from this device.`
+            : `Unrecognized device ${device.deviceName} (${device.deviceId}) requires Master Admin approval before signing in.`,
+          data: {
+            code: 'DEVICE_APPROVAL_REQUIRED',
+            approvalRequired: true,
+            quotaExceeded,
+            approvedDeviceCount,
+            maxApprovedDevices,
+            device: {
+              deviceId: device.deviceId,
+              deviceName: device.deviceName,
+              browserInfo: device.browserInfo,
+              osInfo: device.osInfo,
+              verificationStatus: device.verificationStatus,
+            },
+          },
+          meta: { timestamp: new Date().toISOString() },
+        });
       }
 
       const prevSessionsSnap = new Map(
@@ -2943,16 +2834,18 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       return apiError(res, 'Valid 6-digit Google Authenticator code is required.', 422);
     }
 
-    let base32Secret = String(secret || '').trim().toUpperCase().replace(/\s+/g, '');
-    if (!base32Secret && actor.totpSecretEncrypted) {
-      try {
-        base32Secret = decryptTotpSecret(actor.totpSecretEncrypted, actor.userId);
-      } catch {
-        base32Secret = '';
-      }
-    }
-    if (!base32Secret) {
+    if (!actor.totpSecretEncrypted) {
       return apiError(res, 'No pending TOTP setup key found. Request /api/auth/totp/setup first.', 400);
+    }
+    let base32Secret = '';
+    try {
+      base32Secret = decryptTotpSecret(actor.totpSecretEncrypted, actor.userId);
+    } catch {
+      return apiError(res, 'Unable to decrypt pending authenticator setup key.', 500);
+    }
+    const providedSecret = String(secret || '').trim().toUpperCase().replace(/\s+/g, '');
+    if (providedSecret && providedSecret !== base32Secret) {
+      return apiError(res, 'Provided authenticator secret does not match pending server setup key.', 403);
     }
 
     const prevActorSnap = structuredClone(actor);
@@ -3116,7 +3009,16 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         { totpCode: ['Current 6-digit Google Authenticator code is required.'] }
       );
     }
-    const secret = decryptTotpSecret(actor.totpSecretEncrypted, actor.userId);
+    let secret = '';
+    try {
+      secret = decryptTotpSecret(actor.totpSecretEncrypted, actor.userId);
+    } catch (decErr) {
+      console.error(
+        `[Auth Recovery Regenerate Decrypt Error] user=${actor.userId}:`,
+        redactSensitiveErrorText(decErr)
+      );
+      return apiError(res, 'Unable to decrypt authenticator secret.', 500);
+    }
     const totp = createTotpInstance(actor, secret);
     const totpDelta = /^\d{6}$/.test(cleanTotp)
       ? totp.validate({ token: cleanTotp, window: 1 })
@@ -3483,11 +3385,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       const localDeviceRec = session.deviceId
         ? phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`)
         : undefined;
-      if (
-        localDeviceRec &&
-        (localDeviceRec.verificationStatus === 'REVOKED' ||
-          localDeviceRec.verificationStatus === 'SUSPICIOUS')
-      ) {
+      if (localDeviceRec && localDeviceRec.verificationStatus !== 'TRUSTED') {
         session.status = 'REVOKED';
         store.revokedTokenHashes.add(session.tokenHash);
         store.revokedTokenHashes.add(sha256(rawToken));
@@ -3662,11 +3560,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       if (session.deviceId) {
         const devRec = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
-        if (
-          devRec &&
-          (devRec.verificationStatus === 'REVOKED' ||
-            devRec.verificationStatus === 'SUSPICIOUS')
-        ) {
+        if (devRec && devRec.verificationStatus !== 'TRUSTED') {
           session.status = 'REVOKED';
           store.revokedTokenHashes.add(session.tokenHash);
           store.revokedTokenHashes.add(sha256(rawToken));

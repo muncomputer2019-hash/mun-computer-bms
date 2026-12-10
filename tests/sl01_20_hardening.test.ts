@@ -151,7 +151,8 @@ test('SL-04/05/06/11/12/13: Constant-time unknown user login, single-use challen
       otp,
     });
     assert.equal(step3.status, 200);
-    assert.ok(step3.cookies.mun_session, 'Expected HttpOnly mun_session cookie on verify-sms-otp');
+    assert.equal(step3.json.data.nextStep, 'TOTP');
+    assert.ok(step3.json.data.challengeId, 'Expected ch3 challengeId for TOTP');
 
     // Replaying ch2 must fail
     const replayCh2 = await reqApi(baseUrl, 'POST', '/api/auth/verify-sms-otp', {
@@ -297,7 +298,7 @@ test('SL-16/17/18: Global 3 approved devices limit across Admin/Manager/Staff, 4
     assert.equal(quotaRes.json.data.maxApprovedDevices, 3);
     assert.equal(quotaRes.json.data.approvedDeviceCount, 3);
 
-    // 4th device: Staff attempts login from unrecognized 4th device -> successfully trusted and signed in per approved login flow
+    // 4th device: Staff attempts login from unrecognized 4th device -> blocked with 403 DEVICE_APPROVAL_REQUIRED
     const staff2 = await createTestUser(baseUrl, admin.cookies, { role: 'STAFF' });
     const d4Hdrs = {
       'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0) Safari/604.1',
@@ -310,13 +311,25 @@ test('SL-16/17/18: Global 3 approved devices limit across Admin/Manager/Staff, 4
     assert.equal(d4CapRes.status, 200);
     const d4Sms = await reqApi(baseUrl, 'POST', '/api/auth/verify-sms-otp', { challengeId: d4CapRes.json.data.challengeId, otp: d4CapRes.json.data.sandboxOtpPreview }, {}, d4Hdrs);
     assert.equal(d4Sms.status, 200);
-    assert.ok(d4Sms.cookies.mun_session, 'Expected session cookie on 4th device login');
-    assert.equal(d4Sms.json.data.device.verificationStatus, 'TRUSTED');
-    const dev4Id = d4Sms.json.data.device.deviceId;
+    assert.equal(d4Sms.json.data.nextStep, 'TOTP');
+    const d4Secret = String(d4Sms.json.data.manualSecret || '');
+    const d4TotpCode = new OTPAuth.TOTP({
+      issuer: 'MUN COMPUTER',
+      label: String(d4Sms.json.data.accountLabel || staff2.userId),
+      algorithm: 'SHA1',
+      digits: 6,
+      period: 30,
+      secret: OTPAuth.Secret.fromBase32(d4Secret),
+    }).generate();
+    const d4Totp = await reqApi(baseUrl, 'POST', '/api/auth/verify-totp', { challengeId: d4Sms.json.data.challengeId, code: d4TotpCode }, {}, d4Hdrs);
+    assert.equal(d4Totp.status, 403);
+    assert.equal(d4Totp.json.data.code, 'DEVICE_APPROVAL_REQUIRED');
+    assert.equal(d4Totp.json.data.quotaExceeded, true);
+    assert.equal(d4Totp.json.data.device.verificationStatus, 'PENDING_VERIFICATION');
 
     const quotaAfter4 = await reqApi(baseUrl, 'GET', '/api/v1/security/devices/quota', undefined, admin.cookies);
     assert.equal(quotaAfter4.status, 200);
-    assert.equal(quotaAfter4.json.data.approvedDeviceCount, 4);
+    assert.equal(quotaAfter4.json.data.approvedDeviceCount, 3);
   } finally {
     await new Promise<void>((resolve) => h.server.close(() => resolve()));
     fs.rmSync(h.tmpRoot, { recursive: true, force: true });

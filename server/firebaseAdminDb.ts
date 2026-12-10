@@ -2520,7 +2520,7 @@ export async function verifyActiveSessionInFirebase(
   ]);
   if (deviceSnap && deviceSnap.exists) {
     const dev = deviceSnap.data() as { verificationStatus?: string; deviceId?: string };
-    if (dev.verificationStatus === 'REVOKED' || dev.verificationStatus === 'SUSPICIOUS') {
+    if (dev.verificationStatus && dev.verificationStatus !== 'TRUSTED') {
       return {
         checked: true,
         valid: false,
