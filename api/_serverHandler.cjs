@@ -89955,6 +89955,8 @@ function createApp(store = new SecurityStore(), options = {}) {
     if (reqHost) expectedHosts.add(reqHost);
     const extraOrigins = (process.env.ALLOWED_ORIGINS || "").split(",").map((s2) => s2.trim()).filter(Boolean);
     for (const rawUrl of [
+      process.env.APP_URL,
+      process.env.SHARED_APP_URL,
       process.env.FRONTEND_URL,
       process.env.STAGING_URL,
       process.env.VERCEL_URL,

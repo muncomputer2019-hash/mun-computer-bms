@@ -170,8 +170,19 @@ test('Regression: TOTP secret injection blocked on /totp/confirm-setup and RBAC/
 
     // 2. Seed service + appointment assigned to Staff Alpha
     const activeSvc = erp.services.find((s) => s.status === 'Active' && s.availability === 'Available')!;
-    const slotsRes = await apiReq(baseUrl, 'GET', '/api/appointments/slots', undefined, admin.cookies);
-    const firstAvail = (slotsRes.json?.data?.slots || []).find((s: any) => s.status === 'AVAILABLE');
+    let slotsRes = await apiReq(baseUrl, 'GET', '/api/appointments/slots', undefined, admin.cookies);
+    let firstAvail = (slotsRes.json?.data?.slots || []).find((s: any) => s.status === 'AVAILABLE');
+    if (!firstAvail && slotsRes.json?.data?.nextAvailableWorkingDate) {
+      const nextDate = String(slotsRes.json.data.nextAvailableWorkingDate);
+      slotsRes = await apiReq(
+        baseUrl,
+        'GET',
+        `/api/appointments/slots?date=${encodeURIComponent(nextDate)}`,
+        undefined,
+        admin.cookies
+      );
+      firstAvail = (slotsRes.json?.data?.slots || []).find((s: any) => s.status === 'AVAILABLE');
+    }
     const targetDate = slotsRes.json?.data?.date || new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
     const slotStart = firstAvail?.slotStartTime || '10:30';
 
