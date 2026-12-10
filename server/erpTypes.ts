@@ -586,16 +586,21 @@ export interface ErpExpenseRecord {
 
 export interface ErpNotificationDispatch {
   id: number;
+  notificationId?: string;
   applicationNo?: string;
   customerId: string;
   channel: 'DASHBOARD' | 'SMS' | 'EMAIL_SMTP' | 'WHATSAPP';
   eventKey: string;
   recipient: string;
+  recipientUid?: string;
+  recipientUserId?: string;
   messagePreview: string;
   consentChecked: boolean;
   consentGranted: boolean;
   status: 'Delivered (Internal)' | 'Pending Provider' | 'Not Configured' | 'Skipped (No Consent)' | 'Failed';
   statusReason: string;
+  isRead?: boolean;
+  readAt?: string | null;
   createdBy: string;
   createdAt: string;
 }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ApplicationRecord,
   CustomerRecord,
@@ -25,13 +25,11 @@ import {
 } from './services/firebase';
 import {
   ensureFirestoreUniqueCustomerAllocation,
-  getMaxFirestoreCustomerSequence,
   saveNewCustomerToFirestore,
   subscribeCustomersFromFirestore,
 } from './services/customerFirestore';
 import {
   clearCustomerLocalCache,
-  getMaxCachedCustomerSequence,
   reconcileTombstonesFromServer,
   setCustomerCacheSession,
   upsertCachedCustomer,
@@ -71,6 +69,7 @@ import {
   wasSessionRefreshedRecently,
 } from './services/securityApi';
 import {
+  changeUserPasswordInFirestore,
   revokeActiveFirestoreSession,
   subscribeCurrentUserFromFirestore,
 } from './services/usersFirestore';
@@ -98,65 +97,204 @@ import {
   LogOut,
   ShieldAlert,
 } from 'lucide-react';
-import { DashboardLayout } from './layouts/DashboardLayout';
-import { DashboardPage } from './pages/DashboardPage';
-import { NotificationsPage } from './pages/DirectoryPages';
-import { CustomersCrmPage } from './pages/erp/CustomersCrmPage';
-import { ServicesCatalogPage } from './pages/erp/ServicesCatalogPage';
-import { CustomerFeedbackPage } from './pages/CustomerFeedbackPage';
-import { ApplicationsWorkspacePage } from './pages/erp/ApplicationsWorkspacePage';
-import { BillsReceiptsPage } from './pages/erp/BillsReceiptsPage';
-import { FinancialLedgerPage } from './pages/erp/FinancialLedgerPage';
-import { PayrollEmployeesPage } from './pages/erp/PayrollEmployeesPage';
-import { ProductsInventoryPage } from './pages/erp/ProductsInventoryPage';
-import { FinanceEngineHubPage } from './pages/finance/FinanceEngineHubPage';
-import { ChartOfAccountsPage } from './pages/finance/ChartOfAccountsPage';
-import { BankingAndCspPage } from './pages/finance/BankingAndCspPage';
-import { ReportsDashboardPage } from './pages/reports/ReportsDashboardPage';
-import { AllReportsCenterPage } from './pages/reports/AllReportsCenterPage';
-import { BusinessAnalyticsPage } from './pages/reports/BusinessAnalyticsPage';
-import { CustomReportBuilderPage } from './pages/reports/CustomReportBuilderPage';
-import { ScheduledReportsPage } from './pages/reports/ScheduledReportsPage';
-import { ReportArchiveAuditPage } from './pages/reports/ReportArchiveAuditPage';
-import { ModulePlaceholderPage } from './pages/ModulePlaceholderPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { MasterSettingsHub } from './pages/master-settings/MasterSettingsHub';
 import { LoginPage } from './pages/LoginPage';
-import { CustomerVerificationPage } from './pages/CustomerVerificationPage';
-import { PublicAppointmentBookingPage } from './pages/PublicAppointmentBookingPage';
-import { AppointmentsWorkspacePage } from './pages/erp/AppointmentsWorkspacePage';
-import {
-  AddUserPage,
-  UserProfilePage,
-  UsersPage,
-} from './pages/UserManagementPages';
-import { PermissionsPage, RolesPage } from './pages/AccessControlPages';
-import { ApprovalsManagementPage } from './pages/ApprovalsPages';
-import { SecurityLogsPage, SessionsPage } from './pages/SecurityAuditPages';
-import { SecurityDashboardPage } from './pages/security/SecurityDashboardPage';
-import { DeviceMonitoringPage } from './pages/security/DeviceMonitoringPage';
-import { BackupRecoveryPage } from './pages/security/BackupRecoveryPage';
-import { DataRecoveryPage } from './pages/security/DataRecoveryPage';
-import { QaDashboardPage } from './pages/qa/QaDashboardPage';
-import { TestExecutionWorkbenchPage } from './pages/qa/TestExecutionWorkbenchPage';
-import { BugAndRegressionPage } from './pages/qa/BugAndRegressionPage';
-import { ReleaseUatPage } from './pages/qa/ReleaseUatPage';
-import { CscServicesAndRatesPage } from './pages/csc/CscServicesAndRatesPage';
-import { PvcPrintingPage } from './pages/csc/PvcPrintingPage';
-import { CscOrdersPage } from './pages/csc/CscOrdersPage';
-import { GrievanceRtiPage } from './pages/csc/GrievanceRtiPage';
-import { OfficialSchemesHubPage } from './pages/csc/OfficialSchemesHubPage';
-import { OperatorControlPage } from './pages/csc/OperatorControlPage';
-import { AnnapurnaYojanaPage } from './pages/csc/AnnapurnaYojanaPage';
-import { CustomerPortalPage } from './pages/csc/CustomerPortalPage';
-import {
-  QuickCreateModal,
-  QuickCreateMode,
-} from './components/QuickCreateModal';
-import { ApplicationDetailModal } from './components/ApplicationDetailModal';
+import type { QuickCreateMode } from './components/QuickCreateModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ToastContainer } from './components/ToastContainer';
 import { Button } from './components/Button';
+
+const DashboardLayout = lazy(() =>
+  import('./layouts/DashboardLayout').then((m) => ({ default: m.DashboardLayout }))
+);
+const QuickCreateModal = lazy(() =>
+  import('./components/QuickCreateModal').then((m) => ({ default: m.QuickCreateModal }))
+);
+const ApplicationDetailModal = lazy(() =>
+  import('./components/ApplicationDetailModal').then((m) => ({
+    default: m.ApplicationDetailModal,
+  }))
+);
+
+const DashboardPage = lazy(() =>
+  import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage }))
+);
+const NotificationsPage = lazy(() =>
+  import('./pages/DirectoryPages').then((m) => ({ default: m.NotificationsPage }))
+);
+const CustomersCrmPage = lazy(() =>
+  import('./pages/erp/CustomersCrmPage').then((m) => ({ default: m.CustomersCrmPage }))
+);
+const ServicesCatalogPage = lazy(() =>
+  import('./pages/erp/ServicesCatalogPage').then((m) => ({ default: m.ServicesCatalogPage }))
+);
+const CustomerFeedbackPage = lazy(() =>
+  import('./pages/CustomerFeedbackPage').then((m) => ({ default: m.CustomerFeedbackPage }))
+);
+const ApplicationsWorkspacePage = lazy(() =>
+  import('./pages/erp/ApplicationsWorkspacePage').then((m) => ({
+    default: m.ApplicationsWorkspacePage,
+  }))
+);
+const BillsReceiptsPage = lazy(() =>
+  import('./pages/erp/BillsReceiptsPage').then((m) => ({ default: m.BillsReceiptsPage }))
+);
+const FinancialLedgerPage = lazy(() =>
+  import('./pages/erp/FinancialLedgerPage').then((m) => ({ default: m.FinancialLedgerPage }))
+);
+const PayrollEmployeesPage = lazy(() =>
+  import('./pages/erp/PayrollEmployeesPage').then((m) => ({ default: m.PayrollEmployeesPage }))
+);
+const ProductsInventoryPage = lazy(() =>
+  import('./pages/erp/ProductsInventoryPage').then((m) => ({ default: m.ProductsInventoryPage }))
+);
+const FinanceEngineHubPage = lazy(() =>
+  import('./pages/finance/FinanceEngineHubPage').then((m) => ({ default: m.FinanceEngineHubPage }))
+);
+const ChartOfAccountsPage = lazy(() =>
+  import('./pages/finance/ChartOfAccountsPage').then((m) => ({ default: m.ChartOfAccountsPage }))
+);
+const BankingAndCspPage = lazy(() =>
+  import('./pages/finance/BankingAndCspPage').then((m) => ({ default: m.BankingAndCspPage }))
+);
+const ReportsDashboardPage = lazy(() =>
+  import('./pages/reports/ReportsDashboardPage').then((m) => ({ default: m.ReportsDashboardPage }))
+);
+const AllReportsCenterPage = lazy(() =>
+  import('./pages/reports/AllReportsCenterPage').then((m) => ({ default: m.AllReportsCenterPage }))
+);
+const BusinessAnalyticsPage = lazy(() =>
+  import('./pages/reports/BusinessAnalyticsPage').then((m) => ({
+    default: m.BusinessAnalyticsPage,
+  }))
+);
+const CustomReportBuilderPage = lazy(() =>
+  import('./pages/reports/CustomReportBuilderPage').then((m) => ({
+    default: m.CustomReportBuilderPage,
+  }))
+);
+const ScheduledReportsPage = lazy(() =>
+  import('./pages/reports/ScheduledReportsPage').then((m) => ({ default: m.ScheduledReportsPage }))
+);
+const ReportArchiveAuditPage = lazy(() =>
+  import('./pages/reports/ReportArchiveAuditPage').then((m) => ({
+    default: m.ReportArchiveAuditPage,
+  }))
+);
+const ModulePlaceholderPage = lazy(() =>
+  import('./pages/ModulePlaceholderPage').then((m) => ({ default: m.ModulePlaceholderPage }))
+);
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+);
+const MasterSettingsHub = lazy(() =>
+  import('./pages/master-settings/MasterSettingsHub').then((m) => ({
+    default: m.MasterSettingsHub,
+  }))
+);
+const CustomerVerificationPage = lazy(() =>
+  import('./pages/CustomerVerificationPage').then((m) => ({
+    default: m.CustomerVerificationPage,
+  }))
+);
+const PublicAppointmentBookingPage = lazy(() =>
+  import('./pages/PublicAppointmentBookingPage').then((m) => ({
+    default: m.PublicAppointmentBookingPage,
+  }))
+);
+const AppointmentsWorkspacePage = lazy(() =>
+  import('./pages/erp/AppointmentsWorkspacePage').then((m) => ({
+    default: m.AppointmentsWorkspacePage,
+  }))
+);
+const UsersPage = lazy(() =>
+  import('./pages/UserManagementPages').then((m) => ({ default: m.UsersPage }))
+);
+const AddUserPage = lazy(() =>
+  import('./pages/UserManagementPages').then((m) => ({ default: m.AddUserPage }))
+);
+const UserProfilePage = lazy(() =>
+  import('./pages/UserManagementPages').then((m) => ({ default: m.UserProfilePage }))
+);
+const RolesPage = lazy(() =>
+  import('./pages/AccessControlPages').then((m) => ({ default: m.RolesPage }))
+);
+const PermissionsPage = lazy(() =>
+  import('./pages/AccessControlPages').then((m) => ({ default: m.PermissionsPage }))
+);
+const ApprovalsManagementPage = lazy(() =>
+  import('./pages/ApprovalsPages').then((m) => ({ default: m.ApprovalsManagementPage }))
+);
+const SecurityLogsPage = lazy(() =>
+  import('./pages/SecurityAuditPages').then((m) => ({ default: m.SecurityLogsPage }))
+);
+const SessionsPage = lazy(() =>
+  import('./pages/SecurityAuditPages').then((m) => ({ default: m.SessionsPage }))
+);
+const SecurityDashboardPage = lazy(() =>
+  import('./pages/security/SecurityDashboardPage').then((m) => ({
+    default: m.SecurityDashboardPage,
+  }))
+);
+const DeviceMonitoringPage = lazy(() =>
+  import('./pages/security/DeviceMonitoringPage').then((m) => ({
+    default: m.DeviceMonitoringPage,
+  }))
+);
+const BackupRecoveryPage = lazy(() =>
+  import('./pages/security/BackupRecoveryPage').then((m) => ({ default: m.BackupRecoveryPage }))
+);
+const DataRecoveryPage = lazy(() =>
+  import('./pages/security/DataRecoveryPage').then((m) => ({ default: m.DataRecoveryPage }))
+);
+const QaDashboardPage = lazy(() =>
+  import('./pages/qa/QaDashboardPage').then((m) => ({ default: m.QaDashboardPage }))
+);
+const TestExecutionWorkbenchPage = lazy(() =>
+  import('./pages/qa/TestExecutionWorkbenchPage').then((m) => ({
+    default: m.TestExecutionWorkbenchPage,
+  }))
+);
+const BugAndRegressionPage = lazy(() =>
+  import('./pages/qa/BugAndRegressionPage').then((m) => ({ default: m.BugAndRegressionPage }))
+);
+const ReleaseUatPage = lazy(() =>
+  import('./pages/qa/ReleaseUatPage').then((m) => ({ default: m.ReleaseUatPage }))
+);
+const CscServicesAndRatesPage = lazy(() =>
+  import('./pages/csc/CscServicesAndRatesPage').then((m) => ({
+    default: m.CscServicesAndRatesPage,
+  }))
+);
+const PvcPrintingPage = lazy(() =>
+  import('./pages/csc/PvcPrintingPage').then((m) => ({ default: m.PvcPrintingPage }))
+);
+const CscOrdersPage = lazy(() =>
+  import('./pages/csc/CscOrdersPage').then((m) => ({ default: m.CscOrdersPage }))
+);
+const GrievanceRtiPage = lazy(() =>
+  import('./pages/csc/GrievanceRtiPage').then((m) => ({ default: m.GrievanceRtiPage }))
+);
+const OfficialSchemesHubPage = lazy(() =>
+  import('./pages/csc/OfficialSchemesHubPage').then((m) => ({
+    default: m.OfficialSchemesHubPage,
+  }))
+);
+const OperatorControlPage = lazy(() =>
+  import('./pages/csc/OperatorControlPage').then((m) => ({ default: m.OperatorControlPage }))
+);
+const AnnapurnaYojanaPage = lazy(() =>
+  import('./pages/csc/AnnapurnaYojanaPage').then((m) => ({ default: m.AnnapurnaYojanaPage }))
+);
+const CustomerPortalPage = lazy(() =>
+  import('./pages/csc/CustomerPortalPage').then((m) => ({ default: m.CustomerPortalPage }))
+);
+
+const PageLoadingFallback: React.FC = () => (
+  <div className="p-6 space-y-4 animate-pulse">
+    <div className="h-7 w-48 rounded bg-neutral-200 dark:bg-neutral-800" />
+    <div className="h-44 w-full rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900/50" />
+  </div>
+);
 
 function parseVerifyCustomerIdFromLocation(): string | null {
   if (typeof window === 'undefined') return null;
@@ -615,8 +753,11 @@ export function MunComputerApp() {
     }
 
     const silentRefreshTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       if (!active || wasSessionRefreshedRecently(8 * 60 * 1000)) return;
-      void attemptServerSessionRefresh().catch(() => {});
+      void attemptServerSessionRefresh().catch((refreshErr) => {
+        console.warn('[Auth] Silent session refresh warning:', refreshErr);
+      });
     }, 10 * 60 * 1000);
 
     return () => {
@@ -878,7 +1019,19 @@ export function MunComputerApp() {
           erpApi.listServiceSubcategories(),
           erpApi.listServices(),
         ]);
-        if (cancelled || cRes.data.length === 0 || sRes.data.length === 0) return;
+        if (cancelled) return;
+        const needsCatalogSync =
+          cRes.data.length === 0 ||
+          sRes.data.length === 0 ||
+          !cRes.data.some((c) => c.code === 'CAT-22');
+        if (!needsCatalogSync) {
+          try {
+            if (typeof window !== 'undefined') window.sessionStorage.setItem(syncKey, 'done');
+          } catch {
+            // Ignore storage access restriction
+          }
+          return;
+        }
         const fsRes = await syncMissingCatalogToFirestore({
           categories: cRes.data,
           subcategories: subRes.data,
@@ -901,10 +1054,12 @@ export function MunComputerApp() {
             actorUserId: currentUser.userId,
             eventType: 'SERVICE_CATALOG_SYNCED',
             summary: `Auto-synced Agriculture & Farmer Services to Firestore (+${fsRes.createdCategories} categories, +${fsRes.createdSubcategories} subcategories, +${fsRes.createdServices} services, ${fsRes.rehomedServices} re-homed).`,
-          }).catch(() => {});
+          }).catch((auditErr) => {
+            console.warn('[CatalogSync] Service audit log warning:', auditErr);
+          });
         }
-      } catch {
-        // Non-blocking background additive sync
+      } catch (err) {
+        console.warn('[CatalogSync] Background startup catalog check warning:', err);
       }
     })();
 
@@ -942,7 +1097,6 @@ export function MunComputerApp() {
       status: currentUser.status,
       uid: activeSessionUid,
     };
-    const syncedSignaturesRef = { lastSig: '' };
     const unsubCust = subscribeCustomersFromFirestore(
       (fsCustomers) => {
         fsSyncLoadedRef.current.customers = true;
@@ -966,27 +1120,6 @@ export function MunComputerApp() {
             createdAt: c.createdAt.slice(0, 10),
           }))
         );
-
-        const nextSig = activeList
-          .map((c) => `${c.customerId}:${c.updatedAt || c.createdAt}:${c.verificationStatus}:${c.status}`)
-          .join('|');
-        if (activeList.length > 0 && nextSig !== syncedSignaturesRef.lastSig) {
-          syncedSignaturesRef.lastSig = nextSig;
-          const canUntombstone =
-            currentUser.role === 'ADMIN' || currentUser.role === 'MANAGER';
-          void (async () => {
-            for (let i = 0; i < activeList.length; i += 200) {
-              const batch = activeList.slice(i, i + 200).map((c) => ({
-                ...c,
-                ...(canUntombstone && isVerifiedCustomerRecord(c)
-                  ? { allowUntombstone: true }
-                  : {}),
-              }));
-              await erpApi.syncCustomers(batch).catch(() => {});
-            }
-            window.dispatchEvent(new CustomEvent('mun:customers-changed'));
-          })();
-        }
       },
       handleSubscriptionError('Customers'),
       accessOpts
@@ -1305,7 +1438,9 @@ export function MunComputerApp() {
             // Keep UI theme responsive even if global persistence request fails
           }
         }
-        void saveUserUiPrefsToFirestore({ appearanceTheme: nextTheme }).catch(() => {});
+        void saveUserUiPrefsToFirestore({ appearanceTheme: nextTheme }).catch((prefErr) => {
+          console.warn('[UI Prefs] Theme persistence warning:', prefErr);
+        });
       }
     },
     [currentUser]
@@ -1321,11 +1456,13 @@ export function MunComputerApp() {
             method: 'PUT',
             body: JSON.stringify({ language: nextLang }),
           });
-        } catch {
-          // Keep selected UI language active
+        } catch (langErr) {
+          console.warn('[UI Prefs] Language persistence warning:', langErr);
         }
         if (activeSessionUid) {
-          void saveUserUiPrefsToFirestore({ userLanguage: nextLang }).catch(() => {});
+          void saveUserUiPrefsToFirestore({ userLanguage: nextLang }).catch((prefErr) => {
+            console.warn('[UI Prefs] Language Firestore sync warning:', prefErr);
+          });
         }
       }
     },
@@ -1415,15 +1552,10 @@ export function MunComputerApp() {
     try {
       await waitForFirebaseAuthReady();
 
-      const maxFsSeq = Math.max(
-        await getMaxFirestoreCustomerSequence(),
-        getMaxCachedCustomerSequence()
-      );
       const reserved = await erpApi.reserveCustomerId({
         fullName: payload.fullName,
         mobile: payload.phone,
         village: 'Mamudpur',
-        minSequence: maxFsSeq,
       });
       const allocated = await ensureFirestoreUniqueCustomerAllocation({
         candidateId: reserved.data.customerId,
@@ -1475,7 +1607,9 @@ export function MunComputerApp() {
       );
     } catch (err) {
       if (createdApiCustomerId) {
-        await erpApi.deleteCustomer(createdApiCustomerId).catch(() => {});
+        await erpApi.deleteCustomer(createdApiCustomerId).catch((rollbackErr) => {
+          console.warn('[CustomerCreate] Rollback delete warning:', rollbackErr);
+        });
       }
       const msg = extractFriendlyErrorMessage(err, 'Unable to save customer record.');
       showToast('error', 'Save Failed', msg);
@@ -2074,16 +2208,18 @@ export function MunComputerApp() {
     return (
       <ErrorBoundary>
         <LanguageProvider language={language} onChangeLanguage={handleChangeLanguage}>
-          <CustomerVerificationPage
-            customerId={publicVerifyCustomerId}
-            isAuthenticatedSession={Boolean(currentUser)}
-            onExit={() => {
-              if (typeof window !== 'undefined') {
-                window.history.replaceState({}, '', '/');
-              }
-              setPublicVerifyCustomerId(null);
-            }}
-          />
+          <Suspense fallback={<PageLoadingFallback />}>
+            <CustomerVerificationPage
+              customerId={publicVerifyCustomerId}
+              isAuthenticatedSession={Boolean(currentUser)}
+              onExit={() => {
+                if (typeof window !== 'undefined') {
+                  window.history.replaceState({}, '', '/');
+                }
+                setPublicVerifyCustomerId(null);
+              }}
+            />
+          </Suspense>
           <ToastContainer toasts={toasts} onDismiss={dismissToast} />
         </LanguageProvider>
       </ErrorBoundary>
@@ -2094,17 +2230,19 @@ export function MunComputerApp() {
     return (
       <ErrorBoundary>
         <LanguageProvider language={language} onChangeLanguage={handleChangeLanguage}>
-          <PublicAppointmentBookingPage
-            initialMode={publicAppointmentRoute.mode}
-            initialTrackAppointmentId={publicAppointmentRoute.appointmentId}
-            initialTrackToken={publicAppointmentRoute.token}
-            onExitToPortal={() => {
-              if (typeof window !== 'undefined') {
-                window.history.replaceState({}, '', '/');
-              }
-              setPublicAppointmentRoute(null);
-            }}
-          />
+          <Suspense fallback={<PageLoadingFallback />}>
+            <PublicAppointmentBookingPage
+              initialMode={publicAppointmentRoute.mode}
+              initialTrackAppointmentId={publicAppointmentRoute.appointmentId}
+              initialTrackToken={publicAppointmentRoute.token}
+              onExitToPortal={() => {
+                if (typeof window !== 'undefined') {
+                  window.history.replaceState({}, '', '/');
+                }
+                setPublicAppointmentRoute(null);
+              }}
+            />
+          </Suspense>
           <ToastContainer toasts={toasts} onDismiss={dismissToast} />
         </LanguageProvider>
       </ErrorBoundary>
@@ -2176,72 +2314,84 @@ export function MunComputerApp() {
             onShowToast={showToast}
           />
         ) : (
-          <DashboardLayout
-            activePage={activePage}
-            user={currentUser}
-            customers={customers}
-            applications={applications}
-            transactions={transactions}
-            notifications={notifications}
-            mobileMenuOpen={mobileMenuOpen}
-            theme={theme}
-            logoSrc={masterOverview?.companyProfile.logoUrl}
-            sessionExpiresAt={sessionExpiresAt}
-            sessionRememberMe={sessionRememberMe}
-            onChangeTheme={handleChangeTheme}
-            onChangeLanguage={handleChangeLanguage}
-            onSetMobileMenuOpen={setMobileMenuOpen}
-            onNavigate={handleNavigate}
-            onOpenQuickCreate={handleOpenQuickCreate}
-            onSelectApplication={setSelectedApplication}
-            onMarkAllRead={handleMarkAllRead}
-            onRequestLogout={() => setLogoutConfirmOpen(true)}
-          >
-            {workspaceLoadError && (
-              <div
-                role="alert"
-                className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/40 px-4 py-2.5 text-sm text-red-800 dark:text-red-200"
-              >
-                <span>
-                  <strong className="font-semibold">Workspace Sync Alert:</strong> {workspaceLoadError}
-                </span>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => void loadPhase03Workspace(currentUser.role)}
-                    className="rounded border border-red-300 dark:border-red-800 bg-white dark:bg-neutral-900 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-200 hover:bg-red-100 dark:hover:bg-red-900/50"
-                  >
-                    Retry
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setWorkspaceLoadError(null)}
-                    className="rounded px-2 py-1 text-xs text-red-600 dark:text-red-300 hover:underline"
-                  >
-                    Dismiss
-                  </button>
+          <Suspense fallback={<PageLoadingFallback />}>
+            <DashboardLayout
+              activePage={activePage}
+              user={currentUser}
+              customers={customers}
+              applications={applications}
+              transactions={transactions}
+              notifications={notifications}
+              mobileMenuOpen={mobileMenuOpen}
+              theme={theme}
+              logoSrc={masterOverview?.companyProfile.logoUrl}
+              sessionExpiresAt={sessionExpiresAt}
+              sessionRememberMe={sessionRememberMe}
+              onChangeTheme={handleChangeTheme}
+              onChangeLanguage={handleChangeLanguage}
+              onSetMobileMenuOpen={setMobileMenuOpen}
+              onNavigate={handleNavigate}
+              onOpenQuickCreate={handleOpenQuickCreate}
+              onSelectApplication={setSelectedApplication}
+              onMarkAllRead={handleMarkAllRead}
+              onRequestLogout={() => setLogoutConfirmOpen(true)}
+            >
+              {workspaceLoadError && (
+                <div
+                  role="alert"
+                  className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/40 px-4 py-2.5 text-sm text-red-800 dark:text-red-200"
+                >
+                  <span>
+                    <strong className="font-semibold">Workspace Sync Alert:</strong> {workspaceLoadError}
+                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void loadPhase03Workspace(currentUser.role)}
+                      className="rounded border border-red-300 dark:border-red-800 bg-white dark:bg-neutral-900 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-200 hover:bg-red-100 dark:hover:bg-red-900/50"
+                    >
+                      Retry
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setWorkspaceLoadError(null)}
+                      className="rounded px-2 py-1 text-xs text-red-600 dark:text-red-300 hover:underline"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )}
-            {renderPage(currentUser)}
-          </DashboardLayout>
+              )}
+              <Suspense fallback={<PageLoadingFallback />}>
+                {renderPage(currentUser)}
+              </Suspense>
+            </DashboardLayout>
+          </Suspense>
         )}
 
-        <QuickCreateModal
-          isOpen={quickCreateOpen}
-          mode={quickCreateMode}
-          customers={customers}
-          onClose={() => setQuickCreateOpen(false)}
-          onCreateCustomer={handleCreateCustomer}
-          onCreateApplication={handleCreateApplication}
-        />
+        {quickCreateOpen && (
+          <Suspense fallback={null}>
+            <QuickCreateModal
+              isOpen={quickCreateOpen}
+              mode={quickCreateMode}
+              customers={customers}
+              onClose={() => setQuickCreateOpen(false)}
+              onCreateCustomer={handleCreateCustomer}
+              onCreateApplication={handleCreateApplication}
+            />
+          </Suspense>
+        )}
 
-        <ApplicationDetailModal
-          application={selectedApplication}
-          onClose={() => setSelectedApplication(null)}
-          onUpdateStatus={handleUpdateApplicationStatus}
-          onOpenApplicationBill={handleOpenApplicationBill}
-        />
+        {selectedApplication && (
+          <Suspense fallback={null}>
+            <ApplicationDetailModal
+              application={selectedApplication}
+              onClose={() => setSelectedApplication(null)}
+              onUpdateStatus={handleUpdateApplicationStatus}
+              onOpenApplicationBill={handleOpenApplicationBill}
+            />
+          </Suspense>
+        )}
 
         <ConfirmDialog
           isOpen={logoutConfirmOpen}
@@ -2360,9 +2510,6 @@ const ForcePasswordChangeGate: React.FC<ForcePasswordChangeGateProps> = ({
 
     setSubmitting(true);
     try {
-      const { changeUserPasswordInFirestore, revokeActiveFirestoreSession } = await import(
-        './services/usersFirestore'
-      );
       await changeUserPasswordInFirestore(user.userId, cleanCurrent, cleanNew);
       await revokeActiveFirestoreSession();
 

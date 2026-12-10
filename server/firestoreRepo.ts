@@ -2234,13 +2234,13 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
     collectArrayDocs(ops, 'staffServicePermissions', sec.staffServicePermissions, (p) =>
       String(p.permissionCode || p.id)
     );
-    collectArrayDocs(ops, 'serviceApprovalLogs', sec.serviceApprovalLogs.slice(0, 500), (l) =>
+    collectArrayDocs(ops, 'serviceApprovalLogs', sec.serviceApprovalLogs, (l) =>
       String(l.logCode || l.id)
     );
     collectArrayDocs(
       ops,
       'notifications',
-      sec.phase02Notifications.slice(0, 500),
+      sec.phase02Notifications,
       (n) => String(n.notificationCode || n.id),
       (n) => ({
         notificationId: String(n.notificationCode || n.id),
@@ -2251,13 +2251,13 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
         _phase02Notification: true,
       })
     );
-    collectArrayDocs(ops, 'securityLogs', sec.securityLogs.slice(0, 500), (l) =>
+    collectArrayDocs(ops, 'securityLogs', sec.securityLogs, (l) =>
       `SEC-${String(l.id)}`
     );
-    collectArrayDocs(ops, 'auth_audit_logs', sec.auditLogs.slice(0, 500), (l) =>
+    collectArrayDocs(ops, 'auth_audit_logs', sec.auditLogs, (l) =>
       `AUD-${String(l.id)}`
     );
-    collectArrayDocs(ops, 'auth_audit_logs', sec.permissionHistory.slice(0, 500), (h) =>
+    collectArrayDocs(ops, 'auth_audit_logs', sec.permissionHistory, (h) =>
       `PERM-${String(h.id)}`
     );
     collectArrayDocs(ops, 'auth_audit_logs', sec.registrationRequests, (r) =>
@@ -2294,12 +2294,22 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       ['userLanguagePrefs', { prefs: Object.fromEntries(p3.userLanguagePrefs.entries()) }],
       ['userUiPrefs', { prefs: Object.fromEntries(p3.userUiPrefs.entries()) }],
       ['integrationsConfig', p3.exportIntegrationsSnapshot() as unknown as Record<string, unknown>],
-      ['settingsHistory', { items: p3.settingsHistory.slice(0, 500) }],
-      ['completedRateSnapshots', { items: p3.completedRateSnapshots.slice(0, 500) }],
     ];
     for (const [docId, docData] of masterDocs) {
       ops.push({ collection: 'masterSettings', id: docId, data: { ...docData, docId } });
     }
+    pushShardedBundleOps(ops, {
+      manifestCollection: 'masterSettings',
+      manifestId: 'settingsHistory',
+      shardCollection: 'masterSettingsShards',
+      bundle: { items: p3.settingsHistory },
+    });
+    pushShardedBundleOps(ops, {
+      manifestCollection: 'masterSettings',
+      manifestId: 'completedRateSnapshots',
+      shardCollection: 'masterSettingsShards',
+      bundle: { items: p3.completedRateSnapshots },
+    });
     collectArrayDocs(ops, 'serviceRates', p3.serviceRates, (r) => String(r.serviceCode || r.id));
     collectArrayDocs(ops, 'branches', p3.branches, (b) => String(b.branchCode || b.id));
     collectArrayDocs(ops, 'counters', p3.counters, (c) => String(c.counterCode || c.id));
@@ -2415,20 +2425,21 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       collectArrayDocs(ops, 'expenses', erp.expenses, (e) => String(e.voucherNo || e.id));
       collectArrayDocs(ops, 'income', erp.incomeVouchers, (v) => String(v.incomeNo || v.id));
       collectArrayDocs(ops, 'feedbacks', erp.feedbacks, (f) => `FB-${String(f.id)}`);
-      collectArrayDocs(ops, 'notifications', erp.notifications.slice(0, 500), (n) =>
+      collectArrayDocs(ops, 'notifications', erp.notifications, (n) =>
         `NOTIF-${String(n.id)}`
       );
-      ops.push({
-        collection: 'masterSettings',
-        id: 'erpWorkflowAux',
-        data: {
+      pushShardedBundleOps(ops, {
+        manifestCollection: 'masterSettings',
+        manifestId: 'erpWorkflowAux',
+        shardCollection: 'masterSettingsShards',
+        bundle: {
           referenceFields: erp.referenceFields,
           reassignmentRequests: erp.reassignmentRequests,
           followUps: erp.followUps,
           notes: erp.notes,
           cancellationRequests: erp.cancellationRequests,
-          activities: erp.activities.slice(0, 400),
-          exportLogs: erp.exportLogs.slice(0, 300),
+          activities: erp.activities,
+          exportLogs: erp.exportLogs,
           deletedCategoryCodes: Array.from(erp.deletedCategoryCodes),
           deletedSubcategoryCodes: Array.from(erp.deletedSubcategoryCodes),
           deletedApplicationNos: Array.from(erp.deletedApplicationNos),
@@ -2477,10 +2488,10 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       collectArrayDocs(ops, 'rewardReferralEarnings', erp.referralEarnings, (e) =>
         String(e.earningId)
       );
-      collectArrayDocs(ops, 'rewardLedger', erp.rewardLedger.slice(0, 500), (l) =>
+      collectArrayDocs(ops, 'rewardLedger', erp.rewardLedger, (l) =>
         String(l.ledgerId)
       );
-      collectArrayDocs(ops, 'rewardAuditLogs', erp.campaignAuditLogs.slice(0, 500), (a) =>
+      collectArrayDocs(ops, 'rewardAuditLogs', erp.campaignAuditLogs, (a) =>
         String(a.auditId)
       );
     }
@@ -2491,15 +2502,15 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
     const csc = stores.cscStore;
     collectArrayDocs(ops, 'cscCustomCategories', csc.categories, (c) => String(c.id));
     collectArrayDocs(ops, 'cscServiceOverrides', csc.services, (s) => String(s.id));
-    collectArrayDocs(ops, 'cscRateHistory', csc.rateHistory.slice(0, 400), (r) =>
+    collectArrayDocs(ops, 'cscRateHistory', csc.rateHistory, (r) =>
       `RATE-${String(r.id)}`
     );
-    collectArrayDocs(ops, 'cscRateHistory', csc.serviceHistory.slice(0, 400), (s) =>
+    collectArrayDocs(ops, 'cscRateHistory', csc.serviceHistory, (s) =>
       `SVC-${String(s.id)}`
     );
     collectArrayDocs(ops, 'pvcSlabs', csc.pvcSlabs, (s) => String(s.id));
     collectArrayDocs(ops, 'pvcSlabs', csc.pvcCardTypes, (t) => `CARDTYPE-${String(t.id)}`);
-    collectArrayDocs(ops, 'pvcRateHistory', csc.pvcRateHistory.slice(0, 400), (r) =>
+    collectArrayDocs(ops, 'pvcRateHistory', csc.pvcRateHistory, (r) =>
       String(r.id)
     );
     collectArrayDocs(ops, 'wholesaleShops', csc.wholesaleShops, (w) => String(w.id));
@@ -2607,7 +2618,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
         taxEntries: fin.taxEntries,
         budgets: fin.budgets,
         recurringRules: fin.recurringRules,
-        inventoryMovements: fin.inventoryMovements.slice(0, 500),
+        inventoryMovements: fin.inventoryMovements,
         partners: fin.partners,
         franchises: fin.franchises,
         subscriptions: fin.subscriptions,
@@ -2620,7 +2631,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
         workflowRules: fin.workflowRules,
         notificationRules: fin.notificationRules,
         latestAuditCertificate: fin.latestAuditCertificate,
-        aiQueryHistory: fin.aiQueryHistory.slice(0, 100),
+        aiQueryHistory: fin.aiQueryHistory,
       },
     });
     const finSnap = fin.exportSnapshot();
@@ -2653,10 +2664,10 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       ops.push(...blobOps);
     }
     collectArrayDocs(ops, 'reportSchedules', rep.schedules, (s) => String(s.scheduleCode || s.id));
-    collectArrayDocs(ops, 'reportScheduleRuns', rep.scheduleRuns.slice(0, 400), (r) =>
+    collectArrayDocs(ops, 'reportScheduleRuns', rep.scheduleRuns, (r) =>
       String(r.runCode || r.id)
     );
-    collectArrayDocs(ops, 'reportAuditLogs', rep.auditLogs.slice(0, 400), (l) =>
+    collectArrayDocs(ops, 'reportAuditLogs', rep.auditLogs, (l) =>
       String(l.auditCode || l.id)
     );
     ops.push({
@@ -2676,7 +2687,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
   if (include('phase08')) {
     const p8 = stores.phase08Store;
     const p8Snap = p8.exportSnapshot();
-    collectArrayDocs(ops, 'auditLogs', p8.tamperAuditLogs.slice(0, 500), (a) =>
+    collectArrayDocs(ops, 'auditLogs', p8.tamperAuditLogs, (a) =>
       String(a.auditUuid || a.id)
     );
     collectArrayDocs(
@@ -2714,7 +2725,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       bundle: {
         settings: p8Snap.settings,
         keyRing: p8Snap.keyRing,
-        otpLogs: p8Snap.otpLogs.slice(0, 300),
+        otpLogs: p8Snap.otpLogs,
         customRoles: p8Snap.customRoles,
         permissionGroups: p8Snap.permissionGroups,
         temporaryPermissions: p8Snap.temporaryPermissions,
@@ -2722,9 +2733,9 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
         lastAuditHash: p8Snap.lastAuditHash,
         backupSchedules: p8Snap.backupSchedules,
         storageLocations: p8Snap.storageLocations,
-        backupIntegrityLogs: p8Snap.backupIntegrityLogs.slice(0, 300),
-        dataRecoveryLogs: p8Snap.dataRecoveryLogs.slice(0, 300),
-        adminSecurityNotifications: p8Snap.adminSecurityNotifications.slice(0, 300),
+        backupIntegrityLogs: p8Snap.backupIntegrityLogs,
+        dataRecoveryLogs: p8Snap.dataRecoveryLogs,
+        adminSecurityNotifications: p8Snap.adminSecurityNotifications,
         cloudCredentialSealed: p8Snap.cloudCredentialSealed,
         nextSeq: p8Snap.nextSeq,
         backupVersionCounter: p8Snap.backupVersionCounter,
@@ -2737,7 +2748,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
     const qa = stores.qaStore;
     const qaSnap = qa.exportSnapshot();
     collectArrayDocs(ops, 'qaTestCases', qa.testCases, (c) => String(c.caseCode));
-    collectArrayDocs(ops, 'qaExecutions', qa.executions.slice(0, 200), (e) =>
+    collectArrayDocs(ops, 'qaExecutions', qa.executions, (e) =>
       String(e.executionCode)
     );
     collectArrayDocs(ops, 'qaBugs', qa.bugs, (b) => String(b.bugCode));
@@ -2754,14 +2765,14 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       bundle: {
         environments: qaSnap.environments,
         suites: qaSnap.suites,
-        results: qaSnap.results.slice(0, 300),
+        results: qaSnap.results,
         securityFindings: qaSnap.securityFindings,
         performanceResults: qaSnap.performanceResults,
         regressionRuns: qaSnap.regressionRuns,
         browserMatrix: qaSnap.browserMatrix,
         attachments: qaSnap.attachments,
         latestApproval: qaSnap.latestApproval,
-        bugNotifications: qaSnap.bugNotifications.slice(0, 200),
+        bugNotifications: qaSnap.bugNotifications,
         nextSeq: qaSnap.nextSeq,
       },
     });
@@ -3137,6 +3148,7 @@ export async function hydrateAllStoresFromFirestore(
     'staffServicePermissions',
     'serviceApprovalLogs',
     'masterSettings',
+    'masterSettingsShards',
     'serviceRates',
     'branches',
     'counters',
@@ -3251,6 +3263,7 @@ export async function hydrateAllStoresFromFirestore(
   const staffPerms = getCol('staffServicePermissions');
   const serviceApprovalLogs = getCol('serviceApprovalLogs');
   const masterSettingsDocs = getCol('masterSettings');
+  const masterSettingsShardDocs = getCol('masterSettingsShards');
   const serviceRates = getCol('serviceRates');
   const branches = getCol('branches');
   const counters = getCol('counters');
@@ -3613,11 +3626,11 @@ export async function hydrateAllStoresFromFirestore(
     ...(masterMap.get('userUiPrefs')?.prefs
       ? { userUiPrefs: masterMap.get('userUiPrefs')!.prefs as never }
       : {}),
-    ...(Array.isArray(masterMap.get('settingsHistory')?.items)
-      ? { settingsHistory: masterMap.get('settingsHistory')!.items as never }
+    ...(Array.isArray(reconstructShardedBundle(undefined, masterMap.get('settingsHistory'), masterSettingsShardDocs).items)
+      ? { settingsHistory: reconstructShardedBundle(undefined, masterMap.get('settingsHistory'), masterSettingsShardDocs).items as never }
       : {}),
-    ...(Array.isArray(masterMap.get('completedRateSnapshots')?.items)
-      ? { completedRateSnapshots: masterMap.get('completedRateSnapshots')!.items as never }
+    ...(Array.isArray(reconstructShardedBundle(undefined, masterMap.get('completedRateSnapshots'), masterSettingsShardDocs).items)
+      ? { completedRateSnapshots: reconstructShardedBundle(undefined, masterMap.get('completedRateSnapshots'), masterSettingsShardDocs).items as never }
       : {}),
     ...(serviceRates.length > 0 ? { serviceRates: serviceRates.map((d) => d.data as never) } : {}),
     ...(branches.length > 0 ? { branches: branches.map((d) => d.data as never) } : {}),
@@ -3650,7 +3663,11 @@ export async function hydrateAllStoresFromFirestore(
   }
 
   // Hydrate ERP Core + Appointments + Rewards
-  const erpAux = masterMap.get('erpWorkflowAux') ?? {};
+  const erpAux = reconstructShardedBundle(
+    undefined,
+    masterMap.get('erpWorkflowAux'),
+    masterSettingsShardDocs
+  );
   const erpSeq = seqMap.get('erpSequences') ?? {};
   const rawAppSettingsDoc = appSettingsDocs.find((d) => d.id === 'appointmentSettings')?.data;
   const appSettingsDoc = rawAppSettingsDoc
@@ -4381,6 +4398,9 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
   }
   if (clean.startsWith('/api/erp/rewards') || clean.startsWith('/api/rewards')) {
     return ['rewards', 'erp', 'phase08'];
+  }
+  if (clean.startsWith('/api/erp/services')) {
+    return ['erp', 'phase03', 'phase08'];
   }
   if (clean.startsWith('/api/erp/')) {
     return ['erp', 'phase08'];

@@ -62,12 +62,17 @@ export function setActiveServerApiSession(next: {
   if (!activeServerApiSession.authenticated) {
     sseConsecutiveErrors = 0;
     sseReconnectAttempts = 0;
+    sseHasConnectedOnce = false;
+    sseDisabledForSession = false;
     closeSharedEventSource();
-  } else if (
-    sseSubscribers.size > 0 &&
-    (!wasAuthenticated || prevUserId !== activeServerApiSession.userId)
-  ) {
-    ensureSharedEventSource();
+  } else if (!wasAuthenticated || prevUserId !== activeServerApiSession.userId) {
+    sseConsecutiveErrors = 0;
+    sseReconnectAttempts = 0;
+    sseHasConnectedOnce = false;
+    sseDisabledForSession = false;
+    if (sseSubscribers.size > 0) {
+      ensureSharedEventSource();
+    }
   }
 }
 
@@ -104,15 +109,72 @@ interface SseSubscriber {
   handler: () => void;
 }
 
+interface PollCoordinatorEntry {
+  pollMs: number;
+  nextDueAt: number;
+  trigger: () => void;
+}
+
 const sseSubscribers = new Set<SseSubscriber>();
+const pollSubscribers = new Set<PollCoordinatorEntry>();
+let sharedPollTimer: number | null = null;
 let sharedEventSource: EventSource | null = null;
 let sharedEventSourceToken: string | null = null;
 let sseReconnectTimer: number | null = null;
 let sseConsecutiveErrors = 0;
 let sseReconnectAttempts = 0;
+let sseHasConnectedOnce = false;
+let sseDisabledForSession = false;
 let authExpiredListenerBound = false;
 
-const SSE_MAX_RECONNECT_ATTEMPTS = 5;
+const SSE_MAX_RECONNECT_ATTEMPTS = 2;
+const SHARED_POLL_COORDINATOR_TICK_MS = 2_000;
+
+export function getRealtimeSyncStats(): {
+  sseActive: boolean;
+  sseDisabledForSession: boolean;
+  sseSubscriberCount: number;
+  pollSubscriberCount: number;
+  sharedPollTimerActive: boolean;
+} {
+  return {
+    sseActive: Boolean(sharedEventSource),
+    sseDisabledForSession,
+    sseSubscriberCount: sseSubscribers.size,
+    pollSubscriberCount: pollSubscribers.size,
+    sharedPollTimerActive: sharedPollTimer !== null,
+  };
+}
+
+function ensureSharedPollCoordinator(): void {
+  if (typeof window === 'undefined') return;
+  if (pollSubscribers.size === 0) {
+    if (sharedPollTimer !== null) {
+      window.clearInterval(sharedPollTimer);
+      sharedPollTimer = null;
+    }
+    return;
+  }
+  if (sharedPollTimer !== null) return;
+  sharedPollTimer = window.setInterval(() => {
+    if (pollSubscribers.size === 0) {
+      if (sharedPollTimer !== null) {
+        window.clearInterval(sharedPollTimer);
+        sharedPollTimer = null;
+      }
+      return;
+    }
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (!hasActiveApiSession()) return;
+    const now = Date.now();
+    for (const entry of pollSubscribers) {
+      if (now >= entry.nextDueAt) {
+        entry.nextDueAt = now + entry.pollMs;
+        entry.trigger();
+      }
+    }
+  }, SHARED_POLL_COORDINATOR_TICK_MS);
+}
 
 function closeSharedEventSource(): void {
   if (sseReconnectTimer !== null && typeof window !== 'undefined') {
@@ -150,18 +212,24 @@ if (typeof window !== 'undefined' && !authExpiredListenerBound) {
     activeServerApiSession = { authenticated: false, userId: null, role: null };
     sseConsecutiveErrors = 0;
     sseReconnectAttempts = 0;
+    sseHasConnectedOnce = false;
+    sseDisabledForSession = false;
     closeSharedEventSource();
   });
 }
 
 function ensureSharedEventSource(): void {
   if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
+  if (sseDisabledForSession) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
   if (!authExpiredListenerBound) {
     authExpiredListenerBound = true;
     window.addEventListener('mun:auth-expired', () => {
       activeServerApiSession = { authenticated: false, userId: null, role: null };
       sseConsecutiveErrors = 0;
       sseReconnectAttempts = 0;
+      sseHasConnectedOnce = false;
+      sseDisabledForSession = false;
       closeSharedEventSource();
     });
   }
@@ -195,6 +263,7 @@ function ensureSharedEventSource(): void {
     sharedEventSourceToken = sessionKey;
 
     source.addEventListener('open', () => {
+      sseHasConnectedOnce = true;
       sseConsecutiveErrors = 0;
       sseReconnectAttempts = 0;
     });
@@ -202,20 +271,29 @@ function ensureSharedEventSource(): void {
     source.addEventListener('error', () => {
       sseConsecutiveErrors += 1;
       if (sharedEventSource !== source) return;
-      if (source.readyState === EventSource.CLOSED || sseConsecutiveErrors >= 3) {
+      // On serverless runtimes EventSource closes cleanly or fails before first open;
+      // disable SSE retries for the rest of the session so it falls back to shared polling cleanly.
+      if (!sseHasConnectedOnce && source.readyState === EventSource.CLOSED) {
+        sseDisabledForSession = true;
+        closeSharedEventSource();
+        return;
+      }
+      if (source.readyState === EventSource.CLOSED || sseConsecutiveErrors >= 2) {
         closeSharedEventSource();
         if (
           sseSubscribers.size > 0 &&
           hasActiveApiSession() &&
           sseReconnectAttempts < SSE_MAX_RECONNECT_ATTEMPTS
         ) {
-          const delayMs = Math.min(60_000, 3_000 * 2 ** Math.min(sseReconnectAttempts, 4));
+          const delayMs = Math.min(30_000, 5_000 * 2 ** sseReconnectAttempts);
           sseReconnectAttempts += 1;
           sseReconnectTimer = window.setTimeout(() => {
             sseReconnectTimer = null;
             sseConsecutiveErrors = 0;
             ensureSharedEventSource();
           }, delayMs);
+        } else {
+          sseDisabledForSession = true;
         }
       }
     });
@@ -224,6 +302,7 @@ function ensureSharedEventSource(): void {
       bindSubscriberToSource(source, sub);
     }
   } catch {
+    sseDisabledForSession = true;
     sharedEventSource = null;
     sharedEventSourceToken = null;
   }
@@ -277,7 +356,7 @@ export interface SubscribeApiResourceOptions {
 
 /**
  * Replaces direct Firestore onSnapshot listeners with authenticated REST API fetch +
- * browser custom-event bus + SSE (/api/events/stream) + bounded polling.
+ * browser custom-event bus + optional SSE (/api/events/stream) + single shared visibility-aware polling coordinator.
  * Node-safe: returns a no-op unsubscribe cleanly outside browser contexts unless window exists.
  */
 export function subscribeApiResource<T>(
@@ -356,25 +435,33 @@ export function subscribeApiResource<T>(
     }
   };
 
+  const pollEntry: PollCoordinatorEntry = {
+    pollMs,
+    nextDueAt: Date.now() + pollMs,
+    trigger: () => {
+      void runFetch();
+    },
+  };
+
   const handleEvent = () => {
+    pollEntry.nextDueAt = Date.now() + pollMs;
     void runFetch();
   };
 
   const handleReconnect = () => {
     consecutiveErrors = 0;
+    sseDisabledForSession = false;
+    sseReconnectAttempts = 0;
     clearRetryTimer();
     ensureSharedEventSource();
-    void runFetch();
-  };
-
-  const handlePollTick = () => {
-    if (typeof document !== 'undefined' && document.hidden) return;
+    pollEntry.nextDueAt = Date.now() + pollMs;
     void runFetch();
   };
 
   const handleVisibilityChange = () => {
     if (typeof document !== 'undefined' && !document.hidden && active && hasActiveApiSession()) {
       ensureSharedEventSource();
+      pollEntry.nextDueAt = Date.now() + pollMs;
       void runFetch();
     }
   };
@@ -388,7 +475,8 @@ export function subscribeApiResource<T>(
   }
 
   const releaseSse = retainSseConnection(topics, handleEvent);
-  const timer = window.setInterval(handlePollTick, pollMs);
+  pollSubscribers.add(pollEntry);
+  ensureSharedPollCoordinator();
 
   if (options?.immediate !== false) {
     void runFetch();
@@ -397,7 +485,8 @@ export function subscribeApiResource<T>(
   return () => {
     active = false;
     clearRetryTimer();
-    window.clearInterval(timer);
+    pollSubscribers.delete(pollEntry);
+    ensureSharedPollCoordinator();
     releaseSse();
     for (const topic of topics) {
       window.removeEventListener(topic, handleEvent);

@@ -44,7 +44,6 @@ import { extractFriendlyErrorMessage } from '../../services/firebase';
 import { saveNewCustomerToFirestore } from '../../services/customerFirestore';
 import { saveApplicationToFirestore } from '../../services/erpFirestore';
 import {
-  getMaxCachedCustomerSequence,
   upsertCachedCustomer,
 } from '../../services/customerLocalCache';
 import { useCloudSync } from '../../services/cloudSync';
@@ -821,8 +820,9 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
           }).catch(() => {});
         }
       })
-      .catch(() => {
+      .catch((syncErr) => {
         autoCloudAdditiveSyncUidRef.current = null;
+        console.warn('[ServicesCatalog] Background additive catalog sync warning:', syncErr);
       });
   }, [
     canSyncCatalog,
@@ -898,6 +898,8 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
   const handleSyncCatalog675 = async (restoreDeleted = false) => {
     setSyncingCatalog(true);
     setSyncError(null);
+    const prevSvcIds = new Set(apiServices.filter((s) => !s.deletedAt).map((s) => s.serviceId));
+    const prevAgriIds = new Set(apiServices.filter((s) => s.categoryId === 1).map((s) => s.serviceId));
     try {
       const res = await erpApi.syncCatalog675(restoreDeleted);
       const d = res.data;
@@ -920,20 +922,18 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
       setApiCategories(cRes.data);
       setApiSubcategories(subRes.data);
 
+      const createdCount = sRes.data.filter((s) => !s.deletedAt && !prevSvcIds.has(s.serviceId)).length;
+      const rehomedCount = sRes.data.filter(
+        (s) => s.categoryId === 22 && prevAgriIds.has(s.serviceId)
+      ).length;
       let cloudNote = '';
       if (activeSessionUid) {
-        const fsRes = await syncMissingCatalogToFirestore({
-          categories: cRes.data,
-          subcategories: subRes.data,
-          services: sRes.data,
-          restoreDeleted,
-        });
         await writeServiceAuditLogToFirestore({
           actorUserId: currentUser.userId,
           eventType: 'SERVICE_CATALOG_SYNCED',
-          summary: `${restoreDeleted ? 'Restored & synced' : 'Synced'} master catalog (${d.servicesCount} services). Firestore created ${fsRes.createdServices} missing doc(s), migrated ${fsRes.rehomedServices} agriculture doc(s), deleted/customized docs respected.`,
+          summary: `${restoreDeleted ? 'Restored & synced' : 'Synced'} master catalog (${d.servicesCount} services). Added ${createdCount} missing doc(s), migrated ${rehomedCount} agriculture doc(s), deleted/customized docs respected.`,
         });
-        cloudNote = ` · Cloud seeded ${fsRes.createdServices} missing doc(s)${fsRes.rehomedServices > 0 ? `, migrated ${fsRes.rehomedServices} agri` : ''}`;
+        cloudNote = ` · Synced ${createdCount} new doc(s)${rehomedCount > 0 ? `, migrated ${rehomedCount} agri` : ''}`;
       }
 
       onShowToast(
@@ -1821,7 +1821,6 @@ export const ServicesCatalogPage: React.FC<ServicesCatalogPageProps> = ({
         mobile: applyCustMobile.trim(),
         village: applyVillage.trim() || 'Local Area',
         district: 'Murshidabad',
-        minSequence: getMaxCachedCustomerSequence(),
       });
       const firestoreCustomer = await saveNewCustomerToFirestore(custRes.data);
       const savedCustomer = upsertCachedCustomer(firestoreCustomer, { allowUntombstone: true });

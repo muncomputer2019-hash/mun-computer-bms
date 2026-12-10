@@ -296,6 +296,17 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
     }
   };
 
+  const minDate = config?.todayIst || getTodayIsoIST();
+  const effectiveAdvanceDays = Math.max(
+    1,
+    Number(
+      selectedService?.appointmentSettings?.advanceBookingDays ??
+        config?.advanceBookingDays ??
+        7
+    )
+  );
+  const maxDate = config ? addIsoDays(minDate, effectiveAdvanceDays) : '';
+
   const handleBookAppointment = async (e: React.FormEvent) => {
     e.preventDefault();
     setBookingError(null);
@@ -408,17 +419,6 @@ export const PublicAppointmentBookingPage: React.FC<PublicAppointmentBookingPage
     setBookingError(null);
     setTab('book');
   };
-
-  const minDate = config?.todayIst || getTodayIsoIST();
-  const effectiveAdvanceDays = Math.max(
-    1,
-    Number(
-      selectedService?.appointmentSettings?.advanceBookingDays ??
-        config?.advanceBookingDays ??
-        7
-    )
-  );
-  const maxDate = config ? addIsoDays(minDate, effectiveAdvanceDays) : '';
 
   return (
     <div className="min-h-screen bg-neutral-50 text-neutral-950 flex flex-col">

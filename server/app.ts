@@ -60,11 +60,13 @@ import {
 import {
   assertAuthoritativeAuthPersistenceAsync,
   assertRequiredAdminFirestoreWrite,
+  buildAuthoritativeAuthPersistenceError,
   checkFirebaseConnectionHealth,
   consumeOtpChallengeInFirebase,
   fetchFirestoreUserDocWithIdToken,
   FirestorePersistenceError,
   getFirebaseAdminFailureSummary,
+  getFirebaseAdminFirestore,
   getResolvedFirebaseAdminConfig,
   hydrateAuthStateFromFirebase,
   hydratePhase03IntegrationsFromFirebase,
@@ -275,7 +277,10 @@ export function createApp(
   let ensureColdHydratedFn: () => Promise<void> = async () => {};
   let persistAndCommitDomainFn: (domain: 'reports' | 'phase08') => Promise<void> = async () => {};
   const reportScheduler = new ReportSchedulerService(store, phase03Store, reportStore, reportDataEngine, {
-    onBeforeTick: () => ensureColdHydratedFn(),
+    onBeforeTick: async () => {
+      await ensureColdHydratedFn();
+      await ensureLazyGroupHydrated('report_blobs');
+    },
     onAfterCommit: () => persistAndCommitDomainFn('reports'),
   });
   const phase08Store =
@@ -428,8 +433,16 @@ export function createApp(
     if (domain === 'phase08') {
       persistSecurityState();
     }
-    if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator() && coldHydrationStatus === 'ready') {
-      await commitDomainToFirestore(domain, storeBundle);
+    if (!isTestRuntimeWithoutEmulator()) {
+      await preloadFirebaseAdminModules();
+      if (isFirebaseAdminActive()) {
+        if (coldHydrationStatus !== 'ready') {
+          await ensureColdHydratedFn();
+        }
+        await commitDomainToFirestore(domain, storeBundle);
+      } else if (isAuthoritativeFirestoreRequired()) {
+        throw buildAuthoritativeAuthPersistenceError(`scheduler/${domain}`);
+      }
     }
   };
   const backupScheduler = new BackupSchedulerService(phase08Store, {
@@ -574,9 +587,17 @@ export function createApp(
         !isPurgeRoute &&
         !isAuthOrIdentityRoute &&
         domains.some((d) => d !== 'security');
+      const authoritativeWriteRequired =
+        isWriteMethod &&
+        domains.length > 0 &&
+        isAuthoritativeFirestoreRequired() &&
+        !isTestRuntimeWithoutEmulator();
       const shouldCommitFirestore =
         domains.length > 0 && isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator();
-      const preSnap = shouldCommitFirestore ? captureDomainSnapshots(domains, storeBundle) : null;
+      const preSnap =
+        shouldCommitFirestore || authoritativeWriteRequired
+          ? captureDomainSnapshots(domains, storeBundle)
+          : null;
       const preRevision = runtimeRevision;
       const preWarm = runtimeWarm;
       const preSavedAt = runtimeSavedAt;
@@ -624,6 +645,36 @@ export function createApp(
           return sendFn();
         }
         if (!shouldCommitFirestore) {
+          if (authoritativeWriteRequired) {
+            void (async () => {
+              restoreDomainSnapshots(storeBundle, preSnap);
+              runtimeRevision = preRevision;
+              runtimeWarm = preWarm;
+              runtimeSavedAt = preSavedAt;
+              const locals = res.locals as { onFirestoreRollback?: Array<() => Promise<void>> };
+              if (Array.isArray(locals.onFirestoreRollback)) {
+                for (const hook of locals.onFirestoreRollback) {
+                  await hook().catch(() => {});
+                }
+              }
+              const err = buildAuthoritativeAuthPersistenceError(`${req.method} ${req.path}`);
+              if (!res.headersSent) {
+                res.removeHeader('Set-Cookie');
+                res.status(err.statusCode);
+                applyHeaders();
+                origJson({
+                  success: false,
+                  message: err.message,
+                  data: {
+                    code: err.code,
+                    rolledBack: true,
+                  },
+                  meta: { timestamp: new Date().toISOString() },
+                });
+              }
+            })();
+            return res;
+          }
           if (isRuntimeMutation || isSecurityMutation) {
             applySyncMetadata();
           }
@@ -642,11 +693,18 @@ export function createApp(
             onFirestoreRollback?: Array<() => Promise<void>>;
           };
           try {
-            const commitDomains = domains.filter(
-              (dom) => dom === 'security' || dom === 'phase08' || coldHydrationStatus === 'ready'
+            const requiresFullColdHydration = domains.some(
+              (dom) => dom !== 'security' && dom !== 'phase08'
             );
+            if (requiresFullColdHydration && coldHydrationStatus !== 'ready') {
+              throw new FirestorePersistenceError(
+                'Required Cloud Firestore cold hydration is incomplete; mutation rolled back to prevent unpersisted state.',
+                503,
+                'FIRESTORE_HYDRATION_INCOMPLETE'
+              );
+            }
             await Promise.all(
-              commitDomains.map((dom) => commitDomainToFirestore(dom, storeBundle))
+              domains.map((dom) => commitDomainToFirestore(dom, storeBundle))
             );
             if (Array.isArray(locals.onFirestoreCommit)) {
               for (const hook of locals.onFirestoreCommit) {
@@ -3380,6 +3438,7 @@ export function createApp(
         return apiError(res, 'Only Root Master Admin can approve onboarding registration requests.', 403);
       }
 
+      const prevSeqState = structuredClone(store.sequenceService.exportState());
       const issuedUserId = await store.sequenceService.allocateNext(
         reqRecord.requestedRole,
         undefined,
@@ -3443,9 +3502,28 @@ export function createApp(
         await assertRequiredAdminFirestoreWrite(`auth_users/${newUser.userId} approve`, () =>
           syncUserRecordToFirebase(newUser)
         );
+        const locals = res.locals as { onFirestoreRollback?: Array<() => Promise<void>> };
+        locals.onFirestoreRollback = locals.onFirestoreRollback ?? [];
+        locals.onFirestoreRollback.push(async () => {
+          const db = getFirebaseAdminFirestore();
+          if (!db || isTestRuntimeWithoutEmulator()) return;
+          const userDocId = newUser.userId.trim().toUpperCase();
+          await Promise.allSettled([
+            db.collection('auth_users').doc(userDocId).delete(),
+            db
+              .collection('sequences')
+              .doc('userSequence')
+              .set({ ...prevSeqState, kind: 'userSequence' }, { merge: false }),
+            db
+              .collection('auth_audit_logs')
+              .doc(`REG-${String(prevReqRecord.requestId || prevReqRecord.id)}`)
+              .set(prevReqRecord as unknown as Record<string, unknown>, { merge: false }),
+          ]);
+        });
       } catch (err) {
         const idx = store.users.findIndex((u) => u.userId === newUser.userId);
         if (idx !== -1) store.users.splice(idx, 1);
+        store.sequenceService.hydrateState(prevSeqState);
         if (prevHistory.length > 0) {
           phase08Store.passwordHistory.set(newUser.userId, prevHistory);
         } else {
@@ -4214,12 +4292,14 @@ export function createApp(
       '/api/reports/export/pdf',
       '/api/reports/export/excel',
       '/api/reports/schedules/:scheduleCode/run',
+      '/api/reports/schedule-runs/:runCode/retry',
       '/api/v1/reports/archives/:archiveCode/download',
       '/api/v1/reports/archives/:archiveCode/reprint',
       '/api/v1/reports/generate',
       '/api/v1/reports/export/pdf',
       '/api/v1/reports/export/excel',
       '/api/v1/reports/schedules/:scheduleCode/run',
+      '/api/v1/reports/schedule-runs/:runCode/retry',
       '/api/csc/reports/generate',
     ],
     createLazyHydrationMiddleware('report_blobs')

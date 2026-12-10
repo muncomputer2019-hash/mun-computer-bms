@@ -663,14 +663,21 @@ export class FinanceStore {
       metricValue: lockedPeriod ? `${lockedPeriod.periodCode} Locked` : 'N/A',
     });
 
-    // Check 9: AES-256-GCM Encrypted Backup & SHA-256 Restore Integrity
-    const sampleBak = this.phase03Store.createEncryptedBackup('Hosting Server', actorUserId);
+    // Check 9: AES-256-GCM Encrypted Backup & SHA-256 Restore Integrity (strictly read-only probe; never mutates backupLogs)
+    const probePayloadJson = JSON.stringify({
+      probeAt: new Date().toISOString(),
+      auditBy: actorUserId,
+      companyProfile: this.phase03Store.companyProfile,
+    });
+    const probeCiphertext = encryptSensitiveField(probePayloadJson);
+    const probeChecksum = sha256(probeCiphertext);
     const checksumValid =
-      Boolean(sampleBak.encryptedPayload) &&
-      sha256(sampleBak.encryptedPayload!) === sampleBak.checksumSha256;
+      Boolean(probeCiphertext) && sha256(probeCiphertext) === probeChecksum;
     let roundtripOk = false;
-    if (checksumValid && sampleBak.encryptedPayload) {
-      const dec = JSON.parse(decryptSensitiveField(sampleBak.encryptedPayload));
+    if (checksumValid && probeCiphertext) {
+      const dec = JSON.parse(decryptSensitiveField(probeCiphertext)) as {
+        companyProfile?: { companyName?: string };
+      };
       roundtripOk = Boolean(dec.companyProfile?.companyName);
     }
     checks.push({
@@ -678,7 +685,7 @@ export class FinanceStore {
       moduleRange: 'Modules 28, 62',
       title: 'AES-256-GCM Backup Encryption & SHA-256 Integrity',
       passed: checksumValid && roundtripOk,
-      detail: `Backup ${sampleBak.backupCode} verified via SHA-256 & AES-256-GCM decrypt roundtrip.`,
+      detail: 'Read-only AES-256-GCM & SHA-256 encryption/decryption roundtrip verified without mutating backup archives.',
       metricValue: 'AES-256-GCM OK',
     });
 

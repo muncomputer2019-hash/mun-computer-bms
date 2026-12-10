@@ -136,11 +136,13 @@ export function registerPhase03Routes(
         ? (hasSettingsView ? p3.counters : p3.counters.filter((c) => c.assignedUserId === user.userId))
         : [],
       customerPrivacy: p3.customerPrivacy,
-      dashboardPreferences: user.role === 'ADMIN' ? p3.dashboardPreferences.ADMIN : p3.dashboardPreferences.STAFF,
+      dashboardPreferences:
+        p3.dashboardPreferences[user.role as 'ADMIN' | 'MANAGER' | 'STAFF'] ??
+        p3.dashboardPreferences.STAFF,
       reportSettings: p3.reportSettings,
       maintenanceSettings: p3.maintenanceSettings,
-      documentCounters: {},
-      pendingProposalsCount: 0,
+      documentCounters: p3.docSequence.getCountersSnapshot(p3.globalConfig.prefixes),
+      pendingProposalsCount: p3.settingsProposals.filter((p) => p.approvalStatus === 'Pending').length,
     });
   });
 
@@ -704,40 +706,194 @@ export function registerPhase03Routes(
       }
 
       const now = new Date().toISOString();
+      const pv =
+        proposal.proposedValue &&
+        typeof proposal.proposedValue === 'object' &&
+        !Array.isArray(proposal.proposedValue)
+          ? (proposal.proposedValue as Record<string, unknown>)
+          : null;
+
+      if (proposal.settingModule === 'Service Rate Management') {
+        if (!pv) {
+          return apiFail(res, 'Invalid Service Rate proposal payload: expected an object.', 422);
+        }
+        const rate = p3.serviceRates.find((r) => r.serviceCode === String(pv.serviceCode ?? ''));
+        const charge = Number(pv.customerCharge);
+        const cost = Number(pv.serviceCost ?? rate?.serviceCost);
+        if (!rate || typeof pv.customerCharge !== 'number' || !Number.isFinite(charge) || charge < 0 || !Number.isFinite(cost) || cost < 0) {
+          return apiFail(res, 'Invalid Service Rate proposal: valid serviceCode and non-negative numeric charges are required.', 422);
+        }
+        rate.customerCharge = charge;
+        rate.serviceCost = cost;
+        rate.profitAmount = charge - cost;
+        rate.currentVersion += 1;
+        rate.effectiveDate = String(pv.effectiveDate || now.slice(0, 10));
+        rate.versions.unshift({
+          versionNo: rate.currentVersion,
+          customerCharge: charge,
+          serviceCost: cost,
+          profitAmount: rate.profitAmount,
+          effectiveDate: rate.effectiveDate,
+          changeReason: proposal.changeReason,
+          approvalStatus: 'Approved',
+          proposedBy: proposal.proposedBy,
+          approvedBy: actor.userId,
+          createdAt: now,
+        });
+      } else if (proposal.settingModule === 'Notification Settings') {
+        if (!pv) {
+          return apiFail(res, 'Invalid Notification Settings proposal payload.', 422);
+        }
+        const candidates = Array.isArray(pv.templates) ? pv.templates : [pv];
+        if (candidates.length === 0 || candidates.length > 50) {
+          return apiFail(res, 'Notification proposal must contain between 1 and 50 template entries.', 422);
+        }
+        const validatedPatches: Array<{
+          eventKey: NotificationTemplateItem['eventKey'];
+          eventLabel?: string;
+          smsEnabled?: boolean;
+          emailEnabled?: boolean;
+          whatsappEnabled?: boolean;
+          dashboardEnabled?: boolean;
+          subject?: string;
+          body?: string;
+        }> = [];
+        for (const rawTpl of candidates) {
+          if (!rawTpl || typeof rawTpl !== 'object' || Array.isArray(rawTpl)) {
+            return apiFail(res, 'Each notification template patch must be an object.', 422);
+          }
+          const t = rawTpl as Record<string, unknown>;
+          const eventKey = String(t.eventKey ?? '').trim() as NotificationTemplateItem['eventKey'];
+          if (!ALLOWED_NOTIFICATION_EVENT_KEYS.has(eventKey)) {
+            return apiFail(res, `Invalid notification event key in proposal: ${sanitizeText(eventKey).slice(0, 64)}.`, 422);
+          }
+          validatedPatches.push({
+            eventKey,
+            eventLabel: t.eventLabel !== undefined ? sanitizeText(String(t.eventLabel)).slice(0, 120) : undefined,
+            smsEnabled: typeof t.smsEnabled === 'boolean' ? t.smsEnabled : undefined,
+            emailEnabled: typeof t.emailEnabled === 'boolean' ? t.emailEnabled : undefined,
+            whatsappEnabled: typeof t.whatsappEnabled === 'boolean' ? t.whatsappEnabled : undefined,
+            dashboardEnabled: typeof t.dashboardEnabled === 'boolean' ? t.dashboardEnabled : undefined,
+            subject: t.subject !== undefined ? sanitizeText(String(t.subject)).slice(0, 240) : undefined,
+            body: t.body !== undefined ? sanitizeText(String(t.body)).slice(0, 2000) : undefined,
+          });
+        }
+        for (const patch of validatedPatches) {
+          const existing = p3.notificationTemplates.find((tpl) => tpl.eventKey === patch.eventKey);
+          if (existing) {
+            if (patch.eventLabel) existing.eventLabel = patch.eventLabel;
+            if (patch.smsEnabled !== undefined) existing.smsEnabled = patch.smsEnabled;
+            if (patch.emailEnabled !== undefined) existing.emailEnabled = patch.emailEnabled;
+            if (patch.whatsappEnabled !== undefined) existing.whatsappEnabled = patch.whatsappEnabled;
+            if (patch.dashboardEnabled !== undefined) existing.dashboardEnabled = patch.dashboardEnabled;
+            if (patch.subject !== undefined) existing.subject = patch.subject;
+            if (patch.body !== undefined) existing.body = patch.body;
+          } else {
+            p3.notificationTemplates.push({
+              eventKey: patch.eventKey,
+              eventLabel: patch.eventLabel || patch.eventKey,
+              smsEnabled: Boolean(patch.smsEnabled),
+              emailEnabled: Boolean(patch.emailEnabled),
+              whatsappEnabled: Boolean(patch.whatsappEnabled),
+              dashboardEnabled: patch.dashboardEnabled ?? true,
+              subject: patch.subject ?? '',
+              body: patch.body ?? '',
+            });
+          }
+        }
+      } else if (proposal.settingModule === 'Print Settings') {
+        if (!pv) {
+          return apiFail(res, 'Invalid Print Settings proposal payload.', 422);
+        }
+        const recognizedKeys = ['includeLogo', 'includeDigitalSignature', 'includeCompanyStamp', 'defaultCopies', 'paperSize', 'printMode'];
+        if (!recognizedKeys.some((k) => pv[k] !== undefined)) {
+          return apiFail(res, 'Print Settings proposal must specify at least one valid print setting.', 422);
+        }
+        if (pv.defaultCopies !== undefined) {
+          const copiesNum = Number(pv.defaultCopies);
+          if (!Number.isFinite(copiesNum) || copiesNum < 1 || copiesNum > 10) {
+            return apiFail(res, 'Invalid defaultCopies in Print Settings proposal (must be between 1 and 10).', 422);
+          }
+        }
+        const curPrint = p3.printSettings;
+        p3.printSettings = {
+          paperSize: 'A4',
+          printMode: 'Print Preview then Print',
+          includeLogo: typeof pv.includeLogo === 'boolean' ? pv.includeLogo : curPrint.includeLogo,
+          includeDigitalSignature:
+            typeof pv.includeDigitalSignature === 'boolean'
+              ? pv.includeDigitalSignature
+              : curPrint.includeDigitalSignature,
+          includeCompanyStamp:
+            typeof pv.includeCompanyStamp === 'boolean'
+              ? pv.includeCompanyStamp
+              : curPrint.includeCompanyStamp,
+          defaultCopies:
+            pv.defaultCopies !== undefined
+              ? Math.max(1, Math.min(10, Math.round(Number(pv.defaultCopies))))
+              : curPrint.defaultCopies,
+        };
+      } else if (proposal.settingModule === 'Customer Settings') {
+        if (!pv) {
+          return apiFail(res, 'Invalid Customer Settings proposal payload.', 422);
+        }
+        const recognizedKeys = [
+          'duplicateCheckMobile',
+          'duplicateCheckAadhaar',
+          'consentMandatory',
+          'maskAadhaarByDefault',
+          'dataExportAdminOnly',
+          'retentionPolicy',
+          'declarationModes',
+          'termsEditableByAdmin',
+        ];
+        if (!recognizedKeys.some((k) => pv[k] !== undefined)) {
+          return apiFail(res, 'Customer Settings proposal must specify at least one valid privacy/customer field.', 422);
+        }
+        const curPriv = p3.customerPrivacy;
+        const declarationModes = Array.isArray(pv.declarationModes)
+          ? pv.declarationModes.filter((m): m is 'Digital' | 'Printed' => m === 'Digital' || m === 'Printed')
+          : curPriv.declarationModes;
+        p3.customerPrivacy = {
+          duplicateCheckMobile:
+            typeof pv.duplicateCheckMobile === 'boolean'
+              ? pv.duplicateCheckMobile
+              : curPriv.duplicateCheckMobile,
+          duplicateCheckAadhaar:
+            typeof pv.duplicateCheckAadhaar === 'boolean'
+              ? pv.duplicateCheckAadhaar
+              : curPriv.duplicateCheckAadhaar,
+          consentMandatory:
+            typeof pv.consentMandatory === 'boolean' ? pv.consentMandatory : curPriv.consentMandatory,
+          maskAadhaarByDefault:
+            typeof pv.maskAadhaarByDefault === 'boolean'
+              ? pv.maskAadhaarByDefault
+              : curPriv.maskAadhaarByDefault,
+          dataExportAdminOnly:
+            typeof pv.dataExportAdminOnly === 'boolean'
+              ? pv.dataExportAdminOnly
+              : curPriv.dataExportAdminOnly,
+          retentionPolicy:
+            typeof pv.retentionPolicy === 'string'
+              ? sanitizeText(pv.retentionPolicy).slice(0, 240)
+              : curPriv.retentionPolicy,
+          declarationModes: declarationModes.length > 0 ? declarationModes : curPriv.declarationModes,
+          termsEditableByAdmin:
+            typeof pv.termsEditableByAdmin === 'string'
+              ? sanitizeText(pv.termsEditableByAdmin).slice(0, 4000)
+              : curPriv.termsEditableByAdmin,
+        };
+      } else {
+        return apiFail(
+          res,
+          `Proposal module "${proposal.settingModule}" does not have a supported server applicator and cannot be auto-applied.`,
+          422
+        );
+      }
+
       proposal.approvalStatus = 'Approved';
       proposal.reviewedBy = actor.userId;
       proposal.approvalDate = now;
-
-      // Apply approved proposal to live setting (Service Rate example)
-      if (
-        proposal.settingModule === 'Service Rate Management' &&
-        proposal.proposedValue &&
-        typeof proposal.proposedValue === 'object'
-      ) {
-        const pv = proposal.proposedValue as Record<string, any>;
-        const rate = p3.serviceRates.find((r) => r.serviceCode === pv.serviceCode);
-        if (rate && typeof pv.customerCharge === 'number') {
-          const charge = Number(pv.customerCharge);
-          const cost = Number(pv.serviceCost ?? rate.serviceCost);
-          rate.customerCharge = charge;
-          rate.serviceCost = cost;
-          rate.profitAmount = charge - cost;
-          rate.currentVersion += 1;
-          rate.effectiveDate = String(pv.effectiveDate || now.slice(0, 10));
-          rate.versions.unshift({
-            versionNo: rate.currentVersion,
-            customerCharge: charge,
-            serviceCost: cost,
-            profitAmount: rate.profitAmount,
-            effectiveDate: rate.effectiveDate,
-            changeReason: proposal.changeReason,
-            approvalStatus: 'Approved',
-            proposedBy: proposal.proposedBy,
-            approvedBy: actor.userId,
-            createdAt: now,
-          });
-        }
-      }
 
       p3.addHistory({
         settingModule: proposal.settingModule,
@@ -758,6 +914,7 @@ export function registerPhase03Routes(
         ipAddress: req.socket?.remoteAddress || '127.0.0.1',
       });
 
+      persistSecurityState?.();
       return apiOk(res, proposal, `Proposal ${proposal.proposalId} approved and applied.`);
     }
   );
@@ -1558,7 +1715,43 @@ export function registerPhase03Routes(
       logUnauthorized(actor, req);
       return apiFail(res, 'Forbidden: Missing documents.ADD permission.', 403);
     }
-    const { originalName, mimeType, fileSizeBytes, category } = req.body ?? {};
+    const { originalName, mimeType, fileSizeBytes, category, applicationNo, linkedApplicationNo } = req.body ?? {};
+    const linkedAppNo = String(applicationNo ?? linkedApplicationNo ?? '').trim();
+    if (linkedAppNo) {
+      const bundle = req.app?.locals?.storeBundle as
+        | {
+            erpStore?: {
+              applications: Array<{
+                applicationNo: string;
+                deletedAt?: string | null;
+                assignedStaffId?: string;
+                createdBy?: string;
+              }>;
+              deletedApplicationNos?: Set<string>;
+            };
+          }
+        | undefined;
+      if (bundle?.erpStore) {
+        const linkedApp = bundle.erpStore.applications.find(
+          (a) =>
+            a.applicationNo === linkedAppNo &&
+            !bundle.erpStore!.deletedApplicationNos?.has(a.applicationNo)
+        );
+        if (!linkedApp) {
+          return apiFail(res, `Linked application ${sanitizeText(linkedAppNo).slice(0, 64)} not found.`, 404);
+        }
+        if (
+          actor.role === 'STAFF' &&
+          !securityStore.isMasterAdminUser(actor) &&
+          !securityStore.hasPermission(actor, 'applications', 'APPROVE') &&
+          !securityStore.hasPermission(actor, 'applications', 'ASSIGN') &&
+          linkedApp.assignedStaffId !== actor.userId &&
+          linkedApp.createdBy !== actor.userId
+        ) {
+          return apiFail(res, 'Forbidden: cannot attach documents to another staff application.', 403);
+        }
+      }
+    }
     const allowedMimes = ['application/pdf', 'image/jpeg', 'image/png'];
     const allowedExtMap: Record<string, string[]> = {
       'application/pdf': ['pdf'],

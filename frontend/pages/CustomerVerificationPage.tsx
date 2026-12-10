@@ -265,7 +265,10 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
     window.addEventListener('focus', handleLiveRefresh);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    const pollTimer = window.setInterval(handleLiveRefresh, 20000);
+    const pollTimer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      handleLiveRefresh();
+    }, 20000);
 
     return () => {
       window.removeEventListener('mun:customers-changed', handleLiveRefresh);

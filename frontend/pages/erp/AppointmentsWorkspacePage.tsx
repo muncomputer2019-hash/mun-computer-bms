@@ -1986,14 +1986,15 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
             >
               Copy
             </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              onClick={() => window.open(publicBookingUrl, '_blank', 'noopener,noreferrer')}
-              icon={<ExternalLink className="h-3.5 w-3.5" />}
+            <a
+              href={publicBookingUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-neutral-950 text-white hover:bg-neutral-800 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200 transition-colors"
             >
+              <ExternalLink className="h-3.5 w-3.5" />
               Open
-            </Button>
+            </a>
           </div>
           {publicQrUrl && (
             <div className="flex justify-center gap-2">

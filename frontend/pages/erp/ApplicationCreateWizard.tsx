@@ -30,7 +30,6 @@ import { formatCurrency } from '../../services/apiClient';
 import { formatIndianMobile } from '../../services/formatters';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
 import {
-  getMaxCachedCustomerSequence,
   loadCachedCustomers,
   reconcileTombstonesFromServer,
   upsertCachedCustomer,
@@ -847,7 +846,6 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
         village: inlineCust.village,
         country: inlineCust.country.trim() || 'India',
         segment: 'Regular',
-        minSequence: getMaxCachedCustomerSequence(),
         consents: [
           { category: 'SMS_CONSENT', granted: true },
           { category: 'WHATSAPP_CONSENT', granted: true },
@@ -1076,18 +1074,25 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
               },
             ],
             assignmentHistory: [],
-            checklistSummary: {
-              requiredDocuments: 0,
-              optionalDocuments: (primaryService.requiredDocuments || []).filter((d) => d.enabled).length,
-              uploadedDocuments: 0,
-              uploadedMandatoryCount: 0,
-              verifiedDocuments: 0,
-              pendingVerification: 0,
-              rejectedDocuments: 0,
-              missingCount: 0,
-              missingRequiredLabels: [],
-              isSubmissionReady: true,
-            },
+            checklistSummary: (() => {
+              const enabledDefs = (primaryService.requiredDocuments || []).filter(
+                (d) => d.enabled !== false
+              );
+              const mandatoryDefs = enabledDefs.filter((d) => d.required !== false);
+              const optionalDefs = enabledDefs.filter((d) => d.required === false);
+              return {
+                requiredDocuments: mandatoryDefs.length,
+                optionalDocuments: optionalDefs.length,
+                uploadedDocuments: 0,
+                uploadedMandatoryCount: 0,
+                verifiedDocuments: 0,
+                pendingVerification: 0,
+                rejectedDocuments: 0,
+                missingCount: mandatoryDefs.length,
+                missingRequiredLabels: mandatoryDefs.map((d) => d.label),
+                isSubmissionReady: mandatoryDefs.length === 0,
+              };
+            })(),
             slaStatus: { label: 'On Track', badge: 'success' },
             documents: [],
             subtotalAmount: subtotalCharge,

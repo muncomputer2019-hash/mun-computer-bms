@@ -58,7 +58,6 @@ import {
 } from '../../services/customerCrmHelpers';
 import {
   findCachedCustomer,
-  getMaxCachedCustomerSequence,
   loadCachedCustomers,
   loadCachedCustomerTombstones,
   markCustomerTombstoned,
@@ -71,7 +70,6 @@ import {
   deleteCustomerFromFirestore,
   ensureFirestoreUniqueCustomerAllocation,
   fetchCustomerFromFirestoreServer,
-  getMaxFirestoreCustomerSequence,
   recoverAllCustomersFromCloud,
   relinkCustomerRecordsInFirestore,
   saveCustomerToFirestore,
@@ -162,7 +160,6 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
   const [permanentDeleteTarget, setPermanentDeleteTarget] = useState<ErpCustomerItem | null>(null);
   const [deletingPermanent, setDeletingPermanent] = useState(false);
   const [recoveringCloud, setRecoveringCloud] = useState(false);
-  const lastFsBackendSyncSigRef = useRef('');
 
   // Registration modal
   const [createOpen, setCreateOpen] = useState(false);
@@ -389,27 +386,6 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
           )
         );
         setLoading(false);
-
-        const activeDocs = normalizedDocs.filter((c) => !c.deletedAt && !c.isArchived);
-        const sig = activeDocs
-          .map((c) => `${c.customerId}:${c.updatedAt || c.createdAt}:${c.verificationStatus}:${c.status}`)
-          .join('|');
-        if (activeDocs.length > 0 && sig !== lastFsBackendSyncSigRef.current) {
-          lastFsBackendSyncSigRef.current = sig;
-          const canUntombstone =
-            currentUser.role === 'ADMIN' || currentUser.role === 'MANAGER';
-          void (async () => {
-            for (let i = 0; i < activeDocs.length; i += 200) {
-              const batch = activeDocs.slice(i, i + 200).map((c) => ({
-                ...c,
-                ...(canUntombstone && isVerifiedCustomerRecord(c)
-                  ? { allowUntombstone: true }
-                  : {}),
-              }));
-              await erpApi.syncCustomers(batch).catch(() => {});
-            }
-          })();
-        }
       },
       (err) => {
         setLoading(false);
@@ -660,8 +636,12 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
         setFirestoreCustomers(recoveredCloudList);
       }
 
+      const recoveryWarnings: string[] = [];
       if (canManageRecovery) {
-        await erpApi.recoverVerifiedCustomers(verifiedOrActiveIds).catch(() => null);
+        await erpApi.recoverVerifiedCustomers(verifiedOrActiveIds).catch((err) => {
+          console.warn('[CustomersCRM] Server verified customer recovery warning:', err);
+          recoveryWarnings.push(extractFriendlyErrorMessage(err, 'Verified recovery sync failed.'));
+        });
       }
 
       const syncTargets = allCombined.filter((c) => !c.deletedAt && !c.isArchived);
@@ -670,11 +650,21 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
           ...c,
           ...(canManageRecovery ? { allowUntombstone: true } : {}),
         }));
-        await erpApi.syncCustomers(batch).catch(() => {});
+        await erpApi.syncCustomers(batch).catch((err) => {
+          console.warn('[CustomersCRM] Customer batch sync warning:', err);
+          recoveryWarnings.push(extractFriendlyErrorMessage(err, 'Batch sync failed.'));
+        });
       }
 
       await loadCustomers({ silent: true });
       window.dispatchEvent(new CustomEvent('mun:customers-changed'));
+      if (recoveryWarnings.length > 0) {
+        onShowToast(
+          'info',
+          'Recovery Partial Sync Warning',
+          recoveryWarnings[0]
+        );
+      }
 
       const verifiedCount = syncTargets.filter((c) => isVerifiedCustomerRecord(c)).length;
       if (!activeFirebaseUid && syncTargets.length === 0 && (cloudSync.status === 'error' || cloudSync.status === 'disabled')) {
@@ -762,7 +752,14 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
       }
 
       if (!apiRes && !deletedCustomerIds.includes(resolvedCustomer.customerId)) {
-        void erpApi.syncCustomers([resolvedCustomer]).catch(() => {});
+        void erpApi.syncCustomers([resolvedCustomer]).catch((syncErr) => {
+          console.warn('[CustomersCRM] Profile backfill sync warning:', syncErr);
+          onShowToast(
+            'info',
+            'Profile Loaded From Cache',
+            extractFriendlyErrorMessage(syncErr, 'Server sync could not be refreshed automatically.')
+          );
+        });
       }
 
       // Merge API + Firestore apps/payments for this customer so repeat visits always appear immediately
@@ -1030,11 +1027,7 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
         : null;
 
       if (!savedCustomer) {
-        // Step 1: Reserve sequential Customer ID & Reference Number synchronized against Firestore & durable cache
-        const maxFsSeq = Math.max(
-          await getMaxFirestoreCustomerSequence(),
-          getMaxCachedCustomerSequence()
-        );
+        // Step 1: Reserve sequential Customer ID & Reference Number on authoritative server
         const backendAlloc = reservedRegIds
           ? reservedRegIds
           : (
@@ -1045,7 +1038,6 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                 aadhaarNumber: cleanAadhaar,
                 pinCode: cleanPin,
                 panNumber: cleanPan,
-                minSequence: maxFsSeq,
                 overrideDuplicateReason: form.overrideDuplicateReason.trim() || undefined,
               })
             ).data;
@@ -1742,7 +1734,14 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
         }
       );
 
-      await erpApi.syncCustomers([lockedCustomer]).catch(() => {});
+      await erpApi.syncCustomers([lockedCustomer]).catch((syncErr) => {
+        console.warn('[CustomersCRM] OTP lock server sync warning:', syncErr);
+        onShowToast(
+          'info',
+          'Consent Lock Saved Locally',
+          extractFriendlyErrorMessage(syncErr, 'Server sync will retry shortly.')
+        );
+      });
       await saveCustomerToFirestore(lockedCustomer);
       const cachedVerified = upsertCachedCustomer(lockedCustomer, { allowUntombstone: true });
       setCachedCustomers(loadCachedCustomers());
@@ -1935,7 +1934,14 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
 
       // Ensure backend knows all involved customers in case of server cold start
       if (involvedCustomers.length > 0) {
-        await erpApi.syncCustomers(involvedCustomers).catch(() => {});
+        await erpApi.syncCustomers(involvedCustomers).catch((syncErr) => {
+          console.warn('[CustomersCRM] Pre-merge customer sync warning:', syncErr);
+          onShowToast(
+            'info',
+            'Pre-Merge Sync Warning',
+            extractFriendlyErrorMessage(syncErr, 'Proceeding with available customer records.')
+          );
+        });
       }
 
       const res = await erpApi.mergeCustomers({

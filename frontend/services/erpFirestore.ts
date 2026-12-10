@@ -207,18 +207,56 @@ export function mapFirestoreApplicationDoc(
     assignmentHistory: Array.isArray(data.assignmentHistory)
       ? (data.assignmentHistory as ErpApplicationItem['assignmentHistory'])
       : [],
-    checklistSummary: (data.checklistSummary as ErpApplicationItem['checklistSummary']) || {
-      requiredDocuments: 0,
-      optionalDocuments: 0,
-      uploadedDocuments: 0,
-      uploadedMandatoryCount: 0,
-      verifiedDocuments: 0,
-      pendingVerification: 0,
-      rejectedDocuments: 0,
-      missingCount: 0,
-      missingRequiredLabels: [],
-      isSubmissionReady: true,
-    },
+    checklistSummary:
+      (data.checklistSummary as ErpApplicationItem['checklistSummary']) ||
+      (() => {
+        const snap = (data.serviceSnapshot as ErpApplicationItem['serviceSnapshot'] | undefined)
+          ?.requiredDocsSnapshot;
+        const enabledDefs = Array.isArray(snap) ? snap.filter((d) => d.enabled !== false) : [];
+        const mandatoryDefs = enabledDefs.filter((d) => d.required !== false);
+        const optionalDefs = enabledDefs.filter((d) => d.required === false);
+        const appDocs = Array.isArray(data.documents)
+          ? (data.documents as ErpApplicationItem['documents']).filter(
+              (d) => !(d as { deletedAt?: unknown }).deletedAt
+            )
+          : [];
+        const verifiedDocuments = appDocs.filter((d) => d.verificationStatus === 'Verified').length;
+        const pendingVerification = appDocs.filter((d) => d.verificationStatus === 'Pending').length;
+        const rejectedDocuments = appDocs.filter((d) => d.verificationStatus === 'Rejected').length;
+        const activeDocs = appDocs.filter((d) => d.verificationStatus !== 'Rejected');
+        const missingDefs = mandatoryDefs.filter((def) => {
+          const defKey = String(def.docKey || '').trim().toLowerCase();
+          const defCat = String(def.category || '').trim().toLowerCase();
+          return !activeDocs.some((doc) => {
+            const docKey = String(doc.docKey || '').trim().toLowerCase();
+            const docCat = String(doc.category || '').trim().toLowerCase();
+            if (defKey && docKey === defKey) return true;
+            if (
+              defKey === 'applicant_id_proof' &&
+              (docKey === 'aadhaar_copy' || docCat.includes('aadhaar') || docCat.includes('identity'))
+            ) {
+              return true;
+            }
+            return Boolean(defCat && docCat === defCat);
+          });
+        });
+        const exceptionReason =
+          typeof data.mandatoryDocExceptionReason === 'string'
+            ? data.mandatoryDocExceptionReason.trim()
+            : '';
+        return {
+          requiredDocuments: mandatoryDefs.length,
+          optionalDocuments: optionalDefs.length,
+          uploadedDocuments: appDocs.length,
+          uploadedMandatoryCount: mandatoryDefs.length - missingDefs.length,
+          verifiedDocuments,
+          pendingVerification,
+          rejectedDocuments,
+          missingCount: missingDefs.length,
+          missingRequiredLabels: missingDefs.map((d) => d.label),
+          isSubmissionReady: missingDefs.length === 0 || Boolean(exceptionReason),
+        };
+      })(),
     slaStatus: (data.slaStatus as ErpApplicationItem['slaStatus']) || {
       label: 'On Track',
       badge: 'success',

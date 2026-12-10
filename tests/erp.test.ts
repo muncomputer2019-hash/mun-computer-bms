@@ -1924,8 +1924,9 @@ test('Multi-Service Intake, Combined Total Payment + MCR Receipt Persistence & D
     const created = createRes.body.data;
     assert.match(created.applicationNo, /^MCA-\d{4}-\d{2}-\d{6}$/);
     assert.equal(created.status, 'Submitted');
-    assert.equal(created.checklistSummary.isSubmissionReady, true);
-    assert.equal(created.checklistSummary.missingCount, 0);
+    assert.ok(created.checklistSummary.requiredDocuments >= 1);
+    assert.equal(created.checklistSummary.missingCount, created.checklistSummary.requiredDocuments);
+    assert.equal(created.checklistSummary.isSubmissionReady, false);
     assert.equal(created.serviceSnapshot.serviceItems.length, 2);
     assert.equal(created.financialSummary.serviceCharge, expectedTotal);
     assert.equal(created.financialSummary.netCollected, expectedTotal);

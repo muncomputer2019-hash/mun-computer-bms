@@ -12,7 +12,6 @@ import {
   buildPermissionsForRole,
   extractFriendlyErrorMessage,
   isFirebaseConfigured,
-  provisionFirebaseEmailUserWithoutSwitchingSession,
   signOutFirebase,
 } from './firebase';
 import {
@@ -370,22 +369,6 @@ export async function createUserInFirestore(
   }
 
   const createdUser = normalizeServerUserProfile(res.data.user);
-  const effectivePassword = input.useStandardDefaultPassword
-    ? buildStandardDefaultPassword(createdUser.userId, normalizedMobile)
-    : String(input.password || '').trim();
-
-  if (isFirebaseConfigured() && effectivePassword) {
-    await provisionFirebaseEmailUserWithoutSwitchingSession(
-      cleanEmailInput,
-      effectivePassword,
-      fullName
-    ).catch((err) => {
-      console.warn(
-        '[usersFirestore] Non-fatal Firebase Auth secondary provision notice:',
-        err instanceof Error ? err.message : String(err)
-      );
-    });
-  }
 
   cacheClientUserDirectoryEntry({
     userId: createdUser.userId,

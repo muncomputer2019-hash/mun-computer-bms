@@ -4,7 +4,9 @@ import {
   FirestorePersistenceError,
   getFirebaseAdminFirestore,
   getResolvedFirebaseAdminConfig,
+  isAuthoritativeFirestoreRequired,
   isFirebaseAdminActive,
+  isTestRuntimeWithoutEmulator,
   logSafeFirestoreSyncError,
 } from '../firebaseAdminDb.js';
 import {
@@ -173,11 +175,19 @@ export class BackupMetadataStore {
     fs.writeFileSync(this.persistencePath, JSON.stringify(snapshot, null, 2), 'utf8');
   }
 
+  private requiresAuthoritativeFirestore(): boolean {
+    return (
+      this.useAdminFirestore &&
+      (isFirebaseAdminActive() ||
+        (isAuthoritativeFirestoreRequired() && !isTestRuntimeWithoutEmulator()))
+    );
+  }
+
   private async writeFirestoreDoc(collectionName: string, docId: string, data: unknown): Promise<void> {
     if (!this.useAdminFirestore) return;
     const db = getFirebaseAdminFirestore();
     if (!db) {
-      if (isFirebaseAdminActive()) {
+      if (this.requiresAuthoritativeFirestore()) {
         throw new FirestorePersistenceError(
           `Firestore unavailable for ${collectionName}/${docId}.`,
           503,
@@ -201,7 +211,7 @@ export class BackupMetadataStore {
 
   async ensureHydrated(forceRefresh = false): Promise<void> {
     if (!this.useAdminFirestore) return;
-    if (!isFirebaseAdminActive()) return;
+    if (!isFirebaseAdminActive() && !this.requiresAuthoritativeFirestore()) return;
     if (this.hydratedFromCloud && !forceRefresh) return;
     if (this.hydrationPromise && !forceRefresh) return this.hydrationPromise;
     this.hydrationPromise = this.hydrateFromFirestore().catch((err) => {
@@ -216,7 +226,7 @@ export class BackupMetadataStore {
     if (!this.useAdminFirestore) return;
     const db = getFirebaseAdminFirestore();
     if (!db) {
-      if (isFirebaseAdminActive()) {
+      if (this.requiresAuthoritativeFirestore()) {
         throw new FirestorePersistenceError(
           'Firestore unavailable during backup metadata hydration.',
           503,
@@ -254,6 +264,7 @@ export class BackupMetadataStore {
           this.locks.set(lock.lockId, lock);
         }
       });
+      this.restorePreviews.clear();
       previewSnap.docs.forEach((d) => {
         const prev = d.data() as RestorePreviewResult;
         if (prev?.previewId && Date.parse(prev.expiresAt) > nowMs) {
@@ -275,26 +286,43 @@ export class BackupMetadataStore {
   }
 
   async saveConfig(nextConfig: SystemBackupConfig): Promise<SystemBackupConfig> {
+    const prevConfig = this.config;
     this.config = {
       ...nextConfig,
       id: 'default',
       timezone: 'Asia/Kolkata',
     };
-    this.persistToDisk();
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.config, 'default', this.config);
-    return this.config;
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.config, 'default', this.config);
+      this.persistToDisk();
+      return this.config;
+    } catch (err) {
+      this.config = prevConfig;
+      throw err;
+    }
   }
 
   async upsertJob(job: SystemBackupJob): Promise<SystemBackupJob> {
     const idx = this.jobs.findIndex((j) => j.jobId === job.jobId);
+    const prev = idx >= 0 ? this.jobs[idx] : undefined;
     if (idx >= 0) {
       this.jobs[idx] = job;
     } else {
       this.jobs.unshift(job);
     }
-    this.persistToDisk();
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.jobs, job.jobId, job);
-    return job;
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.jobs, job.jobId, job);
+      this.persistToDisk();
+      return job;
+    } catch (err) {
+      if (idx >= 0 && prev) {
+        this.jobs[idx] = prev;
+      } else {
+        const remIdx = this.jobs.indexOf(job);
+        if (remIdx >= 0) this.jobs.splice(remIdx, 1);
+      }
+      throw err;
+    }
   }
 
   findJobByIdempotencyKey(key: string): SystemBackupJob | undefined {
@@ -307,26 +335,48 @@ export class BackupMetadataStore {
 
   async upsertHistory(record: SystemBackupHistoryRecord): Promise<SystemBackupHistoryRecord> {
     const idx = this.history.findIndex((h) => h.backupId === record.backupId);
+    const prev = idx >= 0 ? this.history[idx] : undefined;
     if (idx >= 0) {
       this.history[idx] = record;
     } else {
       this.history.unshift(record);
     }
-    this.persistToDisk();
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.history, record.backupId, record);
-    return record;
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.history, record.backupId, record);
+      this.persistToDisk();
+      return record;
+    } catch (err) {
+      if (idx >= 0 && prev) {
+        this.history[idx] = prev;
+      } else {
+        const remIdx = this.history.indexOf(record);
+        if (remIdx >= 0) this.history.splice(remIdx, 1);
+      }
+      throw err;
+    }
   }
 
   async saveManifest(manifest: SystemBackupManifest): Promise<SystemBackupManifest> {
     const idx = this.manifests.findIndex((m) => m.manifestId === manifest.manifestId);
+    const prev = idx >= 0 ? this.manifests[idx] : undefined;
     if (idx >= 0) {
       this.manifests[idx] = manifest;
     } else {
       this.manifests.unshift(manifest);
     }
-    this.persistToDisk();
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.manifests, manifest.manifestId, manifest);
-    return manifest;
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.manifests, manifest.manifestId, manifest);
+      this.persistToDisk();
+      return manifest;
+    } catch (err) {
+      if (idx >= 0 && prev) {
+        this.manifests[idx] = prev;
+      } else {
+        const remIdx = this.manifests.indexOf(manifest);
+        if (remIdx >= 0) this.manifests.splice(remIdx, 1);
+      }
+      throw err;
+    }
   }
 
   getLatestSuccessfulManifest(): SystemBackupManifest | undefined {
@@ -349,33 +399,46 @@ export class BackupMetadataStore {
 
   async addRestoreHistory(record: SystemRestoreHistoryRecord): Promise<SystemRestoreHistoryRecord> {
     this.restoreHistory.unshift(record);
-    this.persistToDisk();
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.restoreHistory, record.restoreId, record);
-    return record;
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.restoreHistory, record.restoreId, record);
+      this.persistToDisk();
+      return record;
+    } catch (err) {
+      const remIdx = this.restoreHistory.indexOf(record);
+      if (remIdx >= 0) this.restoreHistory.splice(remIdx, 1);
+      throw err;
+    }
   }
 
   async addAlert(alert: SystemBackupAlert): Promise<SystemBackupAlert> {
     this.alerts.unshift(alert);
-    this.persistToDisk();
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.alerts, alert.alertId, alert);
-    return alert;
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.alerts, alert.alertId, alert);
+      this.persistToDisk();
+      return alert;
+    } catch (err) {
+      const remIdx = this.alerts.indexOf(alert);
+      if (remIdx >= 0) this.alerts.splice(remIdx, 1);
+      throw err;
+    }
   }
 
   async addAuditLog(log: SystemBackupAuditLog): Promise<SystemBackupAuditLog> {
     const cleanLog = stripSensitiveBackupFields(log);
     this.auditLogs.unshift(cleanLog);
-    this.persistToDisk();
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.auditLogs, cleanLog.logId, cleanLog);
-    return cleanLog;
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.auditLogs, cleanLog.logId, cleanLog);
+      this.persistToDisk();
+      return cleanLog;
+    } catch (err) {
+      const remIdx = this.auditLogs.indexOf(cleanLog);
+      if (remIdx >= 0) this.auditLogs.splice(remIdx, 1);
+      throw err;
+    }
   }
 
   async tryAcquireFirestoreLock(lockId: string, ownerJobId: string, ttlMs: number): Promise<boolean> {
     const now = Date.now();
-    const existing = this.locks.get(lockId);
-    if (existing && Date.parse(existing.expiresAt) > now && existing.ownerJobId !== ownerJobId) {
-      return false;
-    }
-
     const nextLock: BackupExecutionLock = {
       lockId,
       ownerJobId,
@@ -385,7 +448,15 @@ export class BackupMetadataStore {
 
     if (this.useAdminFirestore) {
       const db = getFirebaseAdminFirestore();
-      if (db) {
+      if (!db) {
+        if (this.requiresAuthoritativeFirestore()) {
+          throw new FirestorePersistenceError(
+            `Unable to acquire Firestore distributed backup lock (${lockId}): Firestore unavailable.`,
+            503,
+            'FIRESTORE_LOCK_FAILED'
+          );
+        }
+      } else {
         try {
           const ref = db.collection(BACKUP_COLLECTIONS.locks).doc(lockId);
           const acquired = await db.runTransaction(async (tx) => {
@@ -400,32 +471,58 @@ export class BackupMetadataStore {
             return true;
           });
           if (!acquired) return false;
+          this.locks.set(lockId, nextLock);
+          return true;
         } catch (err) {
           logSafeFirestoreSyncError(`BackupMetadataStore.tryAcquireFirestoreLock(${lockId})`, err);
-          if (isFirebaseAdminActive()) {
+          if (this.requiresAuthoritativeFirestore() || isFirebaseAdminActive()) {
             throw new FirestorePersistenceError(
               `Unable to acquire Firestore distributed backup lock (${lockId}).`,
               503,
               'FIRESTORE_LOCK_FAILED'
             );
           }
+          return false;
         }
       }
     }
 
+    const existing = this.locks.get(lockId);
+    if (existing && Date.parse(existing.expiresAt) > now && existing.ownerJobId !== ownerJobId) {
+      return false;
+    }
     this.locks.set(lockId, nextLock);
     return true;
   }
 
   async saveRestorePreview(preview: RestorePreviewResult): Promise<void> {
+    const hadPrev = this.restorePreviews.has(preview.previewId);
+    const prevVal = this.restorePreviews.get(preview.previewId);
     this.restorePreviews.set(preview.previewId, preview);
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.restorePreviews, preview.previewId, preview);
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.restorePreviews, preview.previewId, preview);
+    } catch (err) {
+      if (hadPrev && prevVal) {
+        this.restorePreviews.set(preview.previewId, prevVal);
+      } else {
+        this.restorePreviews.delete(preview.previewId);
+      }
+      throw err;
+    }
   }
 
   async getRestorePreview(previewId: string): Promise<RestorePreviewResult | undefined> {
-    if (this.useAdminFirestore && isFirebaseAdminActive()) {
+    if (this.useAdminFirestore) {
       const db = getFirebaseAdminFirestore();
-      if (db) {
+      if (!db) {
+        if (this.requiresAuthoritativeFirestore()) {
+          throw new FirestorePersistenceError(
+            'Unable to verify restore preview in Firestore: Firestore unavailable.',
+            503,
+            'FIRESTORE_READ_FAILED'
+          );
+        }
+      } else {
         try {
           const snap = await db.collection(BACKUP_COLLECTIONS.restorePreviews).doc(previewId).get();
           if (snap.exists) {
@@ -433,7 +530,8 @@ export class BackupMetadataStore {
             this.restorePreviews.set(previewId, data);
             return data;
           }
-          return this.restorePreviews.get(previewId);
+          this.restorePreviews.delete(previewId);
+          return undefined;
         } catch (err) {
           logSafeFirestoreSyncError(`BackupMetadataStore.getRestorePreview(${previewId})`, err);
           throw new FirestorePersistenceError(
@@ -449,13 +547,28 @@ export class BackupMetadataStore {
 
   async deleteRestorePreview(previewId: string): Promise<void> {
     this.restorePreviews.delete(previewId);
-    if (this.useAdminFirestore && isFirebaseAdminActive()) {
+    if (this.useAdminFirestore) {
       const db = getFirebaseAdminFirestore();
-      if (db) {
-        try {
-          await db.collection(BACKUP_COLLECTIONS.restorePreviews).doc(previewId).delete();
-        } catch (err) {
-          logSafeFirestoreSyncError(`BackupMetadataStore.deleteRestorePreview(${previewId})`, err);
+      if (!db) {
+        if (this.requiresAuthoritativeFirestore()) {
+          throw new FirestorePersistenceError(
+            'Unable to delete restore preview in Firestore: Firestore unavailable.',
+            503,
+            'FIRESTORE_WRITE_FAILED'
+          );
+        }
+        return;
+      }
+      try {
+        await db.collection(BACKUP_COLLECTIONS.restorePreviews).doc(previewId).delete();
+      } catch (err) {
+        logSafeFirestoreSyncError(`BackupMetadataStore.deleteRestorePreview(${previewId})`, err);
+        if (this.requiresAuthoritativeFirestore()) {
+          throw new FirestorePersistenceError(
+            `Unable to delete restore preview (${previewId}) in Firestore.`,
+            503,
+            'FIRESTORE_WRITE_FAILED'
+          );
         }
       }
     }
@@ -463,9 +576,17 @@ export class BackupMetadataStore {
 
   async getActiveLocksFromFirestore(): Promise<BackupExecutionLock[]> {
     const nowMs = Date.now();
-    if (this.useAdminFirestore && isFirebaseAdminActive()) {
+    if (this.useAdminFirestore) {
       const db = getFirebaseAdminFirestore();
-      if (db) {
+      if (!db) {
+        if (this.requiresAuthoritativeFirestore()) {
+          throw new FirestorePersistenceError(
+            'Unable to read active backup locks from Firestore: Firestore unavailable.',
+            503,
+            'FIRESTORE_READ_FAILED'
+          );
+        }
+      } else {
         try {
           const snap = await db.collection(BACKUP_COLLECTIONS.locks).get();
           this.locks.clear();
@@ -492,13 +613,17 @@ export class BackupMetadataStore {
   }
 
   async releaseLock(lockId: string, ownerJobId: string): Promise<void> {
-    const current = this.locks.get(lockId);
-    if (current && current.ownerJobId === ownerJobId) {
-      this.locks.delete(lockId);
-    }
     if (this.useAdminFirestore) {
       const db = getFirebaseAdminFirestore();
-      if (db) {
+      if (!db) {
+        if (this.requiresAuthoritativeFirestore()) {
+          throw new FirestorePersistenceError(
+            `Unable to release Firestore distributed backup lock (${lockId}): Firestore unavailable.`,
+            503,
+            'FIRESTORE_LOCK_FAILED'
+          );
+        }
+      } else {
         try {
           const ref = db.collection(BACKUP_COLLECTIONS.locks).doc(lockId);
           await db.runTransaction(async (tx) => {
@@ -507,10 +632,26 @@ export class BackupMetadataStore {
               tx.delete(ref);
             }
           });
+          const current = this.locks.get(lockId);
+          if (current && current.ownerJobId === ownerJobId) {
+            this.locks.delete(lockId);
+          }
+          return;
         } catch (err) {
           logSafeFirestoreSyncError(`BackupMetadataStore.releaseLock(${lockId})`, err);
+          if (this.requiresAuthoritativeFirestore()) {
+            throw new FirestorePersistenceError(
+              `Unable to release Firestore distributed backup lock (${lockId}).`,
+              503,
+              'FIRESTORE_LOCK_FAILED'
+            );
+          }
         }
       }
+    }
+    const current = this.locks.get(lockId);
+    if (current && current.ownerJobId === ownerJobId) {
+      this.locks.delete(lockId);
     }
   }
 }

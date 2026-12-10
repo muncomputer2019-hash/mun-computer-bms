@@ -944,9 +944,36 @@ export function registerErpRoutes(
       }
     }
 
-    const minSequence = Math.max(0, Math.floor(Number(b.minSequence) || 0));
-    if (minSequence > 0) {
-      p3.docSequence.seed('CUSTOMER', 'MCC', p3.docSequence.getCurrentFinancialYear(), minSequence);
+    const currentFy = p3.docSequence.getCurrentFinancialYear();
+    const calcServerCustomerFloor = () => {
+      let maxSeq = 0;
+      const prefixRe = new RegExp(`^MCC-${currentFy}-(\\d+)$`);
+      for (const c of erp.customers) {
+        const m = prefixRe.exec(c.customerId || '');
+        if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
+      }
+      for (const rid of reservedCustomerIds) {
+        const m = prefixRe.exec(rid);
+        if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
+      }
+      return maxSeq;
+    };
+    const serverFloor = calcServerCustomerFloor();
+    if (serverFloor > 0) {
+      p3.docSequence.seed('CUSTOMER', 'MCC', currentFy, serverFloor);
+    }
+
+    if (b.minSequence !== undefined && b.minSequence !== null && b.minSequence !== '') {
+      const rawMinSeq = Number(b.minSequence);
+      if (!Number.isFinite(rawMinSeq) || !Number.isInteger(rawMinSeq) || rawMinSeq < 0 || rawMinSeq > 999999) {
+        return fail(res, 'Invalid minSequence: must be an integer between 0 and 999999.', 422);
+      }
+      if (rawMinSeq > serverFloor) {
+        if (actor.role !== 'ADMIN' && !securityStore.isMasterAdminUser(actor)) {
+          return fail(res, 'Forbidden: only Admin can override customer sequence floor.', 403);
+        }
+        p3.docSequence.seed('CUSTOMER', 'MCC', currentFy, rawMinSeq);
+      }
     }
 
     const customerId = await p3.docSequence.allocateNext('CUSTOMER', 'MCC');
@@ -1106,20 +1133,43 @@ export function registerErpRoutes(
             throw new HttpValidationError(referralCheck.error || 'Invalid referral code.', 422);
           }
 
-          const isWellFormedCustomerId = /^MCC-\d{4}-\d{2}-\d{6}$/.test(requestedReservedId);
+          const currentFy = p3.docSequence.getCurrentFinancialYear();
+          const fyRe = new RegExp(`^MCC-${currentFy}-(\\d+)$`);
+          let serverFloor = 0;
+          for (const c of erp.customers) {
+            const m = fyRe.exec(c.customerId || '');
+            if (m) serverFloor = Math.max(serverFloor, Number(m[1]));
+          }
+          for (const rid of reservedCustomerIds) {
+            const m = fyRe.exec(rid);
+            if (m) serverFloor = Math.max(serverFloor, Number(m[1]));
+          }
+          if (serverFloor > 0) {
+            p3.docSequence.seed('CUSTOMER', 'MCC', currentFy, serverFloor);
+          }
+
           let customerId: string;
-          if (
-            requestedReservedId &&
-            (reservedCustomerIds.has(requestedReservedId) || isWellFormedCustomerId) &&
-            !erp.customers.some((c) => c.customerId === requestedReservedId)
-          ) {
-            reservedCustomerIds.delete(requestedReservedId);
-            allocatedReserved = true;
-            customerId = requestedReservedId;
-            const seqMatch = /^MCC-(\d{4}-\d{2})-(\d{6})$/.exec(customerId);
-            if (seqMatch) {
-              p3.docSequence.seed('CUSTOMER', 'MCC', seqMatch[1], Number(seqMatch[2]));
+          if (requestedReservedId) {
+            const seqMatch = /^MCC-(\d{4}-\d{2})-(\d{6})$/.exec(requestedReservedId);
+            if (!seqMatch) {
+              throw new HttpValidationError('Invalid reservedCustomerId format.', 422);
             }
+            if (erp.customers.some((c) => c.customerId === requestedReservedId)) {
+              throw new HttpValidationError(`Customer ID ${requestedReservedId} is already assigned.`, 409);
+            }
+            const isReserved = reservedCustomerIds.has(requestedReservedId);
+            if (!isReserved && actor.role !== 'ADMIN' && !securityStore.isMasterAdminUser(actor)) {
+              throw new HttpValidationError(
+                'Forbidden: Customer ID must be reserved through /api/erp/customers/reserve-id first.',
+                403
+              );
+            }
+            if (isReserved) {
+              reservedCustomerIds.delete(requestedReservedId);
+              allocatedReserved = true;
+            }
+            customerId = requestedReservedId;
+            p3.docSequence.seed('CUSTOMER', 'MCC', seqMatch[1], Number(seqMatch[2]));
           } else {
             customerId = await p3.docSequence.allocateNext('CUSTOMER', 'MCC');
           }
@@ -4549,7 +4599,13 @@ export function registerErpRoutes(
     const actor = checkPerm(req, res, 'applications', 'VIEW');
     if (!actor) return;
 
-    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    const application = erp.applications.find(
+      (a) =>
+        a.applicationNo === req.params.appNo &&
+        !a.archivedAt &&
+        !(a as { deletedAt?: string | null }).deletedAt &&
+        !erp.deletedApplicationNos.has(a.applicationNo)
+    );
     if (!application) return fail(res, 'Application not found.', 404);
     if (!canAccessApplication(actor, application)) {
       securityStore.addSecurityLog({
@@ -8297,8 +8353,32 @@ export function registerErpRoutes(
       return { ok: true, rootFolder, ownerSeg };
     }
 
-    if (rootFolder === 'applications' && ownerSeg) {
-      const linkedApp = erp.applications.find((a) => a.applicationNo === ownerSeg);
+    if (rootFolder === 'applications') {
+      const candidateAppNo =
+        segments[2] && ownerSeg && /^MCC-/i.test(ownerSeg) ? segments[2] : ownerSeg;
+      const linkedApp = candidateAppNo
+        ? erp.applications.find(
+            (a) =>
+              a.applicationNo === candidateAppNo &&
+              !a.archivedAt &&
+              !(a as { deletedAt?: string | null }).deletedAt &&
+              !erp.deletedApplicationNos.has(a.applicationNo)
+          )
+        : undefined;
+      if (action === 'UPLOAD' && !linkedApp) {
+        return {
+          ok: false,
+          status: 404,
+          message: 'Application not found for storage upload.',
+        };
+      }
+      if (linkedApp && segments[2] && ownerSeg && /^MCC-/i.test(ownerSeg) && linkedApp.customerId !== ownerSeg) {
+        return {
+          ok: false,
+          status: 403,
+          message: 'Forbidden: application storage customer folder mismatch.',
+        };
+      }
       if (linkedApp && !canAccessApplication(actor, linkedApp)) {
         return {
           ok: false,

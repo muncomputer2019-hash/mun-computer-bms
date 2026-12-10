@@ -27,8 +27,14 @@ import {
 } from './fast2smsService.js';
 import {
   assertRequiredAdminFirestoreWrite,
+  buildAuthoritativeAuthPersistenceError,
   FirestorePersistenceError,
+  getFirebaseAdminFirestore,
   hydratePhase03IntegrationsFromFirebase,
+  isAuthoritativeFirestoreRequired,
+  isTestRuntimeWithoutEmulator,
+  sanitizeKey,
+  stripUndefinedDeep,
   syncAppointmentSettingsToFirebase,
   syncAppointmentToFirebase,
   syncNotificationToFirebase,
@@ -847,6 +853,19 @@ export function registerAppointmentRoutes(
   const verifiedBookingTokens = new Map<string, VerifiedBookingTokenRecord>();
   const mobileSendTimestamps = new Map<string, number[]>();
 
+  const APPOINTMENT_OTP_CHALLENGES_COL = 'appointment_otp_challenges';
+  const APPOINTMENT_BOOKING_TOKENS_COL = 'appointment_booking_tokens';
+  const APPOINTMENT_OTP_RATE_LIMITS_COL = 'appointment_otp_rate_limits';
+
+  const getAppointmentOtpFirestore = () => {
+    if (isTestRuntimeWithoutEmulator()) return null;
+    const db = getFirebaseAdminFirestore();
+    if (!db && isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError('appointment OTP verification');
+    }
+    return db;
+  };
+
   const pruneEphemMaps = () => {
     const now = Date.now();
     for (const [id, ch] of publicOtpChallenges.entries()) {
@@ -858,6 +877,37 @@ export function registerAppointmentRoutes(
       if (now > rec.expiresAtMs + 60_000) {
         verifiedBookingTokens.delete(tokHash);
       }
+    }
+  };
+
+  const cleanupExpiredAppointmentOtpDocs = async (db: NonNullable<ReturnType<typeof getFirebaseAdminFirestore>>) => {
+    const cutoff = Date.now() - 60_000;
+    try {
+      const [chSnap, tokSnap] = await Promise.all([
+        db.collection(APPOINTMENT_OTP_CHALLENGES_COL).get(),
+        db.collection(APPOINTMENT_BOOKING_TOKENS_COL).get(),
+      ]);
+      const batch = db.batch();
+      let deletions = 0;
+      chSnap.docs.forEach((d) => {
+        const data = d.data() as Partial<PublicOtpChallengeRecord> | undefined;
+        if (typeof data?.expiresAtMs === 'number' && data.expiresAtMs < cutoff && deletions < 200) {
+          batch.delete(db.collection(APPOINTMENT_OTP_CHALLENGES_COL).doc(d.id));
+          deletions += 1;
+        }
+      });
+      tokSnap.docs.forEach((d) => {
+        const data = d.data() as Partial<VerifiedBookingTokenRecord> | undefined;
+        if (typeof data?.expiresAtMs === 'number' && data.expiresAtMs < cutoff && deletions < 400) {
+          batch.delete(db.collection(APPOINTMENT_BOOKING_TOKENS_COL).doc(d.id));
+          deletions += 1;
+        }
+      });
+      if (deletions > 0) {
+        await batch.commit();
+      }
+    } catch {
+      // Opportunistic expired-doc cleanup must not block valid requests
     }
   };
 
@@ -903,67 +953,33 @@ export function registerAppointmentRoutes(
       ? erp.customers.find((c) => c.customerId === record.existingCustomerId && !c.deletedAt)
       : erp.customers.find((c) => c.mobile.slice(-10) === record.mobile && !c.deletedAt);
 
-    const dashNotifId = erp.nextNumericId('notif');
-    const dashNotificationId = `NOTIF-${dashNotifId}`;
-    const dashNotif = {
-      id: dashNotifId,
-      notificationId: dashNotificationId,
-      applicationNo: record.appointmentId,
-      customerId: matchedCust?.customerId || record.appointmentId,
-      channel: 'DASHBOARD' as const,
-      eventKey,
-      recipient: record.mobile,
-      recipientUserId: matchedCust?.portalUid || '',
-      recipientUid: matchedCust?.portalUid || '',
-      messagePreview: sanitizeText(messagePreview),
-      consentChecked: true,
-      consentGranted: true,
-      status: 'Delivered (Internal)' as const,
-      statusReason: `Recorded inside MUN COMPUTER Appointments desk (${record.bookingSource}).`,
-      isRead: false,
-      readAt: null,
-      createdBy: actorUserId,
-      createdAt: new Date().toISOString(),
+    const addedNotifIds: string[] = [];
+    const prevDispatched = record.notificationDispatched;
+    const prevSummary = record.notificationChannelSummary;
+
+    const rollbackAddedNotifs = () => {
+      if (addedNotifIds.length > 0) {
+        const addedSet = new Set(addedNotifIds);
+        for (let i = erp.notifications.length - 1; i >= 0; i -= 1) {
+          const nid = erp.notifications[i].notificationId || `NOTIF-${erp.notifications[i].id}`;
+          if (addedSet.has(nid)) {
+            erp.notifications.splice(i, 1);
+          }
+        }
+      }
+      record.notificationDispatched = prevDispatched;
+      record.notificationChannelSummary = prevSummary;
     };
-    erp.notifications.unshift(dashNotif);
-    await assertRequiredAdminFirestoreWrite(`notifications/${dashNotificationId}`, () =>
-      syncNotificationToFirebase(dashNotif)
-    );
 
-    let smsDispatched = false;
-    let smsSummary = 'Dashboard alert recorded';
-
-    const smsCfg = p3.getSmsGatewayConfig();
-    if (isFast2SmsConfigured(smsCfg)) {
-      const smsRes = await sendFast2SmsTemplateMessage({
-        mobile: record.mobile,
-        purpose: 'SERVICE_REQUEST',
-        variables: [record.customerName, record.appointmentId, record.tokenNumber],
-        fallbackText: messagePreview,
-        runtimeConfig: smsCfg,
-      }).catch((err) => {
-        console.warn(
-          '[Fast2SMS Warning] appointment notification SMS:',
-          err instanceof Error ? err.message : 'SMS dispatch failed'
-        );
-        return {
-          sent: false,
-          providerConfigured: true,
-          sandboxMode: false,
-          detail: 'SMS dispatch failed',
-        };
-      });
-
-      smsDispatched = Boolean(smsRes.sent && !smsRes.sandboxMode);
-      smsSummary = smsDispatched ? 'Dashboard + Fast2SMS SMS sent' : `Dashboard (${smsRes.detail})`;
-      const smsNotifId = erp.nextNumericId('notif');
-      const smsNotificationId = `NOTIF-${smsNotifId}`;
-      const smsNotif = {
-        id: smsNotifId,
-        notificationId: smsNotificationId,
+    try {
+      const dashNotifId = erp.nextNumericId('notif');
+      const dashNotificationId = `NOTIF-${dashNotifId}`;
+      const dashNotif = {
+        id: dashNotifId,
+        notificationId: dashNotificationId,
         applicationNo: record.appointmentId,
         customerId: matchedCust?.customerId || record.appointmentId,
-        channel: 'SMS' as const,
+        channel: 'DASHBOARD' as const,
         eventKey,
         recipient: record.mobile,
         recipientUserId: matchedCust?.portalUid || '',
@@ -971,21 +987,80 @@ export function registerAppointmentRoutes(
         messagePreview: sanitizeText(messagePreview),
         consentChecked: true,
         consentGranted: true,
-        status: (smsDispatched ? 'Pending Provider' : 'Failed') as 'Pending Provider' | 'Failed',
-        statusReason: smsRes.detail,
+        status: 'Delivered (Internal)' as const,
+        statusReason: `Recorded inside MUN COMPUTER Appointments desk (${record.bookingSource}).`,
         isRead: false,
         readAt: null,
         createdBy: actorUserId,
         createdAt: new Date().toISOString(),
       };
-      erp.notifications.unshift(smsNotif);
-      await assertRequiredAdminFirestoreWrite(`notifications/${smsNotificationId}`, () =>
-        syncNotificationToFirebase(smsNotif)
+      erp.notifications.unshift(dashNotif);
+      addedNotifIds.push(dashNotificationId);
+      await assertRequiredAdminFirestoreWrite(`notifications/${dashNotificationId}`, () =>
+        syncNotificationToFirebase(dashNotif)
       );
-    }
 
-    record.notificationDispatched = true;
-    record.notificationChannelSummary = smsSummary;
+      let smsDispatched = false;
+      let smsSummary = 'Dashboard alert recorded';
+
+      const smsCfg = p3.getSmsGatewayConfig();
+      if (isFast2SmsConfigured(smsCfg)) {
+        const smsRes = await sendFast2SmsTemplateMessage({
+          mobile: record.mobile,
+          purpose: 'SERVICE_REQUEST',
+          variables: [record.customerName, record.appointmentId, record.tokenNumber],
+          fallbackText: messagePreview,
+          runtimeConfig: smsCfg,
+        }).catch((err) => {
+          console.warn(
+            '[Fast2SMS Warning] appointment notification SMS:',
+            err instanceof Error ? err.message : 'SMS dispatch failed'
+          );
+          return {
+            sent: false,
+            providerConfigured: true,
+            sandboxMode: false,
+            detail: 'SMS dispatch failed',
+          };
+        });
+
+        smsDispatched = Boolean(smsRes.sent && !smsRes.sandboxMode);
+        smsSummary = smsDispatched ? 'Dashboard + Fast2SMS SMS sent' : `Dashboard (${smsRes.detail})`;
+        const smsNotifId = erp.nextNumericId('notif');
+        const smsNotificationId = `NOTIF-${smsNotifId}`;
+        const smsNotif = {
+          id: smsNotifId,
+          notificationId: smsNotificationId,
+          applicationNo: record.appointmentId,
+          customerId: matchedCust?.customerId || record.appointmentId,
+          channel: 'SMS' as const,
+          eventKey,
+          recipient: record.mobile,
+          recipientUserId: matchedCust?.portalUid || '',
+          recipientUid: matchedCust?.portalUid || '',
+          messagePreview: sanitizeText(messagePreview),
+          consentChecked: true,
+          consentGranted: true,
+          status: (smsDispatched ? 'Pending Provider' : 'Failed') as 'Pending Provider' | 'Failed',
+          statusReason: smsRes.detail,
+          isRead: false,
+          readAt: null,
+          createdBy: actorUserId,
+          createdAt: new Date().toISOString(),
+        };
+        erp.notifications.unshift(smsNotif);
+        addedNotifIds.push(smsNotificationId);
+        await assertRequiredAdminFirestoreWrite(`notifications/${smsNotificationId}`, () =>
+          syncNotificationToFirebase(smsNotif)
+        );
+      }
+
+      record.notificationDispatched = true;
+      record.notificationChannelSummary = smsSummary;
+    } catch (err) {
+      rollbackAddedNotifs();
+      throw err;
+    }
   };
 
   // =========================================================================
@@ -1114,27 +1189,70 @@ export function registerAppointmentRoutes(
     const now = Date.now();
     const mobile = mobCheck.mobile;
 
-    // 45-second resend cooldown per mobile
-    for (const ch of publicOtpChallenges.values()) {
-      if (
-        ch.mobile === mobile &&
-        !ch.consumed &&
-        now - ch.createdAtMs < OTP_RESEND_COOLDOWN_MS
-      ) {
-        const retryAfter = Math.ceil((OTP_RESEND_COOLDOWN_MS - (now - ch.createdAtMs)) / 1000);
+    let otpDb: ReturnType<typeof getAppointmentOtpFirestore> = null;
+    try {
+      otpDb = getAppointmentOtpFirestore();
+    } catch (err) {
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail(res, err instanceof Error ? err.message : 'Appointment OTP persistence unavailable.', status);
+    }
+
+    let mobRecent: number[] = [];
+    if (otpDb) {
+      try {
+        const rateSnap = await otpDb.collection(APPOINTMENT_OTP_RATE_LIMITS_COL).doc(mobile).get();
+        if (rateSnap.exists) {
+          const data = rateSnap.data() as {
+            lastSentAtMs?: number;
+            timestamps?: number[];
+          };
+          if (
+            typeof data?.lastSentAtMs === 'number' &&
+            now - data.lastSentAtMs < OTP_RESEND_COOLDOWN_MS
+          ) {
+            const retryAfter = Math.ceil((OTP_RESEND_COOLDOWN_MS - (now - data.lastSentAtMs)) / 1000);
+            return fail(
+              res,
+              `Please wait ${retryAfter} seconds before requesting another OTP.`,
+              429,
+              { retryAfterSeconds: retryAfter }
+            );
+          }
+          mobRecent = Array.isArray(data?.timestamps)
+            ? data.timestamps.filter((t) => typeof t === 'number' && now - t < MOBILE_SEND_WINDOW_MS)
+            : [];
+        }
+      } catch (err) {
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         return fail(
           res,
-          `Please wait ${retryAfter} seconds before requesting another OTP.`,
-          429,
-          { retryAfterSeconds: retryAfter }
+          err instanceof Error ? err.message : 'Unable to read appointment OTP rate-limit state.',
+          status
         );
       }
+    } else {
+      // 45-second resend cooldown per mobile (local/test fallback without Firestore)
+      for (const ch of publicOtpChallenges.values()) {
+        if (
+          ch.mobile === mobile &&
+          !ch.consumed &&
+          now - ch.createdAtMs < OTP_RESEND_COOLDOWN_MS
+        ) {
+          const retryAfter = Math.ceil((OTP_RESEND_COOLDOWN_MS - (now - ch.createdAtMs)) / 1000);
+          return fail(
+            res,
+            `Please wait ${retryAfter} seconds before requesting another OTP.`,
+            429,
+            { retryAfterSeconds: retryAfter }
+          );
+        }
+      }
+      mobRecent = (mobileSendTimestamps.get(mobile) || []).filter(
+        (t) => now - t < MOBILE_SEND_WINDOW_MS
+      );
     }
 
     // Per-mobile window rate limit
-    const mobRecent = (mobileSendTimestamps.get(mobile) || []).filter(
-      (t) => now - t < MOBILE_SEND_WINDOW_MS
-    );
     if (mobRecent.length >= MOBILE_MAX_SENDS_PER_WINDOW) {
       return fail(
         res,
@@ -1196,8 +1314,38 @@ export function registerAppointmentRoutes(
       );
     }
 
-    publicOtpChallenges.set(challengeId, challenge);
-    mobileSendTimestamps.set(mobile, [...mobRecent, now]);
+    if (otpDb) {
+      try {
+        await assertRequiredAdminFirestoreWrite(`${APPOINTMENT_OTP_CHALLENGES_COL}/${challengeId}`, async () => {
+          const batch = otpDb!.batch();
+          batch.set(
+            otpDb!.collection(APPOINTMENT_OTP_CHALLENGES_COL).doc(challengeId),
+            challenge as unknown as Record<string, unknown>
+          );
+          batch.set(
+            otpDb!.collection(APPOINTMENT_OTP_RATE_LIMITS_COL).doc(mobile),
+            {
+              mobile,
+              lastSentAtMs: now,
+              timestamps: [...mobRecent, now],
+              updatedAtMs: now,
+            }
+          );
+          await batch.commit();
+        });
+        void cleanupExpiredAppointmentOtpDocs(otpDb);
+      } catch (err) {
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return fail(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist appointment OTP challenge.',
+          status
+        );
+      }
+    } else {
+      publicOtpChallenges.set(challengeId, challenge);
+      mobileSendTimestamps.set(mobile, [...mobRecent, now]);
+    }
 
     return ok(
       res,
@@ -1249,12 +1397,96 @@ export function registerAppointmentRoutes(
       return fail(res, 'Challenge ID, valid 10-digit mobile, and 6-digit OTP are required.', 400);
     }
 
+    let otpDb: ReturnType<typeof getAppointmentOtpFirestore> = null;
+    try {
+      otpDb = getAppointmentOtpFirestore();
+    } catch (err) {
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail(res, err instanceof Error ? err.message : 'Appointment OTP persistence unavailable.', status);
+    }
+
+    const now = Date.now();
+    if (otpDb) {
+      try {
+        const challengeRef = otpDb.collection(APPOINTMENT_OTP_CHALLENGES_COL).doc(challengeId);
+        const txResult = await otpDb.runTransaction(async (tx) => {
+          const snap = await tx.get(challengeRef);
+          if (!snap.exists) {
+            return { ok: false as const, status: 400, message: 'OTP challenge is invalid or has expired. Please request a new OTP.' };
+          }
+          const ch = snap.data() as PublicOtpChallengeRecord;
+          if (now > ch.expiresAtMs) {
+            tx.delete(challengeRef);
+            return { ok: false as const, status: 410, message: 'OTP has expired. Please request a new 6-digit OTP.' };
+          }
+          if (ch.consumed || ch.verified) {
+            return { ok: false as const, status: 400, message: 'This OTP has already been used. Please request a new OTP if needed.' };
+          }
+          if (ch.mobile !== mobCheck.mobile || ch.bookingSessionId !== bookingSessionId) {
+            return { ok: false as const, status: 403, message: 'Mobile number or booking session does not match the OTP request.' };
+          }
+          if (ch.attempts >= ch.maxAttempts) {
+            return { ok: false as const, status: 429, message: 'Maximum OTP verification attempts exceeded. Request a new OTP.' };
+          }
+
+          const candidateHash = hmacOtp(rawOtp, `${ch.challengeId}:${ch.salt}`);
+          if (!verifyTimingSafeHex(ch.otpHash, candidateHash)) {
+            const nextAttempts = ch.attempts + 1;
+            tx.set(challengeRef, { ...ch, attempts: nextAttempts });
+            const remaining = Math.max(0, ch.maxAttempts - nextAttempts);
+            if (remaining === 0) {
+              return { ok: false as const, status: 429, message: 'Maximum OTP verification attempts exceeded. Request a new OTP.' };
+            }
+            return { ok: false as const, status: 400, message: `Incorrect OTP. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.` };
+          }
+
+          const bookingToken = `apt_tok_${generateToken(24)}`;
+          const tokenHash = sha256(bookingToken);
+          const tokenRecord: VerifiedBookingTokenRecord = {
+            tokenHash,
+            mobile: ch.mobile,
+            bookingSessionId: ch.bookingSessionId,
+            challengeId: ch.challengeId,
+            verifiedAt: new Date(now).toISOString(),
+            expiresAtMs: now + BOOKING_TOKEN_TTL_MS,
+            consumed: false,
+          };
+          tx.set(challengeRef, { ...ch, verified: true, consumed: true });
+          tx.set(
+            otpDb!.collection(APPOINTMENT_BOOKING_TOKENS_COL).doc(tokenHash),
+            tokenRecord as unknown as Record<string, unknown>
+          );
+          return { ok: true as const, bookingToken, mobile: ch.mobile };
+        });
+
+        if (!txResult.ok) {
+          return fail(res, txResult.message, txResult.status);
+        }
+        return ok(
+          res,
+          {
+            verified: true,
+            bookingToken: txResult.bookingToken,
+            expiresInSeconds: Math.round(BOOKING_TOKEN_TTL_MS / 1000),
+            mobile: txResult.mobile,
+          },
+          'Mobile number verified. Select an available slot to confirm your appointment.'
+        );
+      } catch (err) {
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return fail(
+          res,
+          err instanceof Error ? err.message : 'Unable to verify appointment OTP against Cloud Firestore.',
+          status
+        );
+      }
+    }
+
     const ch = publicOtpChallenges.get(challengeId);
     if (!ch) {
       return fail(res, 'OTP challenge is invalid or has expired. Please request a new OTP.', 400);
     }
 
-    const now = Date.now();
     if (now > ch.expiresAtMs) {
       publicOtpChallenges.delete(challengeId);
       return fail(res, 'OTP has expired. Please request a new 6-digit OTP.', 410);
@@ -1373,19 +1605,44 @@ export function registerAppointmentRoutes(
       return fail(res, 'Valid slot start time (HH:mm) is required.', 400);
     }
 
+    let otpDb: ReturnType<typeof getAppointmentOtpFirestore> = null;
+    try {
+      otpDb = getAppointmentOtpFirestore();
+    } catch (err) {
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail(res, err instanceof Error ? err.message : 'Appointment OTP persistence unavailable.', status);
+    }
+
     // Verify OTP booking token binding before entering atomic booking lock
     let tokenRecord: VerifiedBookingTokenRecord | undefined;
+    const tokenHash = bookingToken ? sha256(bookingToken) : '';
     if (settings.otpRequired) {
       if (!bookingToken || !bookingSessionId) {
         return fail(res, 'Mandatory mobile OTP verification is required before booking.', 401);
       }
-      const tokenHash = sha256(bookingToken);
-      tokenRecord = verifiedBookingTokens.get(tokenHash);
+      if (otpDb) {
+        try {
+          const tokSnap = await otpDb.collection(APPOINTMENT_BOOKING_TOKENS_COL).doc(tokenHash).get();
+          if (tokSnap.exists) {
+            tokenRecord = tokSnap.data() as VerifiedBookingTokenRecord;
+          }
+        } catch (err) {
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return fail(res, err instanceof Error ? err.message : 'Unable to verify booking token in Cloud Firestore.', status);
+        }
+      } else {
+        tokenRecord = verifiedBookingTokens.get(tokenHash);
+      }
+
       if (!tokenRecord || tokenRecord.consumed) {
         return fail(res, 'OTP verification token is missing, invalid, or already used.', 401);
       }
       if (Date.now() > tokenRecord.expiresAtMs) {
-        verifiedBookingTokens.delete(tokenHash);
+        if (otpDb) {
+          await otpDb.collection(APPOINTMENT_BOOKING_TOKENS_COL).doc(tokenHash).delete().catch(() => {});
+        } else {
+          verifiedBookingTokens.delete(tokenHash);
+        }
         return fail(res, 'OTP verification session expired. Please verify mobile OTP again.', 401);
       }
       if (
@@ -1488,10 +1745,11 @@ export function registerAppointmentRoutes(
       }
 
       // Consume verified OTP token single-use ONLY after all checks succeed
-      if (tokenRecord) {
+      if (tokenRecord && !otpDb) {
         tokenRecord.consumed = true;
       }
 
+      const prevDocSeq = structuredClone(p3.docSequence.exportState());
       const prefix = p3.globalConfig.prefixes.APPOINTMENT || 'MAP';
       const formattedAppointmentId = await p3.docSequence.allocateNext('APPOINTMENT', prefix);
       const financialYear = p3.docSequence.getCurrentFinancialYear();
@@ -1561,23 +1819,72 @@ export function registerAppointmentRoutes(
 
       erp.appointments.unshift(record);
       try {
-        await assertRequiredAdminFirestoreWrite(`appointments/${record.appointmentId}`, () =>
-          syncAppointmentToFirebase(record)
-        );
+        if (otpDb && settings.otpRequired && tokenHash) {
+          const safeAppId = sanitizeKey(record.appointmentId);
+          const { trackingTokenHash: _omitHash, ...safeAppointmentPayload } = record;
+          await assertRequiredAdminFirestoreWrite(`appointments/${record.appointmentId}`, () =>
+            otpDb!.runTransaction(async (tx) => {
+              const tokenRef = otpDb!.collection(APPOINTMENT_BOOKING_TOKENS_COL).doc(tokenHash);
+              const tSnap = await tx.get(tokenRef);
+              if (!tSnap.exists) {
+                throw new FirestorePersistenceError('OTP verification token is missing or expired.', 401, 'OTP_TOKEN_INVALID');
+              }
+              const liveTok = tSnap.data() as VerifiedBookingTokenRecord;
+              if (
+                liveTok.consumed ||
+                Date.now() > liveTok.expiresAtMs ||
+                liveTok.mobile !== mobCheck.mobile ||
+                liveTok.bookingSessionId !== bookingSessionId
+              ) {
+                throw new FirestorePersistenceError('OTP verification token was already consumed or mismatched.', 401, 'OTP_TOKEN_CONSUMED');
+              }
+              tx.set(tokenRef, { ...liveTok, consumed: true });
+              tx.set(
+                otpDb!.collection('appointments').doc(safeAppId),
+                stripUndefinedDeep(safeAppointmentPayload) as Record<string, unknown>
+              );
+            })
+          );
+          if (tokenRecord) tokenRecord.consumed = true;
+        } else {
+          await assertRequiredAdminFirestoreWrite(`appointments/${record.appointmentId}`, () =>
+            syncAppointmentToFirebase(record)
+          );
+        }
       } catch (err) {
         const idx = erp.appointments.indexOf(record);
         if (idx >= 0) erp.appointments.splice(idx, 1);
-        if (tokenRecord) tokenRecord.consumed = false;
+        p3.docSequence.hydrateState(prevDocSeq);
+        if (tokenRecord && !otpDb) tokenRecord.consumed = false;
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist appointment booking to Cloud Firestore.';
-        return { errorStatus: 503, errorMessage: msg };
+        return { errorStatus: status, errorMessage: msg };
       }
 
-      await dispatchAppointmentNotifications({
-        record,
-        eventKey: 'APPOINTMENT_CONFIRMED',
-        actorUserId: 'PUBLIC_PORTAL',
-        messagePreview: `Appointment ${record.appointmentId} (${record.tokenNumber}) confirmed for ${record.customerName} on ${formatDateDdMmYyyy(record.appointmentDate)} ${requestedSlot.label}.`,
-      });
+      try {
+        await dispatchAppointmentNotifications({
+          record,
+          eventKey: 'APPOINTMENT_CONFIRMED',
+          actorUserId: 'PUBLIC_PORTAL',
+          messagePreview: `Appointment ${record.appointmentId} (${record.tokenNumber}) confirmed for ${record.customerName} on ${formatDateDdMmYyyy(record.appointmentDate)} ${requestedSlot.label}.`,
+        });
+      } catch (err) {
+        const idx = erp.appointments.indexOf(record);
+        if (idx >= 0) erp.appointments.splice(idx, 1);
+        p3.docSequence.hydrateState(prevDocSeq);
+        if (otpDb) {
+          const rollbackDb = otpDb;
+          await rollbackDb.collection('appointments').doc(sanitizeKey(record.appointmentId)).delete().catch(() => {});
+          if (settings.otpRequired && tokenHash && tokenRecord) {
+            await rollbackDb.collection(APPOINTMENT_BOOKING_TOKENS_COL).doc(tokenHash).set({ ...tokenRecord, consumed: false }).catch(() => {});
+          }
+        } else if (tokenRecord) {
+          tokenRecord.consumed = false;
+        }
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist appointment notification to Cloud Firestore; booking rolled back.';
+        return { errorStatus: status, errorMessage: msg };
+      }
 
       onPersistRuntime?.();
 
@@ -2068,16 +2375,6 @@ export function registerAppointmentRoutes(
     erp.appointmentSettings.holidays.push(record);
     erp.appointmentSettings.holidays.sort((a, b) => a.date.localeCompare(b.date));
 
-    try {
-      await assertRequiredAdminFirestoreWrite(`appointmentSettings/holiday/${record.holidayId}`, () =>
-        syncAppointmentSettingsToFirebase(erp.appointmentSettings)
-      );
-    } catch (err) {
-      erp.appointmentSettings.holidays = prevHolidays;
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return fail(res, err instanceof Error ? err.message : 'Unable to persist holiday record to Cloud Firestore.', status);
-    }
-
     // Check active appointments on this date without deleting/cancelling them!
     const affectedAppointments = erp.appointments
       .filter(
@@ -2089,10 +2386,33 @@ export function registerAppointmentRoutes(
       )
       .map(sanitizeAppointmentForResponse);
 
+    let holNotif:
+      | {
+          id: number;
+          notificationId: string;
+          applicationNo: string;
+          customerId: string;
+          channel: 'DASHBOARD';
+          eventKey: string;
+          recipient: string;
+          recipientUserId: string;
+          recipientUid: string;
+          messagePreview: string;
+          consentChecked: boolean;
+          consentGranted: boolean;
+          status: 'Delivered (Internal)';
+          statusReason: string;
+          isRead: boolean;
+          readAt: null;
+          createdBy: string;
+          createdAt: string;
+        }
+      | null = null;
+
     if (isClosed && affectedAppointments.length > 0) {
       const holNotifId = erp.nextNumericId('notif');
       const holNotificationId = `NOTIF-${holNotifId}`;
-      const holNotif = {
+      holNotif = {
         id: holNotifId,
         notificationId: holNotificationId,
         applicationNo: record.holidayId,
@@ -2113,9 +2433,76 @@ export function registerAppointmentRoutes(
         createdAt: nowIso,
       };
       erp.notifications.unshift(holNotif);
-      await assertRequiredAdminFirestoreWrite(`notifications/${holNotificationId}`, () =>
-        syncNotificationToFirebase(holNotif)
-      );
+    }
+
+    try {
+      const db = !isTestRuntimeWithoutEmulator() ? getFirebaseAdminFirestore() : null;
+      if (db) {
+        await assertRequiredAdminFirestoreWrite(`appointmentSettings/holiday/${record.holidayId}`, async () => {
+          const batch = db.batch();
+          const settingsNow = erp.appointmentSettings.updatedAt || nowIso;
+          batch.set(
+            db.collection('settings').doc('appointmentSettings'),
+            stripUndefinedDeep({
+              ...erp.appointmentSettings,
+              settingKey: 'appointmentSettings',
+              updatedByUid: 'SYSTEM',
+              createdAt: settingsNow,
+              updatedAt: settingsNow,
+            }) as Record<string, unknown>,
+            { merge: true }
+          );
+          if (holNotif) {
+            batch.set(
+              db.collection('notifications').doc(sanitizeKey(holNotif.notificationId)),
+              {
+                notificationId: holNotif.notificationId,
+                id: holNotif.id,
+                applicationNo: holNotif.applicationNo,
+                customerId: holNotif.customerId,
+                channel: holNotif.channel,
+                eventKey: holNotif.eventKey,
+                recipient: holNotif.recipient,
+                messagePreview: holNotif.messagePreview,
+                consentChecked: holNotif.consentChecked,
+                consentGranted: holNotif.consentGranted,
+                status: holNotif.status,
+                statusReason: holNotif.statusReason,
+                recipientUid: holNotif.recipientUid,
+                recipientUserId: holNotif.recipientUserId,
+                isRead: false,
+                readAt: null,
+                createdBy: holNotif.createdBy,
+                createdByUid: holNotif.createdBy,
+                createdAt: holNotif.createdAt,
+                updatedAt: holNotif.createdAt,
+              },
+              { merge: true }
+            );
+          }
+          await batch.commit();
+        });
+      } else {
+        await assertRequiredAdminFirestoreWrite(`appointmentSettings/holiday/${record.holidayId}`, () =>
+          syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+        );
+        if (holNotif) {
+          await assertRequiredAdminFirestoreWrite(`notifications/${holNotif.notificationId}`, () =>
+            syncNotificationToFirebase(holNotif!)
+          );
+        }
+      }
+    } catch (err) {
+      erp.appointmentSettings.holidays = prevHolidays;
+      if (holNotif) {
+        const targetHolNotifId = holNotif.notificationId || `NOTIF-${holNotif.id}`;
+        const notifIdx = erp.notifications.findIndex(
+          (n) => (n.notificationId || `NOTIF-${n.id}`) === targetHolNotifId
+        );
+        if (notifIdx >= 0) erp.notifications.splice(notifIdx, 1);
+      }
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail(res, err instanceof Error ? err.message : 'Unable to persist holiday record to Cloud Firestore.', status);
     }
 
     onPersistRuntime?.();
@@ -2579,12 +2966,24 @@ export function registerAppointmentRoutes(
         return { errorStatus: 503, errorMessage: msg };
       }
 
-      await dispatchAppointmentNotifications({
-        record,
-        eventKey: 'APPOINTMENT_CONFIRMED',
-        actorUserId: actor.userId,
-        messagePreview: `Appointment ${record.appointmentId} (${record.tokenNumber}) confirmed for ${record.customerName} on ${formatDateDdMmYyyy(record.appointmentDate)} ${formatSlotLabel(record.slotStartTime, record.slotEndTime)}.`,
-      });
+      try {
+        await dispatchAppointmentNotifications({
+          record,
+          eventKey: 'APPOINTMENT_CONFIRMED',
+          actorUserId: actor.userId,
+          messagePreview: `Appointment ${record.appointmentId} (${record.tokenNumber}) confirmed for ${record.customerName} on ${formatDateDdMmYyyy(record.appointmentDate)} ${formatSlotLabel(record.slotStartTime, record.slotEndTime)}.`,
+        });
+      } catch (err) {
+        const idx = erp.appointments.indexOf(record);
+        if (idx >= 0) erp.appointments.splice(idx, 1);
+        const db = !isTestRuntimeWithoutEmulator() ? getFirebaseAdminFirestore() : null;
+        if (db) {
+          await db.collection('appointments').doc(sanitizeKey(record.appointmentId)).delete().catch(() => {});
+        }
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist appointment notification to Cloud Firestore.';
+        return { errorStatus: status, errorMessage: msg };
+      }
 
       onPersistRuntime?.();
 
@@ -3039,12 +3438,30 @@ export function registerAppointmentRoutes(
         return { errorStatus: 503, errorMessage: msg };
       }
 
-      await dispatchAppointmentNotifications({
-        record,
-        eventKey: 'APPOINTMENT_RESCHEDULED',
-        actorUserId: actor.userId,
-        messagePreview: `Appointment ${record.appointmentId} rescheduled to ${formatDateDdMmYyyy(record.appointmentDate)} ${formatSlotLabel(record.slotStartTime, record.slotEndTime)} (Token ${record.tokenNumber}).`,
-      });
+      try {
+        await dispatchAppointmentNotifications({
+          record,
+          eventKey: 'APPOINTMENT_RESCHEDULED',
+          actorUserId: actor.userId,
+          messagePreview: `Appointment ${record.appointmentId} rescheduled to ${formatDateDdMmYyyy(record.appointmentDate)} ${formatSlotLabel(record.slotStartTime, record.slotEndTime)} (Token ${record.tokenNumber}).`,
+        });
+      } catch (err) {
+        record.appointmentDate = prevDateVal;
+        record.slotStartTime = prevSlotVal;
+        record.slotEndTime = prevEndVal;
+        record.slotDurationMinutes = prevDurVal;
+        record.tokenNumber = prevTokenNum;
+        record.tokenSequence = prevTokenSeq;
+        record.rescheduledFromDate = prevReschDate;
+        record.rescheduledFromSlot = prevReschSlot;
+        record.status = prevStatusVal;
+        record.updatedAt = prevUpdatedVal;
+        record.auditHistory.length = prevAuditLen;
+        await syncAppointmentToFirebase(record).catch(() => {});
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist reschedule notification to Cloud Firestore.';
+        return { errorStatus: status, errorMessage: msg };
+      }
 
       onPersistRuntime?.();
 
@@ -3140,12 +3557,23 @@ export function registerAppointmentRoutes(
       }
 
       if (targetStatus === 'Cancelled') {
-        await dispatchAppointmentNotifications({
-          record,
-          eventKey: 'APPOINTMENT_CANCELLED',
-          actorUserId: actor.userId,
-          messagePreview: `Appointment ${record.appointmentId} for ${formatDateDdMmYyyy(record.appointmentDate)} has been cancelled. Reason: ${reason}.`,
-        });
+        try {
+          await dispatchAppointmentNotifications({
+            record,
+            eventKey: 'APPOINTMENT_CANCELLED',
+            actorUserId: actor.userId,
+            messagePreview: `Appointment ${record.appointmentId} for ${formatDateDdMmYyyy(record.appointmentDate)} has been cancelled. Reason: ${reason}.`,
+          });
+        } catch (err) {
+          record.status = prevStatus;
+          record.cancelReason = prevCancelReason;
+          record.updatedAt = prevUpdatedAt;
+          record.auditHistory.length = prevAuditLen;
+          await syncAppointmentToFirebase(record).catch(() => {});
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist cancellation notification to Cloud Firestore.';
+          return { errorStatus: status, errorMessage: msg };
+        }
       }
 
       onPersistRuntime?.();
@@ -3171,66 +3599,80 @@ export function registerAppointmentRoutes(
     const assignedCounterCode = sanitizeText(String(req.body?.assignedCounterCode || '')) || null;
     const notes = sanitizeText(String(req.body?.notes || ''));
 
-    const record = erp.appointments.find(
-      (a) => a.appointmentId.toUpperCase() === appointmentId
-    );
-    if (!record) {
-      return fail(res, 'Appointment not found.', 404);
-    }
-    if (!canModifyAppointmentRecord(actor, record)) {
-      return fail(res, 'Forbidden: Appointment is assigned to another staff member.', 403);
-    }
-    const canAssignOthers =
-      securityStore.isMasterAdminUser(actor) ||
-      actor.role === 'ADMIN' ||
-      actor.role === 'MANAGER' ||
-      securityStore.hasPermission(actor, 'appointments', 'ASSIGN');
-    if (!canAssignOthers && assignedStaffId && assignedStaffId.toUpperCase() !== actor.userId.toUpperCase()) {
-      return fail(res, 'Forbidden: Missing appointments.ASSIGN permission to assign appointments to other staff.', 403);
-    }
+    const result = await erp.runAppointmentAtomic(async () => {
+      const record = erp.appointments.find(
+        (a) => a.appointmentId.toUpperCase() === appointmentId
+      );
+      if (!record) {
+        return { errorStatus: 404, errorMessage: 'Appointment not found.' };
+      }
+      if (!canModifyAppointmentRecord(actor, record)) {
+        return { errorStatus: 403, errorMessage: 'Forbidden: Appointment is assigned to another staff member.' };
+      }
+      const canAssignOthers =
+        securityStore.isMasterAdminUser(actor) ||
+        actor.role === 'ADMIN' ||
+        actor.role === 'MANAGER' ||
+        securityStore.hasPermission(actor, 'appointments', 'ASSIGN');
+      if (!canAssignOthers && assignedStaffId && assignedStaffId.toUpperCase() !== actor.userId.toUpperCase()) {
+        return {
+          errorStatus: 403,
+          errorMessage: 'Forbidden: Missing appointments.ASSIGN permission to assign appointments to other staff.',
+        };
+      }
 
-    const staffUser = assignedStaffId ? securityStore.findUserByUserId(assignedStaffId) : undefined;
-    if (assignedStaffId && !staffUser) {
-      return fail(res, 'Selected staff user not found.', 404);
-    }
+      const staffUser = assignedStaffId ? securityStore.findUserByUserId(assignedStaffId) : undefined;
+      if (assignedStaffId && !staffUser) {
+        return { errorStatus: 404, errorMessage: 'Selected staff user not found.' };
+      }
 
-    const prevStaffId = record.assignedStaffId;
-    const prevStaffName = record.assignedStaffName;
-    const prevCounter = record.assignedCounterCode;
-    const prevUpdatedAt = record.updatedAt;
-    const prevAuditLen = record.auditHistory.length;
+      const prevStaffId = record.assignedStaffId;
+      const prevStaffName = record.assignedStaffName;
+      const prevCounter = record.assignedCounterCode;
+      const prevUpdatedAt = record.updatedAt;
+      const prevAuditLen = record.auditHistory.length;
 
-    const prevAssign = `${record.assignedStaffId || 'Unassigned'} / ${record.assignedCounterCode || 'No Counter'}`;
-    record.assignedStaffId = staffUser?.userId || null;
-    record.assignedStaffName = staffUser?.fullName || null;
-    record.assignedCounterCode = assignedCounterCode;
-    record.updatedAt = new Date().toISOString();
-    record.auditHistory.push({
-      at: record.updatedAt,
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: 'STAFF_ASSIGNED',
-      previousValue: prevAssign,
-      newValue: `${record.assignedStaffId || 'Unassigned'} / ${record.assignedCounterCode || 'No Counter'}`,
-      notes: notes || undefined,
+      const prevAssign = `${record.assignedStaffId || 'Unassigned'} / ${record.assignedCounterCode || 'No Counter'}`;
+      record.assignedStaffId = staffUser?.userId || null;
+      record.assignedStaffName = staffUser?.fullName || null;
+      record.assignedCounterCode = assignedCounterCode;
+      record.updatedAt = new Date().toISOString();
+      record.auditHistory.push({
+        at: record.updatedAt,
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'STAFF_ASSIGNED',
+        previousValue: prevAssign,
+        newValue: `${record.assignedStaffId || 'Unassigned'} / ${record.assignedCounterCode || 'No Counter'}`,
+        notes: notes || undefined,
+      });
+
+      try {
+        await assertRequiredAdminFirestoreWrite(`appointments/${record.appointmentId}`, () =>
+          syncAppointmentToFirebase(record)
+        );
+      } catch (err) {
+        record.assignedStaffId = prevStaffId;
+        record.assignedStaffName = prevStaffName;
+        record.assignedCounterCode = prevCounter;
+        record.updatedAt = prevUpdatedAt;
+        record.auditHistory.length = prevAuditLen;
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return {
+          errorStatus: status,
+          errorMessage: err instanceof Error ? err.message : 'Unable to persist assignment to Cloud Firestore.',
+        };
+      }
+
+      onPersistRuntime?.();
+      return { record };
     });
 
-    try {
-      await assertRequiredAdminFirestoreWrite(`appointments/${record.appointmentId}`, () =>
-        syncAppointmentToFirebase(record)
-      );
-    } catch (err) {
-      record.assignedStaffId = prevStaffId;
-      record.assignedStaffName = prevStaffName;
-      record.assignedCounterCode = prevCounter;
-      record.updatedAt = prevUpdatedAt;
-      record.auditHistory.length = prevAuditLen;
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return fail(res, err instanceof Error ? err.message : 'Unable to persist assignment to Cloud Firestore.', status);
+    if ('errorStatus' in result && result.errorStatus) {
+      return fail(res, result.errorMessage, result.errorStatus);
     }
 
-    onPersistRuntime?.();
-
+    const { record } = result as { record: AppointmentRecord };
     return ok(
       res,
       { appointment: sanitizeAppointmentForResponse(record) },

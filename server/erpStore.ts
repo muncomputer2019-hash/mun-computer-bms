@@ -1133,7 +1133,11 @@ export class ErpStore {
     const appDocs = this.documents.filter(
       (d) => d.applicationNo === app.applicationNo && !d.deletedAt
     );
-    const reqDefs = (app.serviceSnapshot.requiredDocsSnapshot || []).filter((d) => d.enabled);
+    const reqDefs = (app.serviceSnapshot.requiredDocsSnapshot || []).filter(
+      (d) => d.enabled !== false
+    );
+    const mandatoryDefs = reqDefs.filter((d) => d.required !== false);
+    const optionalDefs = reqDefs.filter((d) => d.required === false);
 
     let verifiedCount = 0;
     let pendingCount = 0;
@@ -1145,17 +1149,43 @@ export class ErpStore {
       else if (doc.verificationStatus === 'Rejected') rejectedCount += 1;
     }
 
+    const activeSatisfyingDocs = appDocs.filter((d) => d.verificationStatus !== 'Rejected');
+    const isDefSatisfied = (def: ServiceRequiredDocumentDef) => {
+      const defKey = String(def.docKey || '').trim().toLowerCase();
+      const defCat = String(def.category || '').trim().toLowerCase();
+      return activeSatisfyingDocs.some((doc) => {
+        const docKey = String(doc.docKey || '').trim().toLowerCase();
+        const docCat = String(doc.category || '').trim().toLowerCase();
+        if (defKey && docKey === defKey) return true;
+        if (
+          defKey === 'applicant_id_proof' &&
+          (docKey === 'aadhaar_copy' ||
+            docCat.includes('aadhaar') ||
+            docCat.includes('identity'))
+        ) {
+          return true;
+        }
+        if (defCat && docCat === defCat) return true;
+        return false;
+      });
+    };
+
+    const missingRequiredDefs = mandatoryDefs.filter((def) => !isDefSatisfied(def));
+    const uploadedMandatoryCount = mandatoryDefs.length - missingRequiredDefs.length;
+    const missingRequiredLabels = missingRequiredDefs.map((d) => d.label);
+
     return {
-      requiredDocuments: 0,
-      optionalDocuments: reqDefs.length,
+      requiredDocuments: mandatoryDefs.length,
+      optionalDocuments: optionalDefs.length,
       uploadedDocuments: appDocs.length,
-      uploadedMandatoryCount: 0,
+      uploadedMandatoryCount,
       verifiedDocuments: verifiedCount,
       pendingVerification: pendingCount,
       rejectedDocuments: rejectedCount,
-      missingCount: 0,
-      missingRequiredLabels: [] as string[],
-      isSubmissionReady: true,
+      missingCount: missingRequiredLabels.length,
+      missingRequiredLabels,
+      isSubmissionReady:
+        missingRequiredLabels.length === 0 || Boolean(app.mandatoryDocExceptionReason?.trim()),
     };
   }
 

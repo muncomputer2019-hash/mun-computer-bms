@@ -2633,7 +2633,65 @@ export async function findAndRefreshUserByIdentifierFromFirebase(
       }
     }
 
-    const colSnap = await firestore.collection('auth_users').get();
+    const colRef = firestore.collection('auth_users') as unknown as {
+      get: () => Promise<{ forEach: (cb: (doc: { data: () => unknown }) => void) => void }>;
+      where?: (
+        field: string,
+        op: string,
+        val: unknown
+      ) => {
+        limit?: (n: number) => { get: () => Promise<{ forEach: (cb: (doc: { data: () => unknown }) => void) => void }> };
+        get: () => Promise<{ forEach: (cb: (doc: { data: () => unknown }) => void) => void }>;
+      };
+    };
+
+    if (typeof colRef.where === 'function') {
+      const queryField = async (field: string, value: string): Promise<ServerUser | undefined> => {
+        const q = colRef.where!(field, '==', value);
+        const snap = await (typeof q.limit === 'function' ? q.limit(5).get() : q.get());
+        let found: ServerUser | undefined;
+        snap.forEach((docSnap) => {
+          if (found) return;
+          const rec = docSnap.data() as Partial<ServerUser>;
+          const applied = applyFirestoreUserRecord(target, rec);
+          if (applied && doesUserMatchIdentifier(applied, clean)) {
+            found = applied;
+          }
+        });
+        return found;
+      };
+
+      if (clean.includes('@')) {
+        const lowerEmail = clean.toLowerCase();
+        const byLower = await queryField('email', lowerEmail);
+        if (byLower) return byLower;
+        if (clean !== lowerEmail) {
+          const byExact = await queryField('email', clean);
+          if (byExact) return byExact;
+        }
+        return findLocalUserByIdentifier(target.users, clean);
+      }
+
+      if (cleanDigits.length >= 10) {
+        const last10 = cleanDigits.slice(-10);
+        const byMobile = await queryField('mobile', last10);
+        if (byMobile) return byMobile;
+        if (clean !== last10) {
+          const byRawMobile = await queryField('mobile', clean);
+          if (byRawMobile) return byRawMobile;
+          const byPrefixed = await queryField('mobile', `+91${last10}`);
+          if (byPrefixed) return byPrefixed;
+        }
+        return findLocalUserByIdentifier(target.users, clean);
+      }
+
+      const upperId = normalizeAuthUserId(clean);
+      const byUserId = await queryField('userId', upperId);
+      if (byUserId) return byUserId;
+      return findLocalUserByIdentifier(target.users, clean);
+    }
+
+    const colSnap = await colRef.get();
     const matchedUsers: ServerUser[] = [];
     colSnap.forEach((docSnap) => {
       const rec = docSnap.data() as Partial<ServerUser>;

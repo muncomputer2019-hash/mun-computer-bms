@@ -346,7 +346,7 @@ export async function resequenceServicesDisplayOrderInFirestore(
   return 0;
 }
 
-export async function syncMissingCatalogToFirestore(_params: {
+export async function syncMissingCatalogToFirestore(params: {
   categories: ServiceCategoryItem[];
   subcategories: ServiceSubcategoryItem[];
   services: ErpServiceItem[];
@@ -365,13 +365,47 @@ export async function syncMissingCatalogToFirestore(_params: {
       rehomedServices: 0,
     };
   }
-  // Master catalog seeding and Firestore persistence are handled server-side by /api/erp/services/sync-catalog.
-  emitApiSyncTopic(API_SYNC_TOPICS.services);
+  const beforeCats = new Set(params.categories.map((c) => c.code));
+  const beforeSubs = new Set(params.subcategories.map((s) => s.code));
+  const beforeSvcsById = new Map<string, ErpServiceItem>();
+  for (const svc of params.services) {
+    if (!svc.deletedAt) {
+      beforeSvcsById.set(svc.serviceId, svc);
+    }
+  }
+
+  const syncRes = await erpApi.syncCatalog675(Boolean(params.restoreDeleted));
+  const [afterCatsRes, afterSubsRes, afterSvcsRes] = await Promise.all([
+    erpApi.listServiceCategories(),
+    erpApi.listServiceSubcategories(),
+    erpApi.listServices(),
+  ]);
+
+  const createdCategories = afterCatsRes.data.filter((c) => !beforeCats.has(c.code)).length;
+  const createdSubcategories = afterSubsRes.data.filter((s) => !beforeSubs.has(s.code)).length;
+  const createdServices = afterSvcsRes.data.filter(
+    (s) => !s.deletedAt && !beforeSvcsById.has(s.serviceId)
+  ).length;
+  const rehomedServices = afterSvcsRes.data.filter((s) => {
+    const prev = beforeSvcsById.get(s.serviceId);
+    return Boolean(prev && prev.categoryId !== s.categoryId);
+  }).length;
+
+  recordCloudSyncSuccess();
+  if (
+    createdCategories > 0 ||
+    createdSubcategories > 0 ||
+    createdServices > 0 ||
+    rehomedServices > 0 ||
+    Number(syncRes.data?.servicesCount ?? 0) !== beforeSvcsById.size
+  ) {
+    emitApiSyncTopic(API_SYNC_TOPICS.services);
+  }
   return {
-    createdCategories: 0,
-    createdSubcategories: 0,
-    createdServices: 0,
-    rehomedServices: 0,
+    createdCategories,
+    createdSubcategories,
+    createdServices,
+    rehomedServices,
   };
 }
 
