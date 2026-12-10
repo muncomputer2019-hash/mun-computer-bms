@@ -1548,6 +1548,63 @@ export function registerErpRoutes(
       ) {
         return fail(res, 'Mobile verification OTP token is invalid or not verified.', 422);
       }
+
+      const verifiedTargetNorm = normalizePhone(challenge.target);
+      if (!verifiedTargetNorm) {
+        return fail(res, 'Mobile verification OTP target is invalid.', 422);
+      }
+      const hasNewMobile = typeof newMobile === 'string' && newMobile.trim().length > 0;
+      const hasNewWhatsapp = typeof newWhatsapp === 'string' && newWhatsapp.trim().length > 0;
+      const newMobileNorm = hasNewMobile ? normalizePhone(newMobile) : '';
+      const newWhatsappNorm = hasNewWhatsapp ? normalizePhone(newWhatsapp) : '';
+      const existingMobileNorm = normalizePhone(customer.mobile);
+      const existingWhatsappNorm = normalizePhone(customer.whatsapp);
+      const mobileChanging = hasNewMobile && newMobileNorm !== existingMobileNorm;
+      const whatsappChanging = hasNewWhatsapp && newWhatsappNorm !== existingWhatsappNorm;
+
+      if (mobileChanging && newMobileNorm !== verifiedTargetNorm) {
+        return fail(
+          res,
+          'Mobile verification OTP token does not match the submitted new mobile number.',
+          422
+        );
+      }
+      if (whatsappChanging && newWhatsappNorm !== verifiedTargetNorm) {
+        return fail(
+          res,
+          'Mobile verification OTP token does not match the submitted new WhatsApp number.',
+          422
+        );
+      }
+      if (!mobileChanging && !whatsappChanging) {
+        if (hasNewMobile && newMobileNorm !== verifiedTargetNorm) {
+          return fail(
+            res,
+            'Mobile verification OTP token does not match the customer mobile number.',
+            422
+          );
+        }
+        if (!hasNewMobile && hasNewWhatsapp && newWhatsappNorm !== verifiedTargetNorm) {
+          return fail(
+            res,
+            'Mobile verification OTP token does not match the customer WhatsApp number.',
+            422
+          );
+        }
+        if (
+          !hasNewMobile &&
+          !hasNewWhatsapp &&
+          verifiedTargetNorm !== existingMobileNorm &&
+          verifiedTargetNorm !== existingWhatsappNorm
+        ) {
+          return fail(
+            res,
+            'Mobile verification OTP token does not match this customer contact number.',
+            422
+          );
+        }
+      }
+
       consumedVerificationToken = tokenId;
       prevOtpChallengeSnap = structuredClone(challenge);
       verifiedByOtp = true;

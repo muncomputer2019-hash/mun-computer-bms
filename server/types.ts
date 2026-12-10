@@ -130,6 +130,8 @@ export interface ServerUser {
   customRoleCode?: string;
   /** Encrypted Base32 Google Authenticator (TOTP) secret (AES-256-GCM) */
   totpSecretEncrypted?: string;
+  /** Encrypted staged TOTP secret awaiting /totp/confirm-setup verification */
+  pendingTotpSecretEncrypted?: string;
   totpEnabled?: boolean;
   totpEnrolledAt?: string;
   lastTotpStepUsed?: number;

@@ -34427,22 +34427,107 @@ var bcryptjs_default = {
 
 // server/captchaCrypto.ts
 var import_node_crypto = __toESM(require("node:crypto"), 1);
-function isExplicitProductionEnv() {
-  return process.env.NODE_ENV === "production" || process.env.VERCEL_ENV === "production" || process.env.APP_ENV === "production";
+
+// server/runtimeEnv.ts
+function readTrimmedEnv(name) {
+  return typeof process !== "undefined" ? String(process.env?.[name] || "").trim() : "";
 }
-function isTestOrEmulatorDevRuntime() {
-  if (process.env.NODE_ENV === "test" || Boolean(process.env.NODE_TEST_CONTEXT) || Boolean(process.env.VITEST)) {
+function readLowerEnv(name) {
+  return readTrimmedEnv(name).toLowerCase();
+}
+function isAiStudioPreviewHostEnv() {
+  const kService = readLowerEnv("K_SERVICE");
+  if (kService.startsWith("ais-")) {
     return true;
   }
-  return !isExplicitProductionEnv();
+  const appUrl = readTrimmedEnv("APP_URL");
+  const sharedAppUrl = readTrimmedEnv("SHARED_APP_URL");
+  if (/^https?:\/\/ais-(dev|pre)-/i.test(appUrl) || /^https?:\/\/ais-(dev|pre)-/i.test(sharedAppUrl)) {
+    return true;
+  }
+  if (readTrimmedEnv("AI_STUDIO")) {
+    return true;
+  }
+  return false;
+}
+function getRuntimeEnvironment() {
+  const nodeEnv = readLowerEnv("NODE_ENV");
+  const vercelEnv = readLowerEnv("VERCEL_ENV");
+  const appEnv = readLowerEnv("APP_ENV");
+  const vercelFlag = readLowerEnv("VERCEL");
+  if (appEnv === "staging" || appEnv === "stage" || vercelEnv === "staging") {
+    return "staging";
+  }
+  if (appEnv === "preview" || vercelEnv === "preview") {
+    return "preview";
+  }
+  if (nodeEnv === "production" || vercelEnv === "production" || appEnv === "production") {
+    return "production";
+  }
+  if ((appEnv === "local_dev" || appEnv === "local" || appEnv === "development") && nodeEnv !== "test") {
+    return "local_dev";
+  }
+  if (nodeEnv === "test" || Boolean(readTrimmedEnv("NODE_TEST_CONTEXT")) || Boolean(readTrimmedEnv("VITEST"))) {
+    return "test";
+  }
+  if (isAiStudioPreviewHostEnv() || vercelFlag === "1" || vercelFlag === "true") {
+    return "preview";
+  }
+  return "local_dev";
+}
+function isExplicitProductionEnv() {
+  return getRuntimeEnvironment() === "production";
+}
+function isStagingEnv() {
+  return getRuntimeEnvironment() === "staging";
+}
+function isPreviewEnv() {
+  return getRuntimeEnvironment() === "preview";
+}
+function isLocalDevEnv() {
+  return getRuntimeEnvironment() === "local_dev";
+}
+function isTestRunnerEnv() {
+  return getRuntimeEnvironment() === "test";
+}
+function isEphemeralDevAuthAllowed() {
+  const runtimeEnv = getRuntimeEnvironment();
+  if (runtimeEnv === "production" || runtimeEnv === "staging" || runtimeEnv === "preview") {
+    return false;
+  }
+  const rawOptIn = readLowerEnv("ALLOW_EPHEMERAL_DEV_AUTH");
+  if (runtimeEnv === "local_dev") {
+    return rawOptIn === "true";
+  }
+  if (rawOptIn === "false" || rawOptIn === "0") {
+    return false;
+  }
+  return true;
+}
+
+// server/captchaCrypto.ts
+function hasConfiguredServerSecret() {
+  return Boolean((process.env.SESSION_SECRET || process.env.JWT_SECRET || "").trim());
+}
+function isUsingDevServerSecretFallback(opts) {
+  if (hasConfiguredServerSecret()) {
+    return false;
+  }
+  if (isExplicitProductionEnv() || isStagingEnv()) {
+    return false;
+  }
+  if (opts?.enforceProduction) {
+    return !isExplicitProductionEnv() && !isStagingEnv();
+  }
+  const runtimeEnv = getRuntimeEnvironment();
+  return runtimeEnv === "local_dev" || runtimeEnv === "preview" || runtimeEnv === "test" || isTestRunnerEnv();
 }
 function getServerSecret(opts) {
   const configured = (process.env.SESSION_SECRET || process.env.JWT_SECRET || "").trim();
   if (configured) {
     return configured;
   }
-  const allowDevFallback = opts?.enforceProduction ? !isExplicitProductionEnv() : isTestOrEmulatorDevRuntime();
-  if (allowDevFallback) {
+  if (isUsingDevServerSecretFallback(opts)) {
     return import_node_crypto.default.createHash("sha256").update("mun-computer-phase02-dev-secret-key").digest("hex");
   }
   throw new Error(
@@ -34795,16 +34880,23 @@ function validateEncryptionConfiguration(opts) {
   const prevTotp = parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS);
   const prevData = parseSecretList(process.env.DATA_ENCRYPTION_KEY_PREVIOUS);
   const prevSess = parseSecretList(process.env.SESSION_SECRET_PREVIOUS);
+  const runtimeEnvironment = getRuntimeEnvironment();
   const isProd = isExplicitProductionEnv();
-  const usingDevFallback = !sessionSecret && !isProd;
+  const isStrictSecretEnv = isProd || isStagingEnv();
+  const sessionSecretConfigured = hasConfiguredServerSecret();
+  const usingDevFallback = isUsingDevServerSecretFallback();
   const errors = [];
   const warnings = [];
-  if (isProd && !sessionSecret) {
+  if (isStrictSecretEnv && !sessionSecretConfigured) {
     errors.push(
-      "Production security secret is missing: configure SESSION_SECRET (or JWT_SECRET) in server environment variables."
+      `Security secret is missing in ${runtimeEnvironment}: configure SESSION_SECRET (or JWT_SECRET) in server environment variables.`
+    );
+  } else if (!sessionSecretConfigured && usingDevFallback) {
+    warnings.push(
+      "SESSION_SECRET (or JWT_SECRET) is not configured; using non-production development fallback secret."
     );
   }
-  if (isProd && !totpKey) {
+  if (isStrictSecretEnv && !totpKey) {
     warnings.push(
       "TOTP_ENCRYPTION_KEY is not configured; falling back to derived SERVER_SECRET encryption key."
     );
@@ -34812,12 +34904,14 @@ function validateEncryptionConfiguration(opts) {
   let activeTotpKeySource = "SERVER_SECRET";
   if (totpKey) {
     activeTotpKeySource = "TOTP_ENCRYPTION_KEY";
-  } else if (isProd && !sessionSecret) {
+  } else if (isStrictSecretEnv && !sessionSecretConfigured) {
     activeTotpKeySource = "MISSING";
   }
   const result = {
     valid: errors.length === 0,
     isProduction: isProd,
+    runtimeEnvironment,
+    sessionSecretConfigured,
     usingDevFallback,
     totpEncryptionKeyConfigured: totpKey.length > 0,
     dataEncryptionKeyConfigured: dataKey.length > 0,
@@ -39249,6 +39343,7 @@ var ErpStore = class {
 };
 
 // server/firebaseAdminDb.ts
+var PRODUCTION_FIREBASE_PROJECT_ID = "appmuncomputerorg";
 var ENABLE_FIREBASE_STORAGE = false;
 var SINGLE_DESIGNATED_ADMIN_EMAIL = "sarminakhatun482@gmail.com";
 var SINGLE_DESIGNATED_ADMIN_NAME = "SARMINA KHATUN";
@@ -39265,9 +39360,15 @@ var FirestorePersistenceError = class extends Error {
     this.code = code;
   }
 };
-var testFirestoreAdapter = null;
-var testStorageAdapter = null;
+var globalStoreRef = globalThis;
+var testStorageAdapter = globalStoreRef.__munStorageTestAdapter ?? null;
 var lastStorageVerifyCache = null;
+function getFirestoreTestAdapter() {
+  return globalStoreRef.__munFirestoreTestAdapter ?? null;
+}
+function getStorageTestAdapter() {
+  return globalStoreRef.__munStorageTestAdapter ?? testStorageAdapter;
+}
 function isBackendStoragePolicyEnabled() {
   const raw = (process.env.ENABLE_FIREBASE_STORAGE || "").trim().toLowerCase();
   if (raw === "false" || raw === "0" || raw === "off") {
@@ -39276,10 +39377,43 @@ function isBackendStoragePolicyEnabled() {
   return true;
 }
 function isTestRuntimeWithoutEmulator() {
-  if (testFirestoreAdapter) {
+  if (getFirestoreTestAdapter()) {
     return false;
   }
-  return (process.env.NODE_ENV === "test" || Boolean(process.env.NODE_TEST_CONTEXT)) && !process.env.FIRESTORE_EMULATOR_HOST;
+  return getRuntimeEnvironment() === "test" && !process.env.FIRESTORE_EMULATOR_HOST;
+}
+function isAuthoritativeFirestoreRequired() {
+  if (getFirestoreTestAdapter() || process.env.FIRESTORE_EMULATOR_HOST) {
+    return true;
+  }
+  return !isEphemeralDevAuthAllowed();
+}
+function isAuthoritativeAuthPersistenceAvailable() {
+  if (getFirestoreTestAdapter()) {
+    return true;
+  }
+  const init = ensureFirebaseAdminInitialized();
+  return Boolean(init.enabled && init.firestore);
+}
+function buildAuthoritativeAuthPersistenceError(context = "authentication") {
+  const runtimeEnv = getRuntimeEnvironment();
+  const safeReason = lastInitError ? ` (${redactSensitiveErrorText(lastInitError)})` : "";
+  return new FirestorePersistenceError(
+    `Authoritative Firestore persistence is unavailable for ${context} in "${runtimeEnv}" environment${safeReason}. Authentication fails closed without ephemeral starter accounts.`,
+    503,
+    "AUTH_PERSISTENCE_UNAVAILABLE"
+  );
+}
+async function assertAuthoritativeAuthPersistenceAsync(context = "authentication") {
+  if (!isAuthoritativeFirestoreRequired()) {
+    return;
+  }
+  if (!getFirestoreTestAdapter()) {
+    await preloadFirebaseAdminModules();
+  }
+  if (!isAuthoritativeAuthPersistenceAvailable()) {
+    throw buildAuthoritativeAuthPersistenceError(context);
+  }
 }
 var preloadedRuntimeModules = {};
 var preloadPromise = null;
@@ -39570,7 +39704,7 @@ function validateAdminTargetProjectAlignment(serviceAccountProjectId, expectedPr
   return { ok: true };
 }
 function shouldUseApplicationDefaultCredentials() {
-  if (process.env.NODE_ENV === "test" && !process.env.FIRESTORE_EMULATOR_HOST) {
+  if (getRuntimeEnvironment() === "test" && !process.env.FIRESTORE_EMULATOR_HOST) {
     return (process.env.FIREBASE_USE_ADC || "").trim().toLowerCase() === "true";
   }
   return Boolean(
@@ -39578,17 +39712,19 @@ function shouldUseApplicationDefaultCredentials() {
   );
 }
 function ensureFirebaseAdminInitialized() {
-  if (testFirestoreAdapter) {
-    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter || storageInstance);
+  const activeTestAdapter = getFirestoreTestAdapter();
+  const activeStorageAdapter = getStorageTestAdapter();
+  if (activeTestAdapter) {
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(activeStorageAdapter || storageInstance);
     return {
       enabled: true,
       app: adminAppInstance,
-      firestore: testFirestoreAdapter,
-      storage: testStorageAdapter ?? storageInstance
+      firestore: activeTestAdapter,
+      storage: activeStorageAdapter ?? storageInstance
     };
   }
   if (initAttempted) {
-    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter || storageInstance);
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(activeStorageAdapter || storageInstance);
     return {
       enabled: initialized,
       app: adminAppInstance,
@@ -39613,7 +39749,7 @@ function ensureFirebaseAdminInitialized() {
     lastInitError = alignmentCheck.error || "Mismatched Firebase Admin project configuration.";
     initialized = false;
     storageInstance = null;
-    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter);
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(activeStorageAdapter);
     return { enabled: false, app: null, firestore: null, storage: null };
   }
   const candidateProjectId = saProjectId || resolveDefaultProjectId();
@@ -39621,10 +39757,22 @@ function ensureFirebaseAdminInitialized() {
   resolvedStorageBucket = resolveDefaultStorageBucket(candidateProjectId);
   const firestoreDbId = resolveFirestoreDatabaseId(candidateProjectId);
   resolvedDbId = firestoreDbId || "(default)";
+  const runtimeEnv = getRuntimeEnvironment();
+  const hasEmulator = Boolean((process.env.FIRESTORE_EMULATOR_HOST || "").trim());
+  if ((runtimeEnv === "preview" || runtimeEnv === "local_dev") && !hasEmulator && candidateProjectId === PRODUCTION_FIREBASE_PROJECT_ID) {
+    resolvedAuthMode = "unconfigured";
+    initialized = false;
+    adminAppInstance = null;
+    firestoreInstance = null;
+    storageInstance = null;
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(activeStorageAdapter);
+    lastInitError = `Blocked connection to Production Firebase project (${PRODUCTION_FIREBASE_PROJECT_ID}) from ${runtimeEnv} environment without FIRESTORE_EMULATOR_HOST. Use an isolated staging/dev Firebase project or Firestore Emulator.`;
+    return { enabled: false, app: null, firestore: null, storage: null };
+  }
   if (!serviceAccount && !useAdc) {
     resolvedAuthMode = "unconfigured";
     storageInstance = null;
-    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter);
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(activeStorageAdapter);
     return { enabled: false, app: null, firestore: null, storage: null };
   }
   try {
@@ -39708,7 +39856,10 @@ function logSafeFirestoreSyncError(context, err) {
 }
 var FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS = 8e3;
 async function assertRequiredAdminFirestoreWrite(context, writeFn) {
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError(context);
+    }
     return;
   }
   let timeoutId;
@@ -39738,12 +39889,16 @@ async function assertRequiredAdminFirestoreWrite(context, writeFn) {
   }
 }
 async function requireAdminFirestore(area = "operation") {
-  if (testFirestoreAdapter) {
-    return testFirestoreAdapter;
+  const activeTestAdapter = getFirestoreTestAdapter();
+  if (activeTestAdapter) {
+    return activeTestAdapter;
   }
   await preloadFirebaseAdminModules();
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   if (!enabled || !firestore) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError(area);
+    }
     throw new FirestorePersistenceError(
       lastInitError || `Cloud Firestore Admin SDK is not initialized (${area}). Configure Firebase Admin credentials/ADC.`,
       503,
@@ -39753,7 +39908,7 @@ async function requireAdminFirestore(area = "operation") {
   return firestore;
 }
 function isFirebaseAdminActive() {
-  if (testFirestoreAdapter) return true;
+  if (getFirestoreTestAdapter()) return true;
   return ensureFirebaseAdminInitialized().enabled;
 }
 function getFirebaseAdminFirestore() {
@@ -39761,12 +39916,13 @@ function getFirebaseAdminFirestore() {
 }
 function getFirebaseAdminStorage() {
   if (!isBackendStoragePolicyEnabled()) return null;
-  if (testStorageAdapter) return testStorageAdapter;
+  const activeStorageAdapter = getStorageTestAdapter();
+  if (activeStorageAdapter) return activeStorageAdapter;
   return ensureFirebaseAdminInitialized().storage;
 }
 function isFirebaseStorageInitialized() {
   if (!isBackendStoragePolicyEnabled()) return false;
-  if (testStorageAdapter) return true;
+  if (getStorageTestAdapter()) return true;
   return Boolean(ensureFirebaseAdminInitialized().storage);
 }
 var TOKEN_VERIFIER_APP_NAME = "mun-firebase-idtoken-verifier";
@@ -39778,6 +39934,9 @@ async function verifyFirebaseIdToken(idToken) {
   try {
     await preloadFirebaseAdminModules();
     const cfg = getResolvedFirebaseAdminConfig();
+    if ((isPreviewEnv() || isLocalDevEnv()) && !process.env.FIRESTORE_EMULATOR_HOST && cfg.projectId === PRODUCTION_FIREBASE_PROJECT_ID) {
+      return null;
+    }
     const { app } = ensureFirebaseAdminInitialized();
     if (!app && !cfg.projectId) {
       return null;
@@ -39845,6 +40004,9 @@ async function fetchFirestoreUserDocWithIdToken(uid, idToken) {
   if (!cleanUid || !cleanToken) return null;
   const cfg = getResolvedFirebaseAdminConfig();
   if (!cfg.projectId) return null;
+  if ((isPreviewEnv() || isLocalDevEnv()) && !process.env.FIRESTORE_EMULATOR_HOST && cfg.projectId === PRODUCTION_FIREBASE_PROJECT_ID) {
+    return null;
+  }
   try {
     const dbId = cfg.firestoreDatabaseId || "(default)";
     const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
@@ -40271,7 +40433,7 @@ function toFirestoreChallengeDocId(prefix, rawId) {
   return `${prefix}_${digest2}`;
 }
 async function syncUserRecordToFirebase(user, opts) {
-  if (isTestRuntimeWithoutEmulator()) return;
+  if (!isFirebaseAdminActive() && !isAuthoritativeFirestoreRequired()) return;
   const firestore = await requireAdminFirestore("auth user write");
   const normalizedUserId = normalizeAuthUserId(user.userId) || String(user.userId || "").trim();
   const safeId = sanitizeKey(normalizedUserId);
@@ -40350,7 +40512,7 @@ async function syncUserRecordToFirebase(user, opts) {
   }
 }
 async function syncSessionRecordToFirebase(session) {
-  if (isTestRuntimeWithoutEmulator()) return;
+  if (!isFirebaseAdminActive() && !isAuthoritativeFirestoreRequired()) return;
   const firestore = await requireAdminFirestore("auth session write");
   const safeKey = sanitizeKey(session.tokenHash);
   const payload = {
@@ -40377,8 +40539,17 @@ async function syncSessionRecordToFirebase(session) {
   }
 }
 async function getActiveSecurityChallengeFirestore() {
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) return null;
-  await preloadFirebaseAdminModules();
+  if (!getFirestoreTestAdapter()) {
+    await preloadFirebaseAdminModules();
+  }
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError("auth challenge");
+    }
+    return null;
+  }
+  const activeTestAdapter = getFirestoreTestAdapter();
+  if (activeTestAdapter) return activeTestAdapter;
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   return enabled && firestore ? firestore : null;
 }
@@ -40416,7 +40587,7 @@ async function consumeCaptchaNonceInFirebase(nonce, expiresAt) {
   return true;
 }
 async function syncAuthChallengeToFirebase(challenge) {
-  if (isTestRuntimeWithoutEmulator()) return;
+  if (!isFirebaseAdminActive() && !isAuthoritativeFirestoreRequired()) return;
   const firestore = await requireAdminFirestore("auth challenge write");
   const safeId = toFirestoreChallengeDocId("ac", challenge.id);
   const payload = Object.fromEntries(
@@ -40759,7 +40930,8 @@ function applyFirestoreUserRecord(target, rec) {
     const recHasChangedPwd = typeof rec.passwordHash === "string" && rec.passwordHash.length > 0 && !seededHashes.has(rec.passwordHash) || rec.passwordChanged === true || rec.mustChangePassword === false && rec.isFirstLogin === false;
     const recPwdTime = Date.parse(String(rec.passwordChangedAt || ""));
     const curPwdTime = Date.parse(String(existing.passwordChangedAt || ""));
-    const canOverwritePassword = existingChanged ? !recIsSeed && (!Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime) : recHasChangedPwd || !Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime;
+    const pwdTimestampMatchesOrNewer = !Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime || Number.isFinite(recPwdTime) && recPwdTime === curPwdTime && typeof rec.passwordHash === "string" && rec.passwordHash.length > 0 && rec.passwordHash !== existing.passwordHash;
+    const canOverwritePassword = existingChanged ? !recIsSeed && pwdTimestampMatchesOrNewer : recHasChangedPwd || pwdTimestampMatchesOrNewer;
     if (canOverwritePassword) {
       if (typeof rec.passwordHash === "string" && rec.passwordHash) {
         existing.passwordHash = rec.passwordHash;
@@ -40795,8 +40967,25 @@ function applyFirestoreUserRecord(target, rec) {
       existing.recoveryCodeHashes = rec.recoveryCodeHashes;
     }
     if (rec.status) existing.status = rec.status;
+    const isProtectedDesignatedAccount = upperId === "MC2627110001" || upperId === "MC2627110002";
     const normalizedExistingMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
-    if (normalizedExistingMobile && !existing.mobile) {
+    if (!isProtectedDesignatedAccount) {
+      if (typeof rec.fullName === "string" && rec.fullName.trim()) {
+        existing.fullName = rec.fullName.trim();
+      }
+      if (typeof rec.email === "string" && rec.email.trim()) {
+        const cleanEmail = rec.email.trim();
+        if (cleanEmail.toLowerCase() !== SINGLE_DESIGNATED_ADMIN_EMAIL) {
+          existing.email = cleanEmail;
+        }
+      }
+      if (normalizedExistingMobile) {
+        existing.mobile = normalizedExistingMobile;
+      }
+      if (typeof rec.role === "string" && rec.role.trim()) {
+        existing.role = rec.role === "ADMIN" ? "STAFF" : rec.role;
+      }
+    } else if (normalizedExistingMobile && !existing.mobile) {
       existing.mobile = normalizedExistingMobile;
     }
     if (typeof rec.firebaseUid === "string" && rec.firebaseUid && !existing.firebaseUid) {
@@ -40915,17 +41104,50 @@ function applyFirestoreUserRecord(target, rec) {
   }
   return void 0;
 }
+function doesUserMatchIdentifier(user, cleanIdentifier) {
+  const clean = cleanIdentifier.trim();
+  if (!clean) return false;
+  const upperNormalized = normalizeAuthUserId(clean);
+  if (normalizeAuthUserId(user.userId) === upperNormalized) {
+    return true;
+  }
+  if (user.email && user.email.trim().toLowerCase() === clean.toLowerCase()) {
+    return true;
+  }
+  const cleanDigits = clean.replace(/\D/g, "");
+  if (cleanDigits.length >= 10 && user.mobile) {
+    const userDigits = String(user.mobile).replace(/\D/g, "");
+    if (userDigits.length >= 10 && userDigits.slice(-10) === cleanDigits.slice(-10)) {
+      return true;
+    }
+  }
+  return false;
+}
+function findLocalUserByIdentifier(users, cleanIdentifier) {
+  return users.find((u) => doesUserMatchIdentifier(u, cleanIdentifier));
+}
 async function refreshUserRecordFromFirebase(target, userId) {
   const cleanId = String(userId || "").trim();
   if (!cleanId) return void 0;
   const upperId = normalizeAuthUserId(cleanId);
   const localMatch = target.users.find((u) => normalizeAuthUserId(u.userId) === upperId);
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+  if (!getFirestoreTestAdapter()) {
+    await preloadFirebaseAdminModules();
+  }
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError("auth user lookup");
+    }
     return localMatch;
   }
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return localMatch;
+  const activeTestAdapter = getFirestoreTestAdapter();
+  const firestore = activeTestAdapter ?? ensureFirebaseAdminInitialized().firestore;
+  if (!firestore) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError("auth user lookup");
+    }
+    return localMatch;
+  }
   try {
     let snap = await firestore.collection("auth_users").doc(sanitizeKey(upperId)).get();
     if (!snap.exists && cleanId !== upperId) {
@@ -40938,15 +41160,95 @@ async function refreshUserRecordFromFirebase(target, userId) {
     throw formatAdminFirestoreError(`auth_users/${sanitizeKey(upperId)}`, err);
   }
 }
+async function findAndRefreshUserByIdentifierFromFirebase(target, rawIdentifier) {
+  const clean = String(rawIdentifier || "").trim();
+  if (!clean) return void 0;
+  const localMatch = findLocalUserByIdentifier(target.users, clean);
+  if (!getFirestoreTestAdapter()) {
+    await preloadFirebaseAdminModules();
+  }
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError("auth identifier lookup");
+    }
+    return localMatch;
+  }
+  if (localMatch) {
+    const refreshed = await refreshUserRecordFromFirebase(target, localMatch.userId);
+    if (refreshed && doesUserMatchIdentifier(refreshed, clean)) {
+      return refreshed;
+    }
+  }
+  const activeTestAdapter = getFirestoreTestAdapter();
+  const firestore = activeTestAdapter ?? ensureFirebaseAdminInitialized().firestore;
+  if (!firestore) {
+    throw buildAuthoritativeAuthPersistenceError("auth identifier lookup");
+  }
+  try {
+    const cleanDigits = clean.replace(/\D/g, "");
+    const isLikelyUserId = !clean.includes("@") && cleanDigits.length < 10;
+    if (isLikelyUserId || /^mc/i.test(clean)) {
+      const upperId = normalizeAuthUserId(clean);
+      let snap = await firestore.collection("auth_users").doc(sanitizeKey(upperId)).get();
+      if (!snap.exists && clean !== upperId) {
+        snap = await firestore.collection("auth_users").doc(sanitizeKey(clean)).get();
+      }
+      if (snap.exists) {
+        const applied = applyFirestoreUserRecord(target, snap.data());
+        if (applied && doesUserMatchIdentifier(applied, clean)) {
+          return applied;
+        }
+      }
+    }
+    const colSnap = await firestore.collection("auth_users").get();
+    const matchedUsers = [];
+    colSnap.forEach((docSnap) => {
+      const rec = docSnap.data();
+      const applied = applyFirestoreUserRecord(target, rec);
+      if (applied && doesUserMatchIdentifier(applied, clean)) {
+        matchedUsers.push(applied);
+      }
+    });
+    if (matchedUsers.length > 0) {
+      return matchedUsers[0];
+    }
+    return findLocalUserByIdentifier(target.users, clean);
+  } catch (err) {
+    logSafeFirestoreSyncError("auth_users identifier lookup", err);
+    if (err instanceof FirestorePersistenceError) {
+      throw err;
+    }
+    throw formatAdminFirestoreError("auth_users/lookup", err);
+  }
+}
+var AUTH_HYDRATION_TTL_MS = 3e4;
 var authHydrationPromises = /* @__PURE__ */ new WeakMap();
 var hydratedAuthTargets = /* @__PURE__ */ new WeakSet();
+var hydratedAuthTimestamps = /* @__PURE__ */ new WeakMap();
+function isAuthStateHydrated(target) {
+  if (!hydratedAuthTargets.has(target.users)) return false;
+  const ts = hydratedAuthTimestamps.get(target.users) ?? 0;
+  return Date.now() - ts < AUTH_HYDRATION_TTL_MS;
+}
 async function hydrateAuthStateFromFirebase(target, opts) {
-  if (isTestRuntimeWithoutEmulator()) return;
+  if (!isFirebaseAdminActive() && !isAuthoritativeFirestoreRequired()) return;
+  if (!getFirestoreTestAdapter()) {
+    await preloadFirebaseAdminModules();
+  }
+  const activeTestAdapter = getFirestoreTestAdapter();
+  const initRes = activeTestAdapter ? { enabled: true, firestore: activeTestAdapter } : ensureFirebaseAdminInitialized();
+  if (!initRes.enabled || !initRes.firestore) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError("auth hydration");
+    }
+    return;
+  }
+  const firestore = initRes.firestore;
+  if (!opts?.force && isAuthStateHydrated(target)) {
+    return;
+  }
   const existingPromise = authHydrationPromises.get(target.users);
   if (existingPromise) return existingPromise;
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return;
   const timeoutMs = Math.max(4500, Number(opts?.timeoutMs ?? 15e3));
   const promise = (async () => {
     try {
@@ -41021,27 +41323,39 @@ async function hydrateAuthStateFromFirebase(target, opts) {
         });
       }
       hydratedAuthTargets.add(target.users);
+      hydratedAuthTimestamps.set(target.users, Date.now());
     } catch (err) {
-      authHydrationPromises.delete(target.users);
       hydratedAuthTargets.delete(target.users);
+      hydratedAuthTimestamps.delete(target.users);
       if (err instanceof FirestorePersistenceError) {
         throw err;
       }
       const formatted = formatAdminFirestoreError("auth hydration", err);
       console.error("[Firestore Auth Hydration Error]", formatted.message);
       throw new FirestorePersistenceError(formatted.message, 503, "FIRESTORE_HYDRATION_FAILED");
+    } finally {
+      authHydrationPromises.delete(target.users);
     }
   })();
   authHydrationPromises.set(target.users, promise);
   return promise;
 }
 async function verifyActiveSessionInFirebase(tokenHash, userId, deviceId) {
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+  if (!getFirestoreTestAdapter()) {
+    await preloadFirebaseAdminModules();
+  }
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError("session verification");
+    }
     return { checked: false, valid: true };
   }
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) {
+  const activeTestAdapter = getFirestoreTestAdapter();
+  const firestore = activeTestAdapter ?? ensureFirebaseAdminInitialized().firestore;
+  if (!firestore) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError("session verification");
+    }
     return { checked: false, valid: true };
   }
   const safeTokenKey = sanitizeKey(tokenHash);
@@ -41836,7 +42150,7 @@ function resolveActiveRateLimitBackend(explicitBackend, localBucketsMap) {
   if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
     return getSharedFirestoreRateLimitBackend();
   }
-  if (process.env.NODE_ENV === "production" && !isTestRuntimeWithoutEmulator()) {
+  if ((isExplicitProductionEnv() || isStagingEnv()) && !isTestRuntimeWithoutEmulator()) {
     return null;
   }
   if (localBucketsMap) {
@@ -44855,7 +45169,7 @@ function isFast2SmsConfigured(runtime) {
   return Boolean(resolveFast2SmsConfig(runtime).apiKey);
 }
 function isProductionRuntime() {
-  return process.env.NODE_ENV === "production" || process.env.VERCEL_ENV === "production" || process.env.APP_ENV === "production";
+  return isExplicitProductionEnv();
 }
 function isSandboxOtpAllowed() {
   if (isProductionRuntime()) return false;
@@ -45894,7 +46208,10 @@ async function upsertEntityWithRevision(collection, rawId, payload, opts) {
     ...payload,
     updatedAt: typeof payload.updatedAt === "string" && payload.updatedAt ? payload.updatedAt : now
   });
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError(`${collection}/${cleanId}`);
+    }
     const existingRev = Number(cleanPayload._rev || 0);
     if (opts?.expectedRev !== void 0 && existingRev > 0 && existingRev !== opts.expectedRev) {
       throw new FirestorePersistenceError(
@@ -47592,7 +47909,10 @@ var DOMAIN_SYNCED_COLLECTIONS = {
   qa: ["qaTestCases", "qaBugs", "qaReconciliations", "qaBackupDrills", "qaUatSessions", "qaReleases"]
 };
 async function commitDomainToFirestore(domain, stores, opts) {
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError(`commit/${domain}`);
+    }
     return 0;
   }
   clearLastMultiBatchFailure(stores);
@@ -48924,7 +49244,10 @@ async function executeIdempotentMutation(opts) {
       return { duplicate: false, result: result2 };
     }
     const cleanKey = sanitizeKey(`${opts.scope}__${rawKey2}`);
-    if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    if (!isFirebaseAdminActive()) {
+      if (isAuthoritativeFirestoreRequired()) {
+        throw buildAuthoritativeAuthPersistenceError(`idempotencyKeys/${cleanKey}`);
+      }
       const anchor = opts.req.app ?? opts.req;
       let map = inMemIdempotencyCache.get(anchor);
       if (!map) {
@@ -49336,7 +49659,9 @@ function registerAuthRoutes(deps) {
   const appendDeviceBindingCookie = (req, res, deviceId) => {
     const xfProto = req.headers["x-forwarded-proto"];
     const forwardedHttps = typeof xfProto === "string" && xfProto.split(",")[0].trim().toLowerCase() === "https";
-    const isHttps = Boolean(req.secure || forwardedHttps || process.env.NODE_ENV === "production");
+    const isHttps = Boolean(
+      req.secure || forwardedHttps || isExplicitProductionEnv() || isStagingEnv()
+    );
     const sameSite = isHttps ? "SameSite=None; Secure; Partitioned" : "SameSite=Lax";
     const signed = signDeviceBindingToken(deviceId);
     const cookieStr = `${DEVICE_BINDING_COOKIE}=${encodeURIComponent(signed)}; HttpOnly; ${sameSite}; Path=/; Max-Age=31536000`;
@@ -49468,10 +49793,20 @@ function registerAuthRoutes(deps) {
     await hydratePhase03IntegrationsFromFirebase(phase03Store);
     const captcha = getCaptchaConfig();
     const smsCfg = phase03Store.getSmsGatewayConfig();
+    const runtimeEnvironment = getRuntimeEnvironment();
+    const authPersistenceRequired = isAuthoritativeFirestoreRequired();
+    const authPersistenceAvailable = isAuthoritativeAuthPersistenceAvailable();
+    const ephemeralDevAuthAllowed = isEphemeralDevAuthAllowed();
     return apiSuccess2(res, {
       authMode: "4-layer-sequential",
       firebaseAuthRemoved: true,
       step1RouteRemoved: true,
+      runtimeEnvironment,
+      authPersistenceRequired,
+      authPersistenceAvailable,
+      ephemeralDevAuthAllowed,
+      sessionSecretConfigured: hasConfiguredServerSecret(),
+      sessionSecretUsingDevFallback: isUsingDevServerSecretFallback(),
       captchaProvider: captcha.provider,
       captchaSiteKey: captcha.siteKey,
       fast2smsConfigured: isFast2SmsConfigured(smsCfg),
@@ -49516,12 +49851,8 @@ function registerAuthRoutes(deps) {
           ...!cleanPassword ? { password: ["Password is required."] } : {}
         });
       }
-      let user = store.findUserByIdentifier(rawIdentifier);
-      if (user) {
-        user = await refreshUserRecordFromFirebase(store, user.userId) || user;
-      } else if (/^mc/i.test(rawIdentifier)) {
-        user = await refreshUserRecordFromFirebase(store, rawIdentifier);
-      }
+      await assertAuthoritativeAuthPersistenceAsync("login-credentials");
+      const user = await findAndRefreshUserByIdentifierFromFirebase(store, rawIdentifier);
       store.pruneExpiredSecurityState();
       if (!user) {
         verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH);
@@ -49755,6 +50086,7 @@ function registerAuthRoutes(deps) {
   });
   app.post("/api/auth/verify-captcha", rateLimit("auth_captcha_verify"), async (req, res) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync("verify-captcha");
       const { challengeId, captchaId, captchaAnswer, captchaToken } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, "CAPTCHA", req, res);
       if (!challenge) return;
@@ -49968,6 +50300,7 @@ function registerAuthRoutes(deps) {
   });
   const handleResendChallengeOtp = async (req, res) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync("resend-otp");
       const { challengeId, channel } = req.body ?? {};
       const rawId = String(challengeId ?? "");
       const isLoginChallenge = store.authChallenges.has(rawId) || rawId.startsWith("ch2.");
@@ -50269,6 +50602,7 @@ function registerAuthRoutes(deps) {
   app.post("/api/auth/resend-otp", rateLimit("auth_otp_send"), handleResendChallengeOtp);
   app.post("/api/auth/verify-sms-otp", rateLimit("auth_otp_verify"), async (req, res) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync("verify-sms-otp");
       const { challengeId, otp } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, "SMS_OTP", req, res);
       if (!challenge) return;
@@ -50446,6 +50780,7 @@ function registerAuthRoutes(deps) {
   });
   app.post("/api/auth/verify-totp", rateLimit("auth_totp_verify"), async (req, res) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync("verify-totp");
       const { challengeId, code, recoveryCode } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, "TOTP", req, res);
       if (!challenge) return;
@@ -50904,54 +51239,99 @@ function registerAuthRoutes(deps) {
     }
   });
   app.post("/api/auth/verify-otp", rateLimit("auth_otp_verify"), async (req, res) => {
-    const { challengeId, otp } = req.body ?? {};
-    if (!challengeId || !otp) {
-      return apiError2(res, "Challenge ID and verification code are required.", 422);
-    }
-    const rawChallengeId = String(challengeId).trim();
-    const cloudOtp = await inspectOtpChallengeInFirebase(rawChallengeId).catch(() => null);
-    if (cloudOtp?.checked && cloudOtp.consumed) {
-      store.otpChallenges.delete(rawChallengeId);
-      return apiError2(res, "OTP challenge already used.", 400);
-    }
-    let challenge = store.otpChallenges.get(rawChallengeId);
-    if (cloudOtp?.checked && cloudOtp.challenge) {
-      if (!challenge) {
-        challenge = { ...cloudOtp.challenge };
-        store.otpChallenges.set(rawChallengeId, challenge);
-      } else {
-        challenge.attempts = Math.max(
-          challenge.attempts,
-          Number(cloudOtp.challenge.attempts || 0)
-        );
-        if (cloudOtp.challenge.verified) {
-          challenge.verified = true;
+    try {
+      await assertAuthoritativeAuthPersistenceAsync("verify-otp");
+      const { challengeId, otp } = req.body ?? {};
+      if (!challengeId || !otp) {
+        return apiError2(res, "Challenge ID and verification code are required.", 422);
+      }
+      const rawChallengeId = String(challengeId).trim();
+      const cloudOtp = await inspectOtpChallengeInFirebase(rawChallengeId);
+      if (cloudOtp?.checked && cloudOtp.consumed) {
+        store.otpChallenges.delete(rawChallengeId);
+        return apiError2(res, "OTP challenge already used.", 400);
+      }
+      let challenge = store.otpChallenges.get(rawChallengeId);
+      if (cloudOtp?.checked && cloudOtp.challenge) {
+        if (!challenge) {
+          challenge = { ...cloudOtp.challenge };
+          store.otpChallenges.set(rawChallengeId, challenge);
+        } else {
+          challenge.attempts = Math.max(
+            challenge.attempts,
+            Number(cloudOtp.challenge.attempts || 0)
+          );
+          if (cloudOtp.challenge.verified) {
+            challenge.verified = true;
+          }
         }
       }
-    }
-    if (!challenge) {
-      return apiError2(res, "OTP challenge not found or expired.", 400);
-    }
-    if (challenge.purpose === "LOGIN_OTP") {
-      return apiError2(
-        res,
-        "SMS OTP alone cannot start a login session. Use sequential 4-layer routes.",
-        403
-      );
-    }
-    if (challenge.verified) {
-      return apiError2(res, "OTP challenge already used.", 400);
-    }
-    if (challenge.expiresAt <= Date.now()) {
-      return apiError2(res, "Verification challenge has expired. Request a new code.", 400);
-    }
-    if (challenge.attempts >= challenge.maxAttempts) {
-      return apiError2(res, "Maximum verification attempts exceeded.", 429);
-    }
-    const prevChallengeSnap = structuredClone(challenge);
-    challenge.attempts += 1;
-    const expected = hmacOtp(String(otp).trim(), challenge.id);
-    if (!verifyTimingSafeHex(expected, challenge.otpHash)) {
+      if (!challenge) {
+        return apiError2(res, "OTP challenge not found or expired.", 400);
+      }
+      if (challenge.purpose === "LOGIN_OTP") {
+        return apiError2(
+          res,
+          "SMS OTP alone cannot start a login session. Use sequential 4-layer routes.",
+          403
+        );
+      }
+      if (challenge.verified) {
+        return apiError2(res, "OTP challenge already used.", 400);
+      }
+      if (challenge.expiresAt <= Date.now()) {
+        return apiError2(res, "Verification challenge has expired. Request a new code.", 400);
+      }
+      if (challenge.attempts >= challenge.maxAttempts) {
+        return apiError2(res, "Maximum verification attempts exceeded.", 429);
+      }
+      const prevChallengeSnap = structuredClone(challenge);
+      challenge.attempts += 1;
+      const expected = hmacOtp(String(otp).trim(), challenge.id);
+      if (!verifyTimingSafeHex(expected, challenge.otpHash)) {
+        try {
+          await assertRequiredAdminFirestoreWrite(
+            `otp_challenges/${challenge.id}`,
+            () => syncOtpChallengeToFirebase(challenge)
+          );
+        } catch (err) {
+          Object.assign(challenge, prevChallengeSnap);
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError2(
+            res,
+            err instanceof Error ? err.message : "Unable to persist OTP attempt state to Cloud Firestore.",
+            status
+          );
+        }
+        return apiError2(
+          res,
+          `Invalid OTP. ${challenge.maxAttempts - challenge.attempts} attempt(s) remaining.`,
+          401
+        );
+      }
+      challenge.verified = true;
+      if (challenge.purpose === "SENSITIVE_ACTION") {
+        store.otpChallenges.delete(challenge.id);
+        try {
+          await assertRequiredAdminFirestoreWrite(
+            `otp_challenges consume ${challenge.id}`,
+            () => consumeOtpChallengeInFirebase(challenge.id, 400)
+          );
+        } catch (err) {
+          store.otpChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError2(
+            res,
+            err instanceof Error ? err.message : "Unable to persist OTP verification to Cloud Firestore.",
+            status
+          );
+        }
+        return apiSuccess2(
+          res,
+          { verified: true, purpose: "SENSITIVE_ACTION" },
+          "Sensitive action step-up OTP verified."
+        );
+      }
       try {
         await assertRequiredAdminFirestoreWrite(
           `otp_challenges/${challenge.id}`,
@@ -50962,67 +51342,34 @@ function registerAuthRoutes(deps) {
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         return apiError2(
           res,
-          err instanceof Error ? err.message : "Unable to persist OTP attempt state to Cloud Firestore.",
-          status
-        );
-      }
-      return apiError2(
-        res,
-        `Invalid OTP. ${challenge.maxAttempts - challenge.attempts} attempt(s) remaining.`,
-        401
-      );
-    }
-    challenge.verified = true;
-    if (challenge.purpose === "SENSITIVE_ACTION") {
-      store.otpChallenges.delete(challenge.id);
-      try {
-        await assertRequiredAdminFirestoreWrite(
-          `otp_challenges consume ${challenge.id}`,
-          () => consumeOtpChallengeInFirebase(challenge.id, 400)
-        );
-      } catch (err) {
-        store.otpChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
-        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-        return apiError2(
-          res,
           err instanceof Error ? err.message : "Unable to persist OTP verification to Cloud Firestore.",
           status
         );
       }
-      return apiSuccess2(
-        res,
-        { verified: true, purpose: "SENSITIVE_ACTION" },
-        "Sensitive action step-up OTP verified."
-      );
-    }
-    try {
-      await assertRequiredAdminFirestoreWrite(
-        `otp_challenges/${challenge.id}`,
-        () => syncOtpChallengeToFirebase(challenge)
-      );
+      if (challenge.purpose === "MOBILE_VERIFICATION") {
+        return apiSuccess2(
+          res,
+          {
+            mobileVerified: true,
+            verificationToken: challenge.id
+          },
+          "Mobile number verified via OTP."
+        );
+      }
+      return apiSuccess2(res, { verified: true }, "OTP verified.");
     } catch (err) {
-      Object.assign(challenge, prevChallengeSnap);
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return apiError2(
+      return respondWithAuthServerError(
+        req,
         res,
-        err instanceof Error ? err.message : "Unable to persist OTP verification to Cloud Firestore.",
-        status
+        "Auth Verify OTP Error",
+        "Server error while verifying OTP",
+        err
       );
     }
-    if (challenge.purpose === "MOBILE_VERIFICATION") {
-      return apiSuccess2(
-        res,
-        {
-          mobileVerified: true,
-          verificationToken: challenge.id
-        },
-        "Mobile number verified via OTP."
-      );
-    }
-    return apiSuccess2(res, { verified: true }, "OTP verified.");
   });
   app.post("/api/auth/mobile-otp/send", rateLimit("auth_otp_send"), async (req, res) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync("mobile-otp/send");
       const { mobile } = req.body ?? {};
       if (!mobile || String(mobile).trim().length < 8) {
         return apiError2(res, "Valid mobile number is required.", 422, {
@@ -51083,6 +51430,15 @@ function registerAuthRoutes(deps) {
         "Mobile verification OTP dispatched."
       );
     } catch (err) {
+      if (err instanceof FirestorePersistenceError) {
+        return respondWithAuthServerError(
+          req,
+          res,
+          "Auth Mobile OTP Send Error",
+          "Authoritative persistence error while sending mobile OTP",
+          err
+        );
+      }
       console.error("[Auth Mobile OTP Send Error]", redactSensitiveErrorText(err));
       if (!res.headersSent) {
         return apiError2(res, "Internal server error while sending mobile OTP.", 500);
@@ -51098,13 +51454,9 @@ function registerAuthRoutes(deps) {
           userId: ["Enter your assigned MUN COMPUTER User ID."]
         });
       }
+      await assertAuthoritativeAuthPersistenceAsync("forgot-password");
       const genericResetMessage = "If an eligible account matches the provided identifier, a password reset OTP has been dispatched.";
-      let user = store.findUserByUserId(cleanIdentifier) || store.users.find((u) => u.email?.trim().toLowerCase() === cleanIdentifier.toLowerCase());
-      if (user) {
-        user = await refreshUserRecordFromFirebase(store, user.userId) || user;
-      } else if (/^mc/i.test(cleanIdentifier)) {
-        user = await refreshUserRecordFromFirebase(store, cleanIdentifier);
-      }
+      const user = await findAndRefreshUserByIdentifierFromFirebase(store, cleanIdentifier);
       const cleanMobile = user ? String(user.mobile || "").trim() : "";
       if (!user || !cleanMobile || user.status !== "ACTIVE") {
         verifyPassword(cleanIdentifier, DUMMY_BCRYPT_HASH);
@@ -51147,10 +51499,10 @@ function registerAuthRoutes(deps) {
         runtimeConfig: phase03Store.getSmsGatewayConfig()
       });
       if (!smsRes.sent) {
-        const isProd = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL_ENV);
+        const isProdOrStrict = isExplicitProductionEnv() || isPreviewEnv() || isStagingEnv();
         return apiError2(
           res,
-          isProd ? "Unable to dispatch verification OTP at this time. Please retry shortly." : smsRes.detail || "Fast2SMS failed to send reset OTP.",
+          isProdOrStrict ? "Unable to dispatch verification OTP at this time. Please retry shortly." : smsRes.detail || "Fast2SMS failed to send reset OTP.",
           502
         );
       }
@@ -51222,6 +51574,15 @@ function registerAuthRoutes(deps) {
         genericResetMessage
       );
     } catch (err) {
+      if (err instanceof FirestorePersistenceError) {
+        return respondWithAuthServerError(
+          req,
+          res,
+          "Auth Forgot Password Error",
+          "Authoritative persistence error during password reset request",
+          err
+        );
+      }
       console.error("[Auth Forgot Password Error]", redactSensitiveErrorText(err));
       if (!res.headersSent) {
         return apiError2(res, "Internal server error during password reset request.", 500);
@@ -51230,6 +51591,7 @@ function registerAuthRoutes(deps) {
   });
   app.post("/api/auth/reset-password", rateLimit("auth_password_reset"), async (req, res) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync("reset-password");
       store.pruneExpiredSecurityState();
       const { challengeId, otp, totpCode, newPassword, confirmPassword } = req.body ?? {};
       const cleanOtp = typeof otp === "string" ? otp.trim() : "";
@@ -51922,104 +52284,116 @@ function registerAuthRoutes(deps) {
     }
   );
   app.post("/api/auth/reauthenticate", rateLimit("auth_sensitive"), requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    const currentSession = req.authSession;
-    const { password } = req.body ?? {};
-    const cleanPassword = typeof password === "string" ? password.trim() : "";
-    if (!cleanPassword || !verifyPassword(cleanPassword, actor.passwordHash)) {
+    try {
+      await assertAuthoritativeAuthPersistenceAsync("reauthenticate");
+      const actorBase = req.authUser;
+      const actor = await refreshUserRecordFromFirebase(store, actorBase.userId) || actorBase;
+      const currentSession = req.authSession;
+      const { password } = req.body ?? {};
+      const cleanPassword = typeof password === "string" ? password.trim() : "";
+      if (!cleanPassword || !verifyPassword(cleanPassword, actor.passwordHash)) {
+        store.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: "REAUTH_FAILED",
+          result: "FAILURE",
+          ipAddress: getClientIp2(req),
+          deviceInfo: getDeviceInfo2(req),
+          summary: `Sensitive-operation re-authentication failed for ${actor.userId}.`
+        });
+        return apiError2(res, "Re-authentication failed: invalid password.", 401);
+      }
+      const prevRevoked = new Set(store.revokedTokenHashes);
+      const prevSessionsSnap = new Map(
+        Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+      );
+      const nowMs = Date.now();
+      const remainingTtlMs = Math.max(1e3, currentSession.maxAllowedExpiresAt - nowMs);
+      const rotatedSessionId = generateToken(12);
+      const reauthenticatedUntil = nowMs + 10 * 6e4;
+      const rotatedRawToken = sealChallengeToken("sess1", {
+        r: generateToken(6),
+        sid: rotatedSessionId,
+        u: actor.userId,
+        role: actor.role,
+        rm: Boolean(currentSession.rememberMe),
+        di: currentSession.deviceId,
+        ca: currentSession.createdAt,
+        ea: currentSession.expiresAt,
+        mea: currentSession.maxAllowedExpiresAt,
+        ra: reauthenticatedUntil,
+        mcp: Boolean(actor.mustChangePassword || actor.passwordMigrationRequired),
+        pca: actor.passwordChangedAt
+      }).replace(/^ch3\.|^ch2\.|^ch1\./, "sess1.");
+      const rotatedCsrf = generateToken(24);
+      currentSession.status = "REVOKED";
+      store.revokedTokenHashes.add(currentSession.tokenHash);
+      store.sessions.delete(currentSession.tokenHash);
+      const rotatedSession = {
+        ...currentSession,
+        status: "ACTIVE",
+        id: rotatedSessionId,
+        tokenHash: sha256(rotatedRawToken),
+        rotatedFromSessionId: currentSession.id,
+        lastActiveAt: new Date(nowMs).toISOString(),
+        reauthenticatedUntil
+      };
+      store.sessions.set(rotatedSession.tokenHash, rotatedSession);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `reauthenticate ${rotatedSession.id}`,
+          () => Promise.all([
+            syncSessionRecordToFirebase(currentSession),
+            syncSessionRecordToFirebase(rotatedSession)
+          ])
+        );
+      } catch (err) {
+        store.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+        store.sessions.clear();
+        prevSessionsSnap.forEach((s2, k) => store.sessions.set(k, s2));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist rotated session to Cloud Firestore.",
+          status
+        );
+      }
+      persistSecurityState?.();
+      setSessionCookies(res, rotatedRawToken, rotatedCsrf, remainingTtlMs);
       store.addSecurityLog({
         actorUserId: actor.userId,
-        eventType: "REAUTH_FAILED",
-        result: "FAILURE",
+        eventType: "REAUTH_SUCCESS",
+        result: "SUCCESS",
         ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
-        summary: `Sensitive-operation re-authentication failed for ${actor.userId}.`
+        summary: `Re-authenticated ${actor.userId} and rotated session token (${currentSession.id} -> ${rotatedSession.id}).`
       });
-      return apiError2(res, "Re-authentication failed: invalid password.", 401);
-    }
-    const prevRevoked = new Set(store.revokedTokenHashes);
-    const prevSessionsSnap = new Map(
-      Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
-    );
-    const nowMs = Date.now();
-    const remainingTtlMs = Math.max(1e3, currentSession.maxAllowedExpiresAt - nowMs);
-    const rotatedSessionId = generateToken(12);
-    const reauthenticatedUntil = nowMs + 10 * 6e4;
-    const rotatedRawToken = sealChallengeToken("sess1", {
-      r: generateToken(6),
-      sid: rotatedSessionId,
-      u: actor.userId,
-      role: actor.role,
-      rm: Boolean(currentSession.rememberMe),
-      di: currentSession.deviceId,
-      ca: currentSession.createdAt,
-      ea: currentSession.expiresAt,
-      mea: currentSession.maxAllowedExpiresAt,
-      ra: reauthenticatedUntil,
-      mcp: Boolean(actor.mustChangePassword || actor.passwordMigrationRequired),
-      pca: actor.passwordChangedAt
-    }).replace(/^ch3\.|^ch2\.|^ch1\./, "sess1.");
-    const rotatedCsrf = generateToken(24);
-    currentSession.status = "REVOKED";
-    store.revokedTokenHashes.add(currentSession.tokenHash);
-    store.sessions.delete(currentSession.tokenHash);
-    const rotatedSession = {
-      ...currentSession,
-      status: "ACTIVE",
-      id: rotatedSessionId,
-      tokenHash: sha256(rotatedRawToken),
-      rotatedFromSessionId: currentSession.id,
-      lastActiveAt: new Date(nowMs).toISOString(),
-      reauthenticatedUntil
-    };
-    store.sessions.set(rotatedSession.tokenHash, rotatedSession);
-    try {
-      await assertRequiredAdminFirestoreWrite(
-        `reauthenticate ${rotatedSession.id}`,
-        () => Promise.all([
-          syncSessionRecordToFirebase(currentSession),
-          syncSessionRecordToFirebase(rotatedSession)
-        ])
+      return apiSuccess2(
+        res,
+        {
+          reauthenticated: true,
+          reauthenticatedUntil: new Date(rotatedSession.reauthenticatedUntil).toISOString(),
+          csrfToken: rotatedCsrf,
+          accessToken: rotatedRawToken,
+          session: {
+            id: rotatedSession.id,
+            createdAt: rotatedSession.createdAt,
+            expiresAt: new Date(rotatedSession.expiresAt).toISOString(),
+            maxAllowedExpiresAt: new Date(rotatedSession.maxAllowedExpiresAt).toISOString(),
+            rememberMe: rotatedSession.rememberMe
+          }
+        },
+        "Re-authentication confirmed and session token rotated."
       );
     } catch (err) {
-      store.revokedTokenHashes.clear();
-      prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
-      store.sessions.clear();
-      prevSessionsSnap.forEach((s2, k) => store.sessions.set(k, s2));
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return apiError2(
+      return respondWithAuthServerError(
+        req,
         res,
-        err instanceof Error ? err.message : "Unable to persist rotated session to Cloud Firestore.",
-        status
+        "Auth Reauthenticate Error",
+        "Server error during re-authentication",
+        err
       );
     }
-    persistSecurityState?.();
-    setSessionCookies(res, rotatedRawToken, rotatedCsrf, remainingTtlMs);
-    store.addSecurityLog({
-      actorUserId: actor.userId,
-      eventType: "REAUTH_SUCCESS",
-      result: "SUCCESS",
-      ipAddress: getClientIp2(req),
-      deviceInfo: getDeviceInfo2(req),
-      summary: `Re-authenticated ${actor.userId} and rotated session token (${currentSession.id} -> ${rotatedSession.id}).`
-    });
-    return apiSuccess2(
-      res,
-      {
-        reauthenticated: true,
-        reauthenticatedUntil: new Date(rotatedSession.reauthenticatedUntil).toISOString(),
-        csrfToken: rotatedCsrf,
-        accessToken: rotatedRawToken,
-        session: {
-          id: rotatedSession.id,
-          createdAt: rotatedSession.createdAt,
-          expiresAt: new Date(rotatedSession.expiresAt).toISOString(),
-          maxAllowedExpiresAt: new Date(rotatedSession.maxAllowedExpiresAt).toISOString(),
-          rememberMe: rotatedSession.rememberMe
-        }
-      },
-      "Re-authentication confirmed and session token rotated."
-    );
   });
   app.post("/api/auth/logout", requireAuth, async (req, res) => {
     const session = req.authSession;
@@ -52085,8 +52459,15 @@ function registerAuthRoutes(deps) {
           runtimePurgedAt: runtimeMeta.purgedAt
         } : {}
       });
-      const resolved = resolveSessionFromRequest(req);
       const probeCookies = parseCookies(req.headers.cookie);
+      const hasCookieCredentials = Boolean(probeCookies["mun_session"]?.trim());
+      const hasBearerCredentials = Boolean(
+        typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ") && req.headers.authorization.slice(7).trim()
+      );
+      if (hasCookieCredentials || hasBearerCredentials) {
+        await assertAuthoritativeAuthPersistenceAsync("session-status");
+      }
+      const resolved = resolveSessionFromRequest(req);
       if (!verifyDeviceBindingToken(probeCookies[DEVICE_BINDING_COOKIE])) {
         const boundId = resolved.ok && resolved.session.deviceId ? resolved.session.deviceId : generateRandomDeviceId();
         appendDeviceBindingCookie(req, res, boundId);
@@ -52193,6 +52574,7 @@ function registerAuthRoutes(deps) {
   });
   app.post("/api/auth/refresh", rateLimit("auth_refresh"), async (req, res) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync("auth-refresh");
       const resolved = resolveSessionFromRequest(req);
       if (!resolved.ok) {
         if (resolved.hasCookieToken) {
@@ -89236,9 +89618,11 @@ function apiSuccess(res, data, message2 = "OK", status = 200) {
   });
 }
 function apiError(res, message2, status = 400, errors) {
+  const explicitCode = errors && Array.isArray(errors.code) && typeof errors.code[0] === "string" ? errors.code[0] : void 0;
   return res.status(status).json({
     success: false,
     message: message2,
+    ...explicitCode ? { code: explicitCode, error: { code: explicitCode, message: message2 } } : {},
     data: null,
     meta: {
       timestamp: (/* @__PURE__ */ new Date()).toISOString()
@@ -89981,6 +90365,18 @@ function createApp(store = new SecurityStore(), options = {}) {
   };
   const remoteSessionCheckAt = /* @__PURE__ */ new Map();
   const requireAuth = async (req, res, next) => {
+    try {
+      await assertAuthoritativeAuthPersistenceAsync("requireAuth");
+    } catch (err) {
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      const code = err instanceof FirestorePersistenceError ? err.code : "AUTH_PERSISTENCE_UNAVAILABLE";
+      return apiError(
+        res,
+        err instanceof Error ? err.message : "Authoritative authentication persistence is unavailable.",
+        status,
+        { code: [code] }
+      );
+    }
     const resolved = resolveSessionFromRequest(req);
     if (!resolved.ok) {
       return apiError(res, resolved.message, resolved.status);
@@ -90116,7 +90512,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     const req = res.req;
     const xfProto = req?.headers?.["x-forwarded-proto"];
     const forwardedHttps = typeof xfProto === "string" && xfProto.split(",")[0].trim().toLowerCase() === "https";
-    return Boolean(req?.secure || forwardedHttps || process.env.NODE_ENV === "production");
+    return Boolean(req?.secure || forwardedHttps || isExplicitProductionEnv() || isStagingEnv());
   };
   const setSessionCookies = (res, rawToken, csrfToken, maxAgeMs) => {
     const isHttps = isHttpsResponse(res);
@@ -90203,22 +90599,42 @@ function createApp(store = new SecurityStore(), options = {}) {
       effectiveFrontendProjectId ? fbHealth.projectId === effectiveFrontendProjectId && fbHealth.firestoreDatabaseId === effectiveFrontendDbId : fbHealth.projectId === "appmuncomputerorg" && fbHealth.firestoreDatabaseId === "(default)"
     );
     const encValidation = validateEncryptionConfiguration();
-    let sessionSecretConfigured = false;
+    const runtimeEnvironment = getRuntimeEnvironment();
+    const ephemeralDevAuthAllowed = isEphemeralDevAuthAllowed();
+    const authPersistenceRequired = isAuthoritativeFirestoreRequired();
+    const authPersistenceAvailable = isAuthoritativeAuthPersistenceAvailable();
+    const sessionSecretConfigured = hasConfiguredServerSecret();
+    const sessionSecretUsingDevFallback = isUsingDevServerSecretFallback();
+    const firebasePersistenceActive = isFirebaseAdminActive();
+    let activeServerSecretReady = false;
     try {
-      sessionSecretConfigured = Boolean(getServerSecret());
+      activeServerSecretReady = Boolean(getServerSecret());
     } catch {
-      sessionSecretConfigured = false;
+      activeServerSecretReady = false;
     }
     const fast2smsConfigured = isFast2SmsConfigured(smsCfg);
     const fast2smsTemplateConfigured = Boolean(smsCfg.dltTemplateId);
     const configWarnings = [];
     if (!sessionSecretConfigured) {
-      configWarnings.push("SESSION_SECRET (or JWT_SECRET) is missing in production environment variables.");
+      if (isExplicitProductionEnv() || isStagingEnv() || isPreviewEnv() || !activeServerSecretReady) {
+        configWarnings.push(
+          `SESSION_SECRET (or JWT_SECRET) is missing in ${runtimeEnvironment} environment variables.`
+        );
+      } else if (sessionSecretUsingDevFallback) {
+        configWarnings.push(
+          "SESSION_SECRET is not set; using development fallback secret for isolated local execution."
+        );
+      }
     }
     for (const encErr of encValidation.errors) {
       if (!configWarnings.includes(encErr) && !(!sessionSecretConfigured && encErr.includes("SESSION_SECRET"))) {
         configWarnings.push(encErr);
       }
+    }
+    if (authPersistenceRequired && !authPersistenceAvailable) {
+      configWarnings.push(
+        `Authoritative Firestore persistence is required in ${runtimeEnvironment} runtime but unavailable.`
+      );
     }
     if (!fbHealth.adminInitialized) {
       configWarnings.push(
@@ -90246,6 +90662,11 @@ function createApp(store = new SecurityStore(), options = {}) {
       appVersion: buildInfo.version,
       buildId: buildInfo.buildId,
       builtAt: buildInfo.builtAt,
+      runtimeEnvironment,
+      ephemeralDevAuthAllowed,
+      authPersistenceRequired,
+      authPersistenceAvailable,
+      firebasePersistenceActive,
       firebaseAuthRemoved: true,
       firebaseProjectId: fbHealth.projectId,
       firebaseDatabaseId: fbHealth.firestoreDatabaseId,
@@ -90258,6 +90679,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       firebaseAdminError: fbHealth.error,
       firebasePreferRestActive: adminSummary.preferRestActive,
       sessionSecretConfigured,
+      sessionSecretUsingDevFallback,
       encryptionConfigValid: encValidation.valid,
       totpEncryptionKeyConfigured: encValidation.activeTotpKeySource === "TOTP_ENCRYPTION_KEY",
       totpKeyPrecedenceSource: encValidation.activeTotpKeySource,
@@ -90817,7 +91239,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         return apiError(
           res,
           err instanceof Error ? err.message : "Unable to persist new user to Cloud Firestore.",
-          status
+          status,
+          err instanceof FirestorePersistenceError ? { code: [err.code] } : void 0
         );
       }
       persistSecurityState();
@@ -90880,8 +91303,20 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     return apiSuccess(res, store.sanitizePublicUser(target, canActorInspectPermissions(actor, target)));
   });
   app.put("/api/users/:id", requireAuth, async (req, res) => {
+    try {
+      await assertAuthoritativeAuthPersistenceAsync("users-update");
+    } catch (err) {
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      const code = err instanceof FirestorePersistenceError ? err.code : "AUTH_PERSISTENCE_UNAVAILABLE";
+      return apiError(
+        res,
+        err instanceof Error ? err.message : "Authoritative authentication persistence is unavailable.",
+        status,
+        { code: [code] }
+      );
+    }
     const actor = req.authUser;
-    const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
+    const target = await refreshUserRecordFromFirebase(store, req.params.id) ?? store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
     if (!target) return apiError(res, "User not found.", 404);
     const isSelf = actor.userId === target.userId;
     if (!isSelf && !store.hasPermission(actor, "users", "EDIT")) {
@@ -90961,7 +91396,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       return apiError(
         res,
         err instanceof Error ? err.message : "Unable to persist user profile update to Cloud Firestore.",
-        status
+        status,
+        err instanceof FirestorePersistenceError ? { code: [err.code] } : void 0
       );
     }
     persistSecurityState();
@@ -90994,8 +91430,9 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     requireAuth,
     async (req, res) => {
       try {
+        await assertAuthoritativeAuthPersistenceAsync("users-change-password");
         const actor = req.authUser;
-        const target = store.findUserByUserId(req.params.id);
+        const target = await refreshUserRecordFromFirebase(store, req.params.id) ?? store.findUserByUserId(req.params.id);
         if (!target || target.userId !== actor.userId) {
           return apiError(res, "You may only change your own password here.", 403);
         }
@@ -91161,7 +91598,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           return apiError(
             res,
             err instanceof Error ? err.message : "Unable to persist password change to Cloud Firestore.",
-            status
+            status,
+            err instanceof FirestorePersistenceError ? { code: [err.code] } : void 0
           );
         }
         store.saveSnapshot();
@@ -91235,11 +91673,12 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     requirePermission("users", "EDIT"),
     async (req, res) => {
       try {
+        await assertAuthoritativeAuthPersistenceAsync("users-set-password");
         const actor = req.authUser;
         if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE")) {
           return apiError(res, "Forbidden: users.MANAGE or Master Admin authority required to set another user password.", 403);
         }
-        const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
+        const target = await refreshUserRecordFromFirebase(store, req.params.id) ?? store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
         if (!target) return apiError(res, "User not found.", 404);
         if (target.userId === actor.userId) {
           return apiError(
@@ -91337,7 +91776,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           return apiError(
             res,
             err instanceof Error ? err.message : "Unable to persist admin password update to Cloud Firestore.",
-            status
+            status,
+            err instanceof FirestorePersistenceError ? { code: [err.code] } : void 0
           );
         }
         store.addAuditLog({
@@ -91404,8 +91844,20 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     requireAuth,
     requirePermission("users", "EDIT"),
     async (req, res) => {
+      try {
+        await assertAuthoritativeAuthPersistenceAsync("users-status");
+      } catch (err) {
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        const code = err instanceof FirestorePersistenceError ? err.code : "AUTH_PERSISTENCE_UNAVAILABLE";
+        return apiError(
+          res,
+          err instanceof Error ? err.message : "Authoritative authentication persistence is unavailable.",
+          status,
+          { code: [code] }
+        );
+      }
       const actor = req.authUser;
-      const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
+      const target = await refreshUserRecordFromFirebase(store, req.params.id) ?? store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
       if (!target) return apiError(res, "User not found.", 404);
       if (store.isMasterAdminUser(target)) {
         store.addSecurityLog({
@@ -91475,7 +91927,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         return apiError(
           res,
           err instanceof Error ? err.message : "Unable to persist account status update to Cloud Firestore.",
-          status
+          status,
+          err instanceof FirestorePersistenceError ? { code: [err.code] } : void 0
         );
       }
       persistSecurityState();
@@ -91520,11 +91973,23 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     requireAuth,
     requirePermission("users", "DELETE"),
     async (req, res) => {
+      try {
+        await assertAuthoritativeAuthPersistenceAsync("users-deactivate");
+      } catch (err) {
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        const code = err instanceof FirestorePersistenceError ? err.code : "AUTH_PERSISTENCE_UNAVAILABLE";
+        return apiError(
+          res,
+          err instanceof Error ? err.message : "Authoritative authentication persistence is unavailable.",
+          status,
+          { code: [code] }
+        );
+      }
       const actor = req.authUser;
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE")) {
         return apiError(res, "Forbidden: users.MANAGE or Master Admin authority required to deactivate accounts.", 403);
       }
-      const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
+      const target = await refreshUserRecordFromFirebase(store, req.params.id) ?? store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
       if (!target) return apiError(res, "User not found.", 404);
       if (store.isMasterAdminUser(target) || store.isProtectedCoreUser(target)) {
         store.addSecurityLog({
@@ -91575,7 +92040,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         return apiError(
           res,
           err instanceof Error ? err.message : "Unable to persist account deactivation to Cloud Firestore.",
-          status
+          status,
+          err instanceof FirestorePersistenceError ? { code: [err.code] } : void 0
         );
       }
       persistSecurityState();

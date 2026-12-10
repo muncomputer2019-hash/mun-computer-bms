@@ -2216,22 +2216,62 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     }
   });
 
-  app.post('/api/auth/mobile-otp/send', rateLimit('auth_otp_send'), async (req, res) => {
+  app.post('/api/auth/mobile-otp/send', rateLimit('auth_otp_send'), requireAuth, async (req: AuthedRequest, res) => {
     try {
+      const actor = req.authUser!;
+      if (actor.status !== 'ACTIVE' || actor.role === 'CUSTOMER') {
+        return apiError(
+          res,
+          'Forbidden: Only active operational staff accounts may dispatch verification OTPs.',
+          403
+        );
+      }
       await assertAuthoritativeAuthPersistenceAsync('mobile-otp/send');
       const { mobile } = req.body ?? {};
-      if (!mobile || String(mobile).trim().length < 8) {
+      const rawMobile = typeof mobile === 'string' ? mobile.trim() : '';
+      const compactMobile = rawMobile.replace(/[\s()-]/g, '');
+      const isValidPhone =
+        /^(?:\+?[1-9]\d{9,14}|0?\d{10})$/.test(compactMobile) &&
+        compactMobile.replace(/\D/g, '').length >= 10;
+      if (!isValidPhone) {
         return apiError(res, 'Valid mobile number is required.', 422, {
-          mobile: ['Enter a valid mobile number.'],
+          mobile: ['Enter a valid 10-digit or E.164 mobile number.'],
         });
       }
+
+      const now = Date.now();
+      // Prune expired OTP challenges to prevent unbounded memory growth
+      for (const [cid, c] of store.otpChallenges.entries()) {
+        if (c.expiresAt <= now) {
+          store.otpChallenges.delete(cid);
+        }
+      }
+
+      const normalizedTargetDigits = compactMobile.replace(/\D/g, '').slice(-10);
+      for (const existing of store.otpChallenges.values()) {
+        if (
+          existing.purpose === 'MOBILE_VERIFICATION' &&
+          !existing.verified &&
+          existing.expiresAt > now &&
+          existing.resendAvailableAt &&
+          existing.resendAvailableAt > now &&
+          existing.target.replace(/\D/g, '').slice(-10) === normalizedTargetDigits
+        ) {
+          const waitSeconds = Math.max(1, Math.ceil((existing.resendAvailableAt - now) / 1000));
+          return apiError(
+            res,
+            `Please wait ${waitSeconds} second(s) before requesting another OTP for this number.`,
+            429
+          );
+        }
+      }
+
       const challengeId = generateToken(16);
       const otp = generateNumericOtp(6);
-      const now = Date.now();
       const smsRes = await sendFast2SmsOtp({
-        mobile: String(mobile).trim(),
+        mobile: rawMobile,
         otp,
-        purpose: req.body?.portal === true ? 'PORTAL_LOGIN_OTP' : 'LOGIN_OTP',
+        purpose: 'LOGIN_OTP',
         runtimeConfig: phase03Store.getSmsGatewayConfig(),
       });
       if (!smsRes.sent) {
@@ -2244,7 +2284,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       const otpRecord: OtpChallenge = {
         id: challengeId,
-        target: String(mobile).trim(),
+        target: rawMobile,
         purpose: 'MOBILE_VERIFICATION',
         otpHash: hmacOtp(otp, challengeId),
         attempts: 0,
@@ -2835,19 +2875,86 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     });
   });
 
+  const verifyTotpMutationStepUp = async (
+    req: AuthedRequest,
+    res: Response,
+    actor: ServerUser
+  ): Promise<boolean> => {
+    const sess = req.authSession;
+    if (sess?.reauthenticatedUntil && sess.reauthenticatedUntil > Date.now()) {
+      return true;
+    }
+    const { currentPassword, totpCode } = req.body ?? {};
+    const cleanPassword = typeof currentPassword === 'string' ? currentPassword.trim() : '';
+    if (cleanPassword) {
+      if (!verifyPassword(cleanPassword, actor.passwordHash)) {
+        store.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: 'REAUTH_FAILED',
+          result: 'FAILURE',
+          ipAddress: getClientIp(req),
+          deviceInfo: getDeviceInfo(req),
+          summary: `Authenticator change step-up failed (invalid password) for ${actor.userId}.`,
+        });
+        apiError(res, 'Current password is incorrect.', 401);
+        return false;
+      }
+      return true;
+    }
+    const cleanTotp = typeof totpCode === 'string' ? totpCode.trim() : '';
+    if (cleanTotp && actor.totpEnabled && actor.totpSecretEncrypted) {
+      if (!/^\d{6}$/.test(cleanTotp)) {
+        apiError(res, 'Enter a valid 6-digit Google Authenticator code.', 422);
+        return false;
+      }
+      let secret = '';
+      try {
+        secret = decryptTotpSecret(actor.totpSecretEncrypted, actor.userId);
+      } catch {
+        apiError(res, 'Unable to decrypt existing authenticator secret.', 500);
+        return false;
+      }
+      const totp = createTotpInstance(actor, secret);
+      const delta = totp.validate({ token: cleanTotp, window: 1 });
+      if (delta === null) {
+        apiError(res, 'Invalid 6-digit Google Authenticator code.', 401);
+        return false;
+      }
+      const step = Math.floor(Date.now() / 30_000) + delta;
+      if (typeof actor.lastTotpStepUsed === 'number' && step <= actor.lastTotpStepUsed) {
+        apiError(res, 'This Google Authenticator code has already been used.', 401);
+        return false;
+      }
+      actor.lastTotpStepUsed = step;
+      return true;
+    }
+    apiError(
+      res,
+      'Step-up re-authentication required before modifying Google Authenticator settings. Verify your password first.',
+      403,
+      { code: ['REAUTHENTICATION_REQUIRED'] }
+    );
+    return false;
+  };
+
   app.post('/api/auth/totp/setup', rateLimit('auth_sensitive'), requireAuth, async (req: AuthedRequest, res) => {
     try {
-      const actor = req.authUser!;
+      const actorBase = req.authUser!;
+      const actor =
+        (await refreshUserRecordFromFirebase(store, actorBase.userId).catch(() => undefined)) ||
+        actorBase;
+      if (!(await verifyTotpMutationStepUp(req, res, actor))) {
+        return;
+      }
       const newSecret = new OTPAuth.Secret({ size: 20 });
       const base32Secret = newSecret.base32;
       const prevActorSnap = structuredClone(actor);
-      actor.totpSecretEncrypted = encryptTotpSecret(base32Secret);
-      // Do NOT enable until user proves live 6-digit code via /totp/confirm-setup
-      actor.totpEnabled = false;
+      // Stage pending key WITHOUT wiping active totpEnabled / totpSecretEncrypted until /totp/confirm-setup verifies a live code
+      actor.pendingTotpSecretEncrypted = encryptTotpSecret(base32Secret);
       actor.updatedAt = new Date().toISOString();
       try {
         await assertRequiredAdminFirestoreWrite(`auth_users/${actor.userId} totp-setup`, () =>
-          syncUserRecordToFirebase(actor, { allowTotpReset: true })
+          syncUserRecordToFirebase(actor)
         );
       } catch (err) {
         Object.assign(actor, prevActorSnap);
@@ -2880,19 +2987,24 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   });
 
   const handleConfirmTotpSetup = async (req: AuthedRequest, res: Response) => {
-    const actor = req.authUser!;
+    const actorBase = req.authUser!;
+    const actor =
+      (await refreshUserRecordFromFirebase(store, actorBase.userId).catch(() => undefined)) ||
+      actorBase;
     const { secret, code } = req.body ?? {};
     const cleanCode = String(code || '').trim();
     if (!/^\d{6}$/.test(cleanCode)) {
       return apiError(res, 'Valid 6-digit Google Authenticator code is required.', 422);
     }
 
-    if (!actor.totpSecretEncrypted) {
+    const encryptedCandidate =
+      actor.pendingTotpSecretEncrypted || (!actor.totpEnabled ? actor.totpSecretEncrypted : undefined);
+    if (!encryptedCandidate) {
       return apiError(res, 'No pending TOTP setup key found. Request /api/auth/totp/setup first.', 400);
     }
     let base32Secret = '';
     try {
-      base32Secret = decryptTotpSecret(actor.totpSecretEncrypted, actor.userId);
+      base32Secret = decryptTotpSecret(encryptedCandidate, actor.userId);
     } catch {
       return apiError(res, 'Unable to decrypt pending authenticator setup key.', 500);
     }
@@ -2911,6 +3023,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       const recoveryCodes = generateRecoveryCodes(8);
       actor.totpSecretEncrypted = encryptTotpSecret(base32Secret);
+      actor.pendingTotpSecretEncrypted = undefined;
       actor.totpEnabled = true;
       actor.totpEnrolledAt = new Date().toISOString();
       actor.lastTotpStepUsed = Math.floor(Date.now() / 30_000) + delta;
@@ -2918,7 +3031,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       actor.updatedAt = actor.totpEnrolledAt;
       try {
         await assertRequiredAdminFirestoreWrite(`auth_users/${actor.userId} totp-confirm`, () =>
-          syncUserRecordToFirebase(actor)
+          syncUserRecordToFirebase(actor, { allowTotpReset: true })
         );
       } catch (err) {
         Object.assign(actor, prevActorSnap);
@@ -3007,7 +3120,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   });
 
   app.post('/api/auth/totp/disable', rateLimit('auth_sensitive'), requireAuth, async (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
+    const actorBase = req.authUser!;
+    const actor =
+      (await refreshUserRecordFromFirebase(store, actorBase.userId).catch(() => undefined)) ||
+      actorBase;
     if (!store.isMasterAdminUser(actor)) {
       return apiError(
         res,
@@ -3015,8 +3131,12 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         403
       );
     }
+    if (!(await verifyTotpMutationStepUp(req, res, actor))) {
+      return;
+    }
     const prevActorSnap = structuredClone(actor);
     actor.totpSecretEncrypted = undefined;
+    actor.pendingTotpSecretEncrypted = undefined;
     actor.totpEnabled = false;
     actor.totpEnrolledAt = undefined;
     actor.lastTotpStepUsed = undefined;
@@ -3165,6 +3285,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       );
 
       target.totpSecretEncrypted = undefined;
+      target.pendingTotpSecretEncrypted = undefined;
       target.totpEnabled = false;
       target.totpEnrolledAt = undefined;
       target.lastTotpStepUsed = undefined;

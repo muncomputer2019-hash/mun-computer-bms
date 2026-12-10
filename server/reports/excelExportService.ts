@@ -2,10 +2,27 @@ import { CompanyProfileSettings } from '../phase03Types.js';
 import { formatDateTimeISTServer } from './reportDataEngine.js';
 import { ExcelExportOptions, ReportDataset } from './reportTypes.js';
 
+function neutralizeSpreadsheetString(value: string): string {
+  return /^[\s\u0000-\u001F]*[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+}
+
+function sanitizeExcelCell(value: unknown): string | number | boolean {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : String(value);
+  }
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  if (value === null || value === undefined) {
+    return '';
+  }
+  return neutralizeSpreadsheetString(String(value));
+}
+
 function sanitizeCsvCell(value: unknown): string {
   const raw = value === null || value === undefined ? '' : String(value);
   // Neutralize CSV formula injection (Excel/Sheets DDE)
-  const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  const neutralized = neutralizeSpreadsheetString(raw);
   if (/[",\n\r]/.test(neutralized)) {
     return `"${neutralized.replace(/"/g, '""')}"`;
   }
@@ -113,7 +130,11 @@ export async function generateExcelBuffer(
     }
 
     metaRows.forEach(([f, v, n]) => {
-      const row = summaryWs.addRow({ field: f, value: v, notes: n });
+      const row = summaryWs.addRow({
+        field: sanitizeExcelCell(f),
+        value: sanitizeExcelCell(v),
+        notes: sanitizeExcelCell(n),
+      });
       row.getCell(1).font = { bold: true };
     });
   }
@@ -127,12 +148,16 @@ export async function generateExcelBuffer(
 
   dataWs.mergeCells(1, 1, 1, Math.max(dataset.columns.length, 1));
   const banner = dataWs.getCell(1, 1);
-  banner.value = `${company.companyName} | ${dataset.title} | ${dataset.dateRangeLabel} | ${formatDateTimeISTServer(new Date())}`;
+  banner.value = neutralizeSpreadsheetString(
+    `${company.companyName} | ${dataset.title} | ${dataset.dateRangeLabel} | ${formatDateTimeISTServer(new Date())}`
+  );
   banner.font = { bold: true, size: 11, color: { argb: 'FF0F172A' } };
   banner.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
   dataWs.getRow(1).height = 22;
 
-  dataWs.getRow(2).values = [`Subtitle: ${dataset.subtitle} | FY: ${dataset.financialYear}`];
+  dataWs.getRow(2).values = [
+    neutralizeSpreadsheetString(`Subtitle: ${dataset.subtitle} | FY: ${dataset.financialYear}`),
+  ];
   dataWs.getRow(2).font = { italic: true, size: 9, color: { argb: 'FF475569' } };
 
   const headerRowIdx = 4;
@@ -141,7 +166,9 @@ export async function generateExcelBuffer(
 
   dataset.columns.forEach((col, idx) => {
     const cell = headerRow.getCell(idx + 1);
-    cell.value = isBn && col.labelBn ? `${col.labelBn} (${col.label})` : col.label;
+    cell.value = neutralizeSpreadsheetString(
+      isBn && col.labelBn ? `${col.labelBn} (${col.label})` : col.label
+    );
     cell.font = { bold: true, size: 10, color: { argb: 'FFFFFFFF' } };
     cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
     cell.alignment = { vertical: 'middle', horizontal: col.align ?? 'left' };
@@ -163,7 +190,7 @@ export async function generateExcelBuffer(
       const raw = rowObj[col.key];
       if ((col.type === 'currency' || col.type === 'number') && raw !== null && raw !== undefined && raw !== '') {
         const num = Number(raw);
-        cell.value = Number.isFinite(num) ? num : String(raw);
+        cell.value = Number.isFinite(num) ? num : neutralizeSpreadsheetString(String(raw));
         if (col.type === 'currency') {
           cell.numFmt = '₹#,##,##0.00;[Red]-₹#,##,##0.00;"-"';
         } else {
@@ -172,7 +199,7 @@ export async function generateExcelBuffer(
         cell.alignment = { horizontal: 'right', vertical: 'middle' };
       } else {
         const text = raw === null || raw === undefined ? '' : String(raw);
-        cell.value = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+        cell.value = neutralizeSpreadsheetString(text);
         cell.alignment = { horizontal: col.align ?? 'left', vertical: 'middle' };
       }
       if (isSubtotal) {
@@ -289,7 +316,11 @@ export async function generateExcelBuffer(
   // --------------------------------------------------------------------------
   if (options.includePivotSheet !== false) {
     const pivotWs = wb.addWorksheet('Pivot Ready Data');
-    const pivotHeaders = ['Report Key', 'Financial Year', ...dataset.columns.map((c) => c.label)];
+    const pivotHeaders = [
+      'Report Key',
+      'Financial Year',
+      ...dataset.columns.map((c) => neutralizeSpreadsheetString(c.label)),
+    ];
     pivotWs.addRow(pivotHeaders).font = { bold: true };
     dataset.rows.forEach((r) => {
       if (
@@ -299,9 +330,9 @@ export async function generateExcelBuffer(
         return;
       }
       pivotWs.addRow([
-        dataset.reportKey,
-        dataset.financialYear,
-        ...dataset.columns.map((c) => r[c.key] ?? ''),
+        neutralizeSpreadsheetString(dataset.reportKey),
+        neutralizeSpreadsheetString(dataset.financialYear),
+        ...dataset.columns.map((c) => sanitizeExcelCell(r[c.key] ?? '')),
       ]);
     });
     pivotHeaders.forEach((_, idx) => {
@@ -319,7 +350,7 @@ export async function generateExcelBuffer(
     numericCols.forEach((col, idx) => {
       const val = Number(dataset.totals[col.key] ?? 0);
       const avg = dataset.rows.length > 0 ? Number((val / dataset.rows.length).toFixed(2)) : 0;
-      const r = chartWs.addRow([col.label, val, avg]);
+      const r = chartWs.addRow([neutralizeSpreadsheetString(col.label), val, avg]);
       if (col.type === 'currency') {
         r.getCell(2).numFmt = '₹#,##,##0.00';
         r.getCell(3).numFmt = '₹#,##,##0.00';

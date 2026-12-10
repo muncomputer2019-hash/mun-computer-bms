@@ -4,6 +4,7 @@ import {
   evaluatePaymentQrRenderState,
   PaymentQrConfigLike,
   PaymentQrRenderContext,
+  sanitizePaymentQrImageUrl,
 } from '../../shared/paymentQr';
 import { formatCurrency } from '../services/apiClient';
 
@@ -74,10 +75,11 @@ export const PaymentQrBox: React.FC<PaymentQrBoxProps> = ({
     return null;
   }
 
+  const safeStaticQrUrl = sanitizePaymentQrImageUrl(evaluation.staticQrUrl);
   const qrImgSrc =
-    evaluation.mode === 'STATIC_IMAGE' && evaluation.staticQrUrl
-      ? evaluation.staticQrUrl
-      : generatedDataUrl || (evaluation.mode === 'DYNAMIC_UPI' ? '' : evaluation.staticQrUrl);
+    evaluation.mode === 'STATIC_IMAGE' && safeStaticQrUrl
+      ? safeStaticQrUrl
+      : generatedDataUrl || (evaluation.mode === 'DYNAMIC_UPI' ? '' : safeStaticQrUrl);
 
   if (!qrImgSrc && evaluation.mode !== 'DYNAMIC_UPI') {
     return null;

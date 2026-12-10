@@ -3,12 +3,16 @@ import path from 'node:path';
 import fs from 'node:fs';
 import express from 'express';
 import { createApp } from './server/app.js';
+import { validateEncryptionConfiguration } from './server/crypto.js';
 import { SecurityStore } from './server/securityStore.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 async function bootstrap() {
+  if (!process.env.NODE_TEST_CONTEXT) {
+    validateEncryptionConfiguration({ strict: true });
+  }
   const store = new SecurityStore();
   const app = createApp(store);
 

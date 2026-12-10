@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { BRAND } from '../assets/brand';
+import { sanitizePaymentQrImageUrl } from '../../shared/paymentQr';
 import {
   CompanyProfileSettings,
   MasterSettingsOverview,
@@ -83,7 +84,7 @@ function normalizeCompanyProfile(raw?: Partial<CompanyProfileSettings> | null): 
 function normalizePaymentQrSettings(raw?: Partial<PaymentQrSettings> | null): PaymentQrSettings {
   const merged = { ...DEFAULT_PAYMENT_QR_SETTINGS, ...(raw || {}) };
   const rawUpi = String(raw?.upiId ?? '').trim();
-  const rawStatic = String(raw?.staticQrPreviewUrl ?? '').trim();
+  const rawStatic = sanitizePaymentQrImageUrl(raw?.staticQrPreviewUrl);
   const wasUnconfigured = !rawUpi && !rawStatic;
   if (wasUnconfigured) {
     merged.upiId = BRAND.defaultUpiId;
@@ -101,9 +102,7 @@ function normalizePaymentQrSettings(raw?: Partial<PaymentQrSettings> | null): Pa
     if (!String(merged.upiId || '').trim()) {
       merged.upiId = BRAND.defaultUpiId;
     }
-    if (!String(merged.staticQrPreviewUrl || '').trim()) {
-      merged.staticQrPreviewUrl = BRAND.staticQrPath;
-    }
+    merged.staticQrPreviewUrl = rawStatic || BRAND.staticQrPath;
     if (!String(merged.payeeName || '').trim()) {
       merged.payeeName = BRAND.defaultPayeeName;
     }

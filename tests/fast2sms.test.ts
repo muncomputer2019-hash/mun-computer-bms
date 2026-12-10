@@ -5,7 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { AddressInfo } from 'node:net';
+import type { Firestore } from 'firebase-admin/firestore';
 import { createApp } from '../server/app.js';
+import {
+  setFirestoreTestAdapter,
+  syncUserRecordToFirebase,
+} from '../server/firebaseAdminDb.js';
 import { isDiskPersistenceEnabled } from '../server/persistence.js';
 import { Phase03Store } from '../server/phase03Store.js';
 import { SecurityStore } from '../server/securityStore.js';
@@ -17,12 +22,106 @@ import {
   verifyFast2SmsApiKey,
 } from '../server/fast2smsService.js';
 
+function createFast2SmsMemoryFirestore(): Firestore {
+  const cols = new Map<string, Map<string, Record<string, unknown>>>();
+  const getCol = (name: string) => {
+    let m = cols.get(name);
+    if (!m) {
+      m = new Map<string, Record<string, unknown>>();
+      cols.set(name, m);
+    }
+    return m;
+  };
+  const makeSnap = (m: Map<string, Record<string, unknown>>) => {
+    const entries = Array.from(m.entries());
+    return {
+      empty: entries.length === 0,
+      size: entries.length,
+      docs: entries.map(([id, data]) => ({ id, data: () => ({ ...data }) })),
+      forEach: (cb: (d: { id: string; data: () => Record<string, unknown> }) => void) => {
+        for (const [id, data] of entries) cb({ id, data: () => ({ ...data }) });
+      },
+    };
+  };
+  return {
+    collection: (name: string) => {
+      const m = getCol(name);
+      return {
+        doc: (id: string) => ({
+          id,
+          path: `${name}/${id}`,
+          get: async () => {
+            const d = m.get(id);
+            return { exists: d !== undefined, id, data: () => (d ? { ...d } : undefined) };
+          },
+          set: async (data: Record<string, unknown>) => {
+            m.set(id, { ...data });
+          },
+          delete: async () => {
+            m.delete(id);
+          },
+        }),
+        limit: () => ({ get: async () => makeSnap(m) }),
+        orderBy: () => ({
+          limit: () => ({ get: async () => makeSnap(m) }),
+          get: async () => makeSnap(m),
+        }),
+        get: async () => makeSnap(m),
+      };
+    },
+    batch: () => {
+      const ops: Array<() => void> = [];
+      return {
+        set: (ref: { path?: string; id: string }, data: Record<string, unknown>) => {
+          ops.push(() => {
+            const col = (ref.path || '').split('/')[0];
+            if (col) getCol(col).set(ref.id, { ...data });
+          });
+        },
+        delete: (ref: { path?: string; id: string }) => {
+          ops.push(() => {
+            const col = (ref.path || '').split('/')[0];
+            if (col) getCol(col).delete(ref.id);
+          });
+        },
+        commit: async () => {
+          for (const op of ops) op();
+        },
+      };
+    },
+    runTransaction: async <T>(
+      fn: (tx: {
+        get: (ref: { path?: string; id: string }) => Promise<{ exists: boolean; data: () => Record<string, unknown> | undefined }>;
+        set: (ref: { path?: string; id: string }, data: Record<string, unknown>) => void;
+      }) => Promise<T>
+    ): Promise<T> => {
+      const writes: Array<() => void> = [];
+      const out = await fn({
+        get: async (ref) => {
+          const col = (ref.path || '').split('/')[0];
+          const val = col ? getCol(col).get(ref.id) : undefined;
+          return { exists: val !== undefined, data: () => (val ? { ...val } : undefined) };
+        },
+        set: (ref, data) => {
+          writes.push(() => {
+            const col = (ref.path || '').split('/')[0];
+            if (col) getCol(col).set(ref.id, { ...data });
+          });
+        },
+      });
+      for (const w of writes) w();
+      return out;
+    },
+  } as unknown as Firestore;
+}
+
 test('Fast2SMS defaults to DLT route and sends sender_id, message=templateId, variables_values=otp, flash=0', async () => {
   const originalFetch = globalThis.fetch;
   const originalEnv = { ...process.env };
   const calls: Array<{ url: string; body: any; headers: any }> = [];
 
   process.env.NODE_ENV = 'production';
+  process.env.SESSION_SECRET = 'fast2sms-tpl-alias-test-secret-0123456789';
   process.env.ALLOW_SANDBOX_OTP = 'false';
   process.env.FAST2SMS_API_KEY = 'test-fast2sms-key';
   process.env.FAST2SMS_SENDER_ID = 'MUNCMP';
@@ -485,6 +584,8 @@ test('Unconfigured Fast2SMS strictly blocks sandbox OTP in production (even if A
       return realFetch(input, init);
     }) as typeof fetch;
 
+    setFirestoreTestAdapter(createFast2SmsMemoryFirestore());
+    process.env.SESSION_SECRET = 'fast2sms-test-prod-boot2-secret-0123456789';
     const store1 = new SecurityStore();
     const phase03_1 = new Phase03Store();
     const app1 = createApp(store1, {
@@ -537,13 +638,16 @@ test('Unconfigured Fast2SMS strictly blocks sandbox OTP in production (even if A
       await new Promise<void>((r) => server1.close(() => r()));
     }
 
-    // Boot #2 verifies in production mode that the key saved by Test Connection is active for live OTP
+    // Boot #2 verifies in production mode (backed by authoritative Firestore adapter) that the key saved by Test Connection is active for live OTP
     process.env.NODE_ENV = 'production';
     process.env.SESSION_SECRET = 'fast2sms-test-prod-boot2-secret-0123456789';
     const store2 = new SecurityStore();
     const phase03_2 = new Phase03Store();
     store2.hydrateAuthSnapshot(secSnap2!);
     phase03_2.hydrateIntegrationsSnapshot(intSnap2!);
+    for (const u of store2.users) {
+      await syncUserRecordToFirebase(u);
+    }
     const app2 = createApp(store2, {
       phase03Store: phase03_2,
       enableRateLimit: false,
@@ -584,6 +688,7 @@ test('Unconfigured Fast2SMS strictly blocks sandbox OTP in production (even if A
       await new Promise<void>((r) => server2.close(() => r()));
     }
   } finally {
+    setFirestoreTestAdapter(null);
     globalThis.fetch = originalFetch;
     process.env = originalEnv;
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1183,6 +1288,8 @@ test('FAST2SMS_TPL_* env vars (SERVICE_REG=232328, TASK_DONE=232254, PAYMENT_REC
     await new Promise<void>((r) => server2.listen(0, '127.0.0.1', r));
     const base2 = `http://127.0.0.1:${(server2.address() as AddressInfo).port}`;
     try {
+      process.env.NODE_ENV = 'test';
+      setFirestoreTestAdapter(createFast2SmsMemoryFirestore());
       const admin = await performFourLayerLogin(
         base2,
         store2,
@@ -1232,6 +1339,7 @@ test('FAST2SMS_TPL_* env vars (SERVICE_REG=232328, TASK_DONE=232254, PAYMENT_REC
       await new Promise<void>((r) => server2.close(() => r()));
     }
   } finally {
+    setFirestoreTestAdapter(null);
     globalThis.fetch = originalFetch;
     process.env = originalEnv;
   }

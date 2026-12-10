@@ -369,9 +369,15 @@ test('9-10. Public registration disabled; Manager onboarding + Admin Approval & 
 
     // Mobile OTP flow + authenticated Manager submits two onboarding requests
     const manager = await loginAs(baseUrl, store, 'MC2627110002', 'Manager@2026!');
-    const sendMobile1 = await requestJson(baseUrl, 'POST', '/api/auth/mobile-otp/send', {
-      mobile: '+8801799887766',
-    });
+    const sendMobile1 = await requestJson(
+      baseUrl,
+      'POST',
+      '/api/auth/mobile-otp/send',
+      {
+        mobile: '+8801799887766',
+      },
+      manager.cookies
+    );
     assert.equal(sendMobile1.status, 200);
     const verifyMobile1 = await requestJson(baseUrl, 'POST', '/api/auth/verify-otp', {
       challengeId: sendMobile1.body.data.challengeId,
@@ -398,9 +404,15 @@ test('9-10. Public registration disabled; Manager onboarding + Admin Approval & 
     assert.equal(regRes.body.data.submittedBy, 'MC2627110002');
     const createdReqId = regRes.body.data.requestId;
 
-    const sendMobile2 = await requestJson(baseUrl, 'POST', '/api/auth/mobile-otp/send', {
-      mobile: '+8801799887799',
-    });
+    const sendMobile2 = await requestJson(
+      baseUrl,
+      'POST',
+      '/api/auth/mobile-otp/send',
+      {
+        mobile: '+8801799887799',
+      },
+      manager.cookies
+    );
     assert.equal(sendMobile2.status, 200);
     const verifyMobile2 = await requestJson(baseUrl, 'POST', '/api/auth/verify-otp', {
       challengeId: sendMobile2.body.data.challengeId,

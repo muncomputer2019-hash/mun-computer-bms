@@ -9,7 +9,7 @@ import {
   Download,
 } from 'lucide-react';
 import { Button } from './Button';
-import { securityRequest } from '../services/securityApi';
+import { SecurityApiError, securityRequest } from '../services/securityApi';
 
 interface GoogleAuthenticatorModalProps {
   isOpen: boolean;
@@ -42,15 +42,53 @@ export const GoogleAuthenticatorModal: React.FC<GoogleAuthenticatorModalProps> =
   const [copied, setCopied] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [needsReauth, setNeedsReauth] = useState<boolean>(false);
+  const [reauthPassword, setReauthPassword] = useState<string>('');
+  const [reauthLoading, setReauthLoading] = useState<boolean>(false);
+
+  const loadTotpSetup = async (currentPassword?: string) => {
+    setLoadingSetup(true);
+    setError(null);
+    try {
+      const res = await securityRequest<{
+        qrCodeDataUrl: string;
+        manualSecret: string;
+        issuer: string;
+        accountLabel: string;
+      }>('/api/auth/totp/setup', {
+        method: 'POST',
+        body: JSON.stringify(currentPassword ? { currentPassword } : {}),
+      });
+      setSecret(res.data.manualSecret);
+      setQrCodeDataUrl(res.data.qrCodeDataUrl);
+      setNeedsReauth(false);
+      setReauthPassword('');
+    } catch (err) {
+      if (
+        err instanceof SecurityApiError &&
+        err.status === 403 &&
+        err.message.toLowerCase().includes('re-authentication')
+      ) {
+        setNeedsReauth(true);
+      } else {
+        setError(err instanceof Error ? err.message : 'Unable to generate authenticator setup.');
+      }
+    } finally {
+      setLoadingSetup(false);
+    }
+  };
+
   useEffect(() => {
     if (!isOpen) return;
     let active = true;
-    setLoadingSetup(true);
     setVerificationCode('');
     setRecoveryCodes([]);
     setIsVerified(false);
     setCopied(false);
+    setNeedsReauth(false);
+    setReauthPassword('');
     setError(null);
+    setLoadingSetup(true);
 
     securityRequest<{
       qrCodeDataUrl: string;
@@ -65,7 +103,15 @@ export const GoogleAuthenticatorModal: React.FC<GoogleAuthenticatorModalProps> =
       })
       .catch((err) => {
         if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to generate authenticator setup.');
+        if (
+          err instanceof SecurityApiError &&
+          err.status === 403 &&
+          err.message.toLowerCase().includes('re-authentication')
+        ) {
+          setNeedsReauth(true);
+        } else {
+          setError(err instanceof Error ? err.message : 'Unable to generate authenticator setup.');
+        }
       })
       .finally(() => {
         if (active) setLoadingSetup(false);
@@ -75,6 +121,20 @@ export const GoogleAuthenticatorModal: React.FC<GoogleAuthenticatorModalProps> =
       active = false;
     };
   }, [isOpen, userEmail, userId]);
+
+  const handleStepUpSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reauthPassword.trim()) {
+      setError('Enter your current account password to continue.');
+      return;
+    }
+    setReauthLoading(true);
+    try {
+      await loadTotpSetup(reauthPassword.trim());
+    } finally {
+      setReauthLoading(false);
+    }
+  };
 
   if (!isOpen) return null;
 
@@ -223,6 +283,32 @@ export const GoogleAuthenticatorModal: React.FC<GoogleAuthenticatorModalProps> =
             <div className="py-10 text-center text-xs text-neutral-500">
               Generating encrypted TOTP secret &amp; QR code...
             </div>
+          ) : needsReauth ? (
+            <form onSubmit={handleStepUpSubmit} className="space-y-4">
+              <p className="text-xs text-neutral-600 dark:text-neutral-400">
+                Verify your current password before generating or changing your Google Authenticator secret.
+              </p>
+              <div>
+                <label className="block text-xs font-medium text-neutral-800 dark:text-neutral-200 mb-1.5">
+                  Current Password
+                </label>
+                <input
+                  type="password"
+                  value={reauthPassword}
+                  onChange={(e) => setReauthPassword(e.target.value)}
+                  placeholder="Enter current password"
+                  className="w-full h-10 px-3 text-sm bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-blue-600"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <Button type="button" variant="ghost" onClick={onClose}>
+                  Cancel
+                </Button>
+                <Button type="submit" variant="primary" loading={reauthLoading}>
+                  Verify &amp; Continue
+                </Button>
+              </div>
+            </form>
           ) : (
             <>
               <div className="space-y-2">

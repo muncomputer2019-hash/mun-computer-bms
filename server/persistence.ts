@@ -128,6 +128,7 @@ const BROWSER_BLOCKED_EXACT_KEYS = new Set([
   'aadhaarEncrypted',
   'passwordHash',
   'totpSecretEncrypted',
+  'pendingTotpSecretEncrypted',
   'lastTotpStepUsed',
   'recoveryCodeHashes',
   'cloudCredentialSealed',

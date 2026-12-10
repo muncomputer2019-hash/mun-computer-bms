@@ -1614,6 +1614,10 @@ export async function syncUserRecordToFirebase(
         : !(user.mustChangePassword || user.passwordMigrationRequired),
     totpEnabled: Boolean(user.totpEnabled),
     totpSecretEncrypted: rawSecret,
+    pendingTotpSecretEncrypted:
+      typeof user.pendingTotpSecretEncrypted === 'string'
+        ? user.pendingTotpSecretEncrypted.trim()
+        : '',
     totpEnrolledAt: user.totpEnrolledAt || '',
     lastTotpStepUsed: user.lastTotpStepUsed ?? null,
     recoveryCodeHashes: user.recoveryCodeHashes ?? [],
@@ -2268,6 +2272,10 @@ function applyFirestoreUserRecord(
     if (typeof rec.totpSecretEncrypted === 'string') {
       existing.totpSecretEncrypted = rec.totpSecretEncrypted || undefined;
     }
+    if (typeof (rec as Partial<ServerUser>).pendingTotpSecretEncrypted === 'string') {
+      existing.pendingTotpSecretEncrypted =
+        (rec as Partial<ServerUser>).pendingTotpSecretEncrypted || undefined;
+    }
     if (typeof rec.totpEnrolledAt === 'string') {
       existing.totpEnrolledAt = rec.totpEnrolledAt || undefined;
     }
@@ -2365,7 +2373,17 @@ function applyFirestoreUserRecord(
       existing.role = 'ADMIN';
       existing.isMasterAdmin = true;
       existing.mobile = SINGLE_DESIGNATED_ADMIN_MOBILE;
-      existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
+      if (
+        typeof rec.email === 'string' &&
+        rec.email.trim().toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL
+      ) {
+        existing.email = rec.email.trim();
+      } else if (
+        !existing.email ||
+        existing.email.trim().toLowerCase() !== SINGLE_DESIGNATED_ADMIN_EMAIL
+      ) {
+        existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
+      }
       existing.address = SINGLE_DESIGNATED_ADDRESS;
       existing.status = 'ACTIVE';
     } else if (upperId === 'MC2627110002') {
@@ -2373,7 +2391,17 @@ function applyFirestoreUserRecord(
       existing.role = 'MANAGER';
       existing.isMasterAdmin = false;
       existing.mobile = SINGLE_DESIGNATED_MANAGER_MOBILE;
-      existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
+      if (
+        typeof rec.email === 'string' &&
+        rec.email.trim().toLowerCase() === SINGLE_DESIGNATED_MANAGER_EMAIL
+      ) {
+        existing.email = rec.email.trim();
+      } else if (
+        !existing.email ||
+        existing.email.trim().toLowerCase() !== SINGLE_DESIGNATED_MANAGER_EMAIL
+      ) {
+        existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
+      }
       existing.address = SINGLE_DESIGNATED_ADDRESS;
       existing.status = 'ACTIVE';
     }
@@ -2411,9 +2439,13 @@ function applyFirestoreUserRecord(
           ? SINGLE_DESIGNATED_MANAGER_MOBILE
           : normalizedMobile,
       email: isCoreAdmin
-        ? SINGLE_DESIGNATED_ADMIN_EMAIL
+        ? rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL
+          ? rawEmail
+          : SINGLE_DESIGNATED_ADMIN_EMAIL
         : isCoreManager
-          ? SINGLE_DESIGNATED_MANAGER_EMAIL
+          ? rawEmail.toLowerCase() === SINGLE_DESIGNATED_MANAGER_EMAIL
+            ? rawEmail
+            : SINGLE_DESIGNATED_MANAGER_EMAIL
           : rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL
             ? 'staff@muncomputer.local'
             : rawEmail,
@@ -2473,6 +2505,10 @@ function applyFirestoreUserRecord(
       totpEnabled: Boolean(rec.totpEnabled),
       totpSecretEncrypted:
         typeof rec.totpSecretEncrypted === 'string' ? rec.totpSecretEncrypted || undefined : undefined,
+      pendingTotpSecretEncrypted:
+        typeof (rec as Partial<ServerUser>).pendingTotpSecretEncrypted === 'string'
+          ? (rec as Partial<ServerUser>).pendingTotpSecretEncrypted || undefined
+          : undefined,
       totpEnrolledAt:
         typeof rec.totpEnrolledAt === 'string' ? rec.totpEnrolledAt || undefined : undefined,
       lastTotpStepUsed: rec.lastTotpStepUsed ?? undefined,

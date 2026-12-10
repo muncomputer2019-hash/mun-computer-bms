@@ -3489,7 +3489,6 @@ export async function hydrateAllStoresFromFirestore(
       ...serviceApprovalLogs.map((d) => d.data as never)
     );
   }
-  await hydrateAuthStateFromFirebase(stores.securityStore);
   const userSeq = seqMap.get('userSequence');
   if (userSeq) {
     stores.securityStore.sequenceService.hydrateState(userSeq as never);
@@ -3561,6 +3560,7 @@ export async function hydrateAllStoresFromFirestore(
       ...(hydratedRegRequests.length > 0 ? { registrationRequests: hydratedRegRequests } : {}),
     });
   }
+  await hydrateAuthStateFromFirebase(stores.securityStore);
 
   // Hydrate Phase 03
   const docSeq = seqMap.get('docSequence');

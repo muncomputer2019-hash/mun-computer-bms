@@ -3,8 +3,9 @@ import crypto from 'node:crypto';
 import { SecurityStore } from './securityStore.js';
 import { Phase03Store } from './phase03Store.js';
 import { ServerUser } from './types.js';
-import { DocumentType, LanguageCode } from './phase03Types.js';
+import { DocumentType, LanguageCode, NotificationTemplateItem } from './phase03Types.js';
 import { decryptSensitiveField, generateNumericOtp, sanitizeText, sha256 } from './crypto.js';
+import { sanitizePaymentQrImageUrl } from '../shared/paymentQr.js';
 import {
   cleanFast2SmsApiKey,
   sendFast2SmsOtp,
@@ -420,16 +421,50 @@ export function registerPhase03Routes(
   // ==========================================================================
   // 5. NOTIFICATIONS, PRINT, DOCUMENT TEMPLATES, PAYMENT & QR
   // ==========================================================================
+  const ALLOWED_NOTIFICATION_EVENT_KEYS = new Set<NotificationTemplateItem['eventKey']>([
+    'PAYMENT_RECEIVED',
+    'PAYMENT_PENDING',
+    'APPLICATION_STATUS_UPDATE',
+    'SERVICE_COMPLETED',
+    'SECURE_LOGIN_OTP',
+    'PASSWORD_RESET_OTP',
+    'SERVICE_THANK_YOU',
+    'APPOINTMENT_CONFIRMED',
+    'APPOINTMENT_RESCHEDULED',
+    'APPOINTMENT_CANCELLED',
+  ]);
+
   app.put(
     '/api/master-settings/notifications',
     requireAuth,
     requireAdmin,
     (req: AuthedRequest, res) => {
       const actor = req.authUser!;
-      if (!Array.isArray(req.body?.templates)) {
+      if (!Array.isArray(req.body?.templates) || req.body.templates.length === 0 || req.body.templates.length > 50) {
         return apiFail(res, 'Notification templates array is required.', 422);
       }
-      p3.notificationTemplates = req.body.templates;
+      const sanitizedTemplates: NotificationTemplateItem[] = [];
+      for (const rawTpl of req.body.templates) {
+        if (!rawTpl || typeof rawTpl !== 'object' || Array.isArray(rawTpl)) {
+          return apiFail(res, 'Each notification template entry must be a valid object.', 422);
+        }
+        const t = rawTpl as Record<string, unknown>;
+        const eventKey = String(t.eventKey ?? '').trim() as NotificationTemplateItem['eventKey'];
+        if (!ALLOWED_NOTIFICATION_EVENT_KEYS.has(eventKey)) {
+          return apiFail(res, `Invalid notification event key: ${sanitizeText(eventKey).slice(0, 64)}.`, 422);
+        }
+        sanitizedTemplates.push({
+          eventKey,
+          eventLabel: sanitizeText(String(t.eventLabel ?? eventKey)).slice(0, 120) || eventKey,
+          smsEnabled: Boolean(t.smsEnabled),
+          emailEnabled: Boolean(t.emailEnabled),
+          whatsappEnabled: Boolean(t.whatsappEnabled),
+          dashboardEnabled: Boolean(t.dashboardEnabled),
+          subject: sanitizeText(String(t.subject ?? '')).slice(0, 240),
+          body: sanitizeText(String(t.body ?? '')).slice(0, 2000),
+        });
+      }
+      p3.notificationTemplates = sanitizedTemplates;
       p3.addHistory({
         settingModule: 'Notification Settings',
         settingName: 'Channels & Templates',
@@ -520,6 +555,25 @@ export function registerPhase03Routes(
         b.qrAmountSource === 'TOTAL_FEE' || b.qrAmountSource === 'OPEN_AMOUNT'
           ? b.qrAmountSource
           : 'BALANCE_DUE';
+      const rawStaticQr = b.staticQrPreviewUrl;
+      let nextStaticQrUrl = p3.paymentQrSettings.staticQrPreviewUrl;
+      if (typeof rawStaticQr === 'string') {
+        const trimmedQr = rawStaticQr.trim();
+        if (!trimmedQr) {
+          nextStaticQrUrl = '';
+        } else {
+          const safeQr = sanitizePaymentQrImageUrl(trimmedQr);
+          if (!safeQr) {
+            return apiFail(
+              res,
+              'Invalid Static QR image URL. Only HTTPS URLs, internal /assets or /api paths, or PNG/JPEG/WEBP/GIF data URIs are permitted.',
+              422,
+              { staticQrPreviewUrl: ['Unsafe or unsupported image URL scheme.'] }
+            );
+          }
+          nextStaticQrUrl = safeQr;
+        }
+      }
       p3.paymentQrSettings = {
         ...p3.paymentQrSettings,
         cashEnabled: Boolean(b.cashEnabled),
@@ -532,7 +586,7 @@ export function registerPhase03Routes(
         manualVerificationRequired: Boolean(b.manualVerificationRequired),
         upiId: sanitizeText(String(b.upiId ?? '')).slice(0, 120),
         payeeName: sanitizeText(String(b.payeeName ?? 'MUN COMPUTER')).slice(0, 120) || 'MUN COMPUTER',
-        staticQrPreviewUrl: typeof b.staticQrPreviewUrl === 'string' ? b.staticQrPreviewUrl : p3.paymentQrSettings.staticQrPreviewUrl,
+        staticQrPreviewUrl: nextStaticQrUrl,
         qrAmountSource: validSource,
         hideQrWhenZeroDue: Boolean(b.hideQrWhenZeroDue),
       };
@@ -1566,7 +1620,34 @@ export function registerPhase03Routes(
     requireAuth,
     requireAdmin,
     (req: AuthedRequest, res) => {
-      p3.customerPrivacy = { ...p3.customerPrivacy, ...(req.body ?? {}) };
+      const b = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+      const cur = p3.customerPrivacy;
+      const declarationModes = Array.isArray(b.declarationModes)
+        ? b.declarationModes.filter(
+            (m: unknown): m is 'Digital' | 'Printed' => m === 'Digital' || m === 'Printed'
+          )
+        : cur.declarationModes;
+      p3.customerPrivacy = {
+        duplicateCheckMobile:
+          typeof b.duplicateCheckMobile === 'boolean' ? b.duplicateCheckMobile : cur.duplicateCheckMobile,
+        duplicateCheckAadhaar:
+          typeof b.duplicateCheckAadhaar === 'boolean' ? b.duplicateCheckAadhaar : cur.duplicateCheckAadhaar,
+        consentMandatory:
+          typeof b.consentMandatory === 'boolean' ? b.consentMandatory : cur.consentMandatory,
+        maskAadhaarByDefault:
+          typeof b.maskAadhaarByDefault === 'boolean' ? b.maskAadhaarByDefault : cur.maskAadhaarByDefault,
+        dataExportAdminOnly:
+          typeof b.dataExportAdminOnly === 'boolean' ? b.dataExportAdminOnly : cur.dataExportAdminOnly,
+        retentionPolicy:
+          typeof b.retentionPolicy === 'string'
+            ? sanitizeText(b.retentionPolicy).slice(0, 240)
+            : cur.retentionPolicy,
+        declarationModes: declarationModes.length > 0 ? declarationModes : cur.declarationModes,
+        termsEditableByAdmin:
+          typeof b.termsEditableByAdmin === 'string'
+            ? sanitizeText(b.termsEditableByAdmin).slice(0, 4000)
+            : cur.termsEditableByAdmin,
+      };
       p3.addHistory({
         settingModule: 'Customer & Privacy Settings',
         settingName: 'Privacy & Duplicate Checks',
@@ -1585,14 +1666,23 @@ export function registerPhase03Routes(
     requireAuth,
     requireAdmin,
     (req: AuthedRequest, res) => {
-      const role = String(req.body?.role ?? 'ADMIN') as 'ADMIN' | 'MANAGER' | 'STAFF';
-      if (!p3.dashboardPreferences[role]) return apiFail(res, 'Invalid role.', 422);
+      const role = String(req.body?.role ?? 'ADMIN');
+      if (role !== 'ADMIN' && role !== 'MANAGER' && role !== 'STAFF') {
+        return apiFail(res, 'Invalid role.', 422);
+      }
+      const rawPeriod = String(req.body?.defaultPeriod ?? '');
+      const defaultPeriod: 'Today' | 'This Week' | 'This Month' =
+        rawPeriod === 'This Week' || rawPeriod === 'This Month' ? rawPeriod : 'Today';
+      const enabledWidgets = Array.isArray(req.body?.enabledWidgets)
+        ? req.body.enabledWidgets
+            .slice(0, 50)
+            .map((w: unknown) => sanitizeText(String(w ?? '')).slice(0, 100))
+            .filter(Boolean)
+        : p3.dashboardPreferences[role].enabledWidgets;
       p3.dashboardPreferences[role] = {
         role,
-        defaultPeriod: req.body?.defaultPeriod || 'Today',
-        enabledWidgets: Array.isArray(req.body?.enabledWidgets)
-          ? req.body.enabledWidgets
-          : p3.dashboardPreferences[role].enabledWidgets,
+        defaultPeriod,
+        enabledWidgets,
       };
       return apiOk(res, p3.dashboardPreferences[role], `Dashboard widgets updated for ${role}.`);
     }
@@ -1603,7 +1693,24 @@ export function registerPhase03Routes(
     requireAuth,
     requireAdmin,
     (req: AuthedRequest, res) => {
-      p3.reportSettings = { ...p3.reportSettings, ...(req.body ?? {}) };
+      const b = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+      const cur = p3.reportSettings;
+      const defaultExportFormat: 'PDF' | 'Excel' | 'CSV' =
+        b.defaultExportFormat === 'PDF' ||
+        b.defaultExportFormat === 'Excel' ||
+        b.defaultExportFormat === 'CSV'
+          ? b.defaultExportFormat
+          : cur.defaultExportFormat;
+      const rawTime = typeof b.autoReportTime === 'string' ? b.autoReportTime.trim() : '';
+      const autoReportTime = /^\d{2}:\d{2}$/.test(rawTime) ? rawTime : cur.autoReportTime;
+      p3.reportSettings = {
+        defaultExportFormat,
+        autoDailyReportEnabled:
+          typeof b.autoDailyReportEnabled === 'boolean'
+            ? b.autoDailyReportEnabled
+            : cur.autoDailyReportEnabled,
+        autoReportTime,
+      };
       return apiOk(res, p3.reportSettings, 'Report & Export settings saved.');
     }
   );
@@ -1619,9 +1726,20 @@ export function registerPhase03Routes(
     requireAuth,
     requireMasterAdmin,
     (req: AuthedRequest, res) => {
+      const b = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+      const cur = p3.maintenanceSettings;
       p3.maintenanceSettings = {
-        ...p3.maintenanceSettings,
-        ...(req.body ?? {}),
+        maintenanceMode:
+          typeof b.maintenanceMode === 'boolean' ? b.maintenanceMode : cur.maintenanceMode,
+        maintenanceMessage:
+          typeof b.maintenanceMessage === 'string'
+            ? sanitizeText(b.maintenanceMessage).slice(0, 500)
+            : cur.maintenanceMessage,
+        debugMode: typeof b.debugMode === 'boolean' ? b.debugMode : cur.debugMode,
+        errorAlertAdmin:
+          typeof b.errorAlertAdmin === 'boolean' ? b.errorAlertAdmin : cur.errorAlertAdmin,
+        errorAlertManager:
+          typeof b.errorAlertManager === 'boolean' ? b.errorAlertManager : cur.errorAlertManager,
         lastHealthCheckAt: new Date().toISOString(),
       };
       return apiOk(res, p3.maintenanceSettings, 'Maintenance settings saved.');

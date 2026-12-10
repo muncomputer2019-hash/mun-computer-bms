@@ -125,20 +125,25 @@ export const SecuritySettingsPanel: React.FC<{
 
   const handleDisableTotp = async () => {
     try {
+      const payload =
+        /^\d{6}$/.test(totpVerifyCode.trim()) ? { totpCode: totpVerifyCode.trim() } : {};
       await securityRequest<{ totpEnabled: boolean }>('/api/auth/totp/disable', {
         method: 'POST',
-        body: '{}',
+        body: JSON.stringify(payload),
       });
       setGAuthEnabled(false);
       setTotpVerifyCode('');
       setTotpCheckMessage(null);
       onShowToast?.('info', 'Google Authenticator Disabled', 'SMS OTP remains active as your default 2FA channel.');
     } catch (err) {
-      onShowToast?.(
-        'error',
-        'Unable to Disable TOTP',
-        err instanceof Error ? err.message : 'Request failed.'
-      );
+      const msg = err instanceof Error ? err.message : 'Request failed.';
+      setTotpCheckMessage({
+        type: 'error',
+        text: msg.toLowerCase().includes('re-authentication')
+          ? 'Enter your current 6-digit Google Authenticator code above first, then click Disable TOTP.'
+          : msg,
+      });
+      onShowToast?.('error', 'Unable to Disable TOTP', msg);
     }
   };
 

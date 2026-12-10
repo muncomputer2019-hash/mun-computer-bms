@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { EncryptionKeyRingEntry } from './phase08Types.js';
 
 import { getPreviousServerSecrets, getServerSecret, verifyTimingSafeHex } from '../captchaCrypto.js';
+import { getRuntimeEnvironment } from '../runtimeEnv.js';
 
 export const DEVICE_BINDING_COOKIE = 'mun_device_id';
 
@@ -36,15 +37,14 @@ function getBackupMasterMaterial(keyVersion?: string): string {
   ).trim();
   if (configured) return configured;
 
-  const isProd =
-    (process.env.NODE_ENV === 'production' ||
-      process.env.VERCEL_ENV === 'production' ||
-      process.env.APP_ENV === 'production') &&
-    process.env.NODE_ENV !== 'test' &&
-    !process.env.NODE_TEST_CONTEXT;
-  if (isProd) {
+  const runtimeEnv = getRuntimeEnvironment();
+  if (
+    runtimeEnv === 'production' ||
+    runtimeEnv === 'staging' ||
+    runtimeEnv === 'preview'
+  ) {
     throw new Error(
-      'Production backup encryption secret is missing: configure BACKUP_MASTER_KEY (or SESSION_SECRET).'
+      `${runtimeEnv} backup encryption secret is missing: configure BACKUP_MASTER_KEY (or SESSION_SECRET).`
     );
   }
   return crypto

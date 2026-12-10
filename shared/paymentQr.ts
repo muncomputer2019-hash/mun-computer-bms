@@ -45,6 +45,42 @@ function round2(n: number): number {
   return Math.round((Number(n) || 0) * 100) / 100;
 }
 
+const SAFE_RASTER_DATA_IMAGE_RE =
+  /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+
+export function sanitizePaymentQrImageUrl(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  if (/[\u0000-\u001F\u007F"'<>`\r\n]/.test(s)) {
+    return '';
+  }
+  const lower = s.toLowerCase();
+  if (
+    lower.startsWith('javascript:') ||
+    lower.startsWith('vbscript:') ||
+    lower.startsWith('data:text/') ||
+    lower.startsWith('data:image/svg')
+  ) {
+    return '';
+  }
+  if (SAFE_RASTER_DATA_IMAGE_RE.test(s)) {
+    return s;
+  }
+  // Allow single-slash internal paths (e.g. /assets/... or /api/...) while blocking protocol-relative //evil.com
+  if (s.startsWith('/') && !s.startsWith('//') && !s.startsWith('/\\')) {
+    return s;
+  }
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    // Reject invalid URLs
+  }
+  return '';
+}
+
 export function buildUpiPaymentUri(params: {
   upiId: string;
   payeeName: string;
@@ -80,7 +116,7 @@ export function evaluatePaymentQrRenderState(
 ): PaymentQrEvaluation {
   const upiId = String(settings?.upiId ?? '').trim();
   const payeeName = String(settings?.payeeName ?? '').trim() || 'MUN COMPUTER';
-  const staticQrUrl = String(settings?.staticQrPreviewUrl ?? '').trim();
+  const staticQrUrl = sanitizePaymentQrImageUrl(settings?.staticQrPreviewUrl);
   const amountSource: PaymentQrAmountSource =
     settings?.qrAmountSource === 'TOTAL_FEE' || settings?.qrAmountSource === 'OPEN_AMOUNT'
       ? settings.qrAmountSource
