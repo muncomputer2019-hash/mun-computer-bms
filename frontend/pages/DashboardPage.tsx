@@ -35,6 +35,8 @@ import { StatusText } from '../components/StatusText';
 import { KpiSkeletonGrid } from '../components/LoadingSkeleton';
 import { formatCurrency, paginateArray } from '../services/apiClient';
 import { cscApi } from '../services/cscApi';
+import { SecurityApiError } from '../services/securityApi';
+import { extractFriendlyErrorMessage } from '../services/firebase';
 import { formatDateIST, formatINR, getCurrentFyLabelIST, getTodayIsoIST } from '../services/formatters';
 import { QuickCreateMode } from '../components/QuickCreateModal';
 import { useLanguage } from '../i18n/translations';
@@ -52,7 +54,7 @@ interface DashboardPageProps {
   onOpenApplicationScope?: (scope: string, appNo?: string) => void;
   onOpenApplicationBill?: (appNo: string) => void;
   onOpenCustomerProfile?: (customerId: string) => void;
-  onRefreshErp?: () => Promise<void> | void;
+  onRefreshErp?: () => Promise<boolean | void> | void;
   onOpenQuickCreate: (mode: QuickCreateMode) => void;
   onSelectApplication: (app: ApplicationRecord) => void;
   onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
@@ -103,8 +105,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   const role = currentUser?.role ?? 'ADMIN';
 
-  const loadCscKpis = useCallback(async () => {
-    if (role === 'CUSTOMER') return;
+  const loadCscKpis = useCallback(async (opts?: { notifyOnError?: boolean }): Promise<{ ok: boolean; error?: string }> => {
+    if (role === 'CUSTOMER') return { ok: true };
     setCscKpiLoading(true);
     try {
       const res = await cscApi.getDashboardKpis({
@@ -112,15 +114,23 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         toDate: kpiToDate || undefined,
       });
       setCscKpis(res.data);
-    } catch {
-      // Keep dashboard resilient if CSC service metrics fail to load
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof SecurityApiError && err.status === 401) {
+        return { ok: false };
+      }
+      const msg = extractFriendlyErrorMessage(err, 'Failed to load CSC operational KPIs.');
+      if (opts?.notifyOnError) {
+        onShowToast('error', 'CSC Dashboard Metrics Unavailable', msg);
+      }
+      return { ok: false, error: msg };
     } finally {
       setCscKpiLoading(false);
     }
-  }, [role, kpiFromDate, kpiToDate]);
+  }, [role, kpiFromDate, kpiToDate, onShowToast]);
 
   useEffect(() => {
-    loadCscKpis();
+    void loadCscKpis({ notifyOnError: true });
   }, [loadCscKpis]);
 
   const defaultRoleWidgets = useMemo(() => {
@@ -161,8 +171,31 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const handleRefresh = async () => {
     setIsRefreshing(true);
     try {
-      await Promise.allSettled([Promise.resolve(onRefreshErp?.()), loadCscKpis()]);
-      onShowToast('info', 'Dashboard Refreshed', 'Displaying latest live ERP & CSC operational dataset.');
+      const [erpResult, kpiResult] = await Promise.allSettled([
+        Promise.resolve(onRefreshErp?.()),
+        loadCscKpis(),
+      ]);
+      const errors: string[] = [];
+      if (erpResult.status === 'rejected') {
+        if (!(erpResult.reason instanceof SecurityApiError && erpResult.reason.status === 401)) {
+          errors.push(`ERP: ${extractFriendlyErrorMessage(erpResult.reason)}`);
+        }
+      } else if (erpResult.value === false) {
+        errors.push('ERP workspace sync reported errors.');
+      }
+      if (kpiResult.status === 'rejected') {
+        if (!(kpiResult.reason instanceof SecurityApiError && kpiResult.reason.status === 401)) {
+          errors.push(`CSC KPIs: ${extractFriendlyErrorMessage(kpiResult.reason)}`);
+        }
+      } else if (!kpiResult.value.ok && kpiResult.value.error) {
+        errors.push(`CSC KPIs: ${kpiResult.value.error}`);
+      }
+
+      if (errors.length > 0) {
+        onShowToast('error', 'Dashboard Refresh Partial Error', errors.join(' | '));
+      } else {
+        onShowToast('info', 'Dashboard Refreshed', 'Displaying latest live ERP & CSC operational dataset.');
+      }
     } finally {
       setIsRefreshing(false);
     }
@@ -968,7 +1001,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                   Clear Dates
                 </Button>
               )}
-              <Button variant="outline" size="sm" onClick={loadCscKpis} loading={cscKpiLoading}>
+              <Button variant="outline" size="sm" onClick={() => void loadCscKpis({ notifyOnError: true })} loading={cscKpiLoading}>
                 Sync KPIs
               </Button>
             </div>

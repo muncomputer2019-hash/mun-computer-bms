@@ -3548,7 +3548,12 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       }
 
       session.lastActiveAt = new Date().toISOString();
-      const csrfToken = cookies['mun_csrf'] ? decodeURIComponent(cookies['mun_csrf']) : null;
+      let csrfToken = cookies['mun_csrf'] ? decodeURIComponent(cookies['mun_csrf']) : null;
+      if (resolved.source === 'cookie' && !csrfToken) {
+        csrfToken = generateToken(24);
+        const remainingMs = Math.max(60_000, session.expiresAt - Date.now());
+        setSessionCookies(res, rawToken, csrfToken, remainingMs);
+      }
 
       return apiSuccess(res, {
         authenticated: true,

@@ -636,11 +636,11 @@ export function MunComputerApp() {
   }, [showToast, wipeSensitiveUiState]);
 
   const loadPhase03Workspace = useCallback(
-    async (role?: UserProfile['role']) => {
+    async (role?: UserProfile['role']): Promise<boolean> => {
       try {
         if (role === 'CUSTOMER') {
           setWorkspaceLoadError(null);
-          return;
+          return true;
         }
         const results = await Promise.allSettled([
           securityRequest<MasterSettingsOverview>('/api/master-settings/overview'),
@@ -805,17 +805,20 @@ export function MunComputerApp() {
           console.warn('[Workspace Load Partial Failure]', failures);
           setWorkspaceLoadError(summaryMsg);
           showToast('error', 'Data Loading Issue', summaryMsg);
+          return false;
         } else {
           setWorkspaceLoadError(null);
+          return true;
         }
       } catch (err) {
         if (err instanceof SecurityApiError && err.status === 401) {
-          return;
+          return false;
         }
         const msg = extractFriendlyErrorMessage(err, 'Failed to load ERP workspace data.');
         console.warn('[Workspace Load Error]', msg);
         setWorkspaceLoadError(msg);
         showToast('error', 'Workspace Load Failed', msg);
+        return false;
       }
     },
     [showToast]

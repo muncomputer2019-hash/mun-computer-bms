@@ -209,7 +209,7 @@ export const CustomReportBuilderPage: React.FC<CustomReportBuilderPageProps> = (
           includeSubtotals,
           includeGrandTotal,
         });
-        if (cloudSync.userUid) {
+        if (activeSessionUid) {
           await saveReportTemplateToFirestore(res.data);
         }
         setActiveTemplateCode(res.data.templateCode);
@@ -241,7 +241,7 @@ export const CustomReportBuilderPage: React.FC<CustomReportBuilderPageProps> = (
   const handleDuplicateTemplate = async (code: string) => {
     try {
       const res = await reportApi.duplicateTemplate(code);
-      if (cloudSync.userUid) {
+      if (activeSessionUid) {
         await saveReportTemplateToFirestore(res.data);
       }
       onShowToast('success', 'Template Duplicated');
@@ -254,7 +254,7 @@ export const CustomReportBuilderPage: React.FC<CustomReportBuilderPageProps> = (
   const handleDeleteTemplate = async (code: string) => {
     try {
       await reportApi.deleteTemplate(code);
-      if (cloudSync.userUid) {
+      if (activeSessionUid) {
         await deleteReportTemplateFromFirestore(code);
       }
       if (activeTemplateCode === code) setActiveTemplateCode(null);

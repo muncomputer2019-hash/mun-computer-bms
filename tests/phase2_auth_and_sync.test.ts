@@ -585,6 +585,7 @@ test('Task 6: Applet config fallback works when env vars are empty, explicit env
 class GateBMockFirestore {
   public readonly cols = new Map<string, Map<string, Record<string, unknown>>>();
   public readonly readCounts = new Map<string, number>();
+  public readonly limitCalls = new Map<string, number>();
 
   private getCol(name: string): Map<string, Record<string, unknown>> {
     let m = this.cols.get(name);
@@ -631,20 +632,34 @@ class GateBMockFirestore {
       this.readCounts.set(colName, (this.readCounts.get(colName) || 0) + 1);
       const all = Array.from(this.getCol(colName).entries());
       const sliced = typeof limitCount === 'number' ? all.slice(0, limitCount) : all;
+      const docs = sliced.map(([id, data]) => ({ id, data: () => structuredClone(data) }));
       return {
-        empty: sliced.length === 0,
+        empty: docs.length === 0,
+        docs,
         forEach: (cb: (d: { id: string; data: () => Record<string, unknown> }) => void) => {
-          for (const [id, data] of sliced) {
-            cb({ id, data: () => structuredClone(data) });
+          for (const docItem of docs) {
+            cb(docItem);
           }
         },
       };
     };
     return {
       doc: (docId: string) => this.docRef(colName, docId),
-      limit: (n: number) => ({
-        get: async () => buildSnap(n),
+      orderBy: () => ({
+        limit: (n: number) => {
+          this.limitCalls.set(colName, n);
+          return {
+            get: async () => buildSnap(n),
+          };
+        },
+        get: async () => buildSnap(),
       }),
+      limit: (n: number) => {
+        this.limitCalls.set(colName, n);
+        return {
+          get: async () => buildSnap(n),
+        };
+      },
       get: async () => buildSnap(),
     };
   }
@@ -681,7 +696,12 @@ test('Gate B Task 1-3: Cookie-backed reload restoration, CSRF enforcement, and s
   const store = new SecurityStore();
   const phase03Store = new Phase03Store();
   const erpStore = new ErpStore(store, phase03Store);
-  const phase08Store = new Phase08Store();
+  const cscStore = new CscStore();
+  const financeStore = new FinanceStore(store, phase03Store, erpStore);
+  const reportStore = new ReportStore();
+  const phase08Store = new Phase08Store(store, phase03Store, erpStore, financeStore, reportStore, {
+    cscStore,
+  });
 
   const adm = store.findUserByUserId('MC2627110001')!;
   adm.passwordHash = hashPassword('GateBAdmin!2026');
@@ -689,7 +709,15 @@ test('Gate B Task 1-3: Cookie-backed reload restoration, CSRF enforcement, and s
   adm.passwordMigrationRequired = false;
   adm.isFirstLogin = false;
 
-  const app = createApp(store, { phase03Store, erpStore, phase08Store, enableRateLimit: false });
+  const app = createApp(store, {
+    phase03Store,
+    erpStore,
+    cscStore,
+    financeStore,
+    reportStore,
+    phase08Store,
+    enableRateLimit: false,
+  });
   const srv = http.createServer(app);
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
   const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
@@ -712,14 +740,46 @@ test('Gate B Task 1-3: Cookie-backed reload restoration, CSRF enforcement, and s
     assert.equal(statusBody.data.accessToken, null, 'HttpOnly session token must never leak on session-status');
     assert.ok(statusBody.data.csrfToken, 'session-status must restore csrfToken for cookie sessions');
 
+    // 1b. Self-heal missing mun_csrf cookie during cookie-only session restoration
+    const sessionOnlyCookie = `mun_session=${encodeURIComponent(login.cookies.mun_session)}`;
+    const healRes = await fetch(`${baseUrl}/api/auth/session-status`, {
+      headers: { Cookie: sessionOnlyCookie },
+    });
+    assert.equal(healRes.status, 200);
+    const healBody = (await healRes.json()) as any;
+    assert.equal(healBody.data.authenticated, true);
+    assert.equal(healBody.data.accessToken, null);
+    assert.ok(healBody.data.csrfToken, 'session-status must regenerate csrfToken when mun_csrf cookie is absent');
+    const setCookies = healRes.headers.getSetCookie ? healRes.headers.getSetCookie() : [];
+    assert.ok(
+      setCookies.some((c) => c.startsWith('mun_csrf=') && c.includes(encodeURIComponent(healBody.data.csrfToken))),
+      'session-status must re-issue mun_csrf Set-Cookie when self-healing CSRF'
+    );
+    const healedPostRes = await fetch(`${baseUrl}/api/erp/customers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: `mun_session=${encodeURIComponent(login.cookies.mun_session)}; mun_csrf=${encodeURIComponent(healBody.data.csrfToken)}`,
+        'X-CSRF-Token': healBody.data.csrfToken,
+      },
+      body: JSON.stringify({
+        fullName: 'Healed CSRF Citizen',
+        mobile: '9830011224',
+        village: 'Domkal',
+        district: 'Murshidabad',
+        pinCode: '742406',
+      }),
+    });
+    assert.notEqual(healedPostRes.status, 403, 'Self-healed CSRF token must authorize state-changing POSTs');
+
     // 2. Protected GET route works with cookie only
-    const custListRes = await fetch(`${baseUrl}/api/customers`, {
+    const custListRes = await fetch(`${baseUrl}/api/erp/customers`, {
       headers: { Cookie: cookieHeader },
     });
     assert.equal(custListRes.status, 200);
 
     // 3. CSRF enforcement on cookie-backed state-changing requests
-    const missingCsrfRes = await fetch(`${baseUrl}/api/customers`, {
+    const missingCsrfRes = await fetch(`${baseUrl}/api/erp/customers`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -735,7 +795,7 @@ test('Gate B Task 1-3: Cookie-backed reload restoration, CSRF enforcement, and s
     });
     assert.equal(missingCsrfRes.status, 403);
 
-    const unauthCustRes = await fetch(`${baseUrl}/api/customers`, {
+    const unauthCustRes = await fetch(`${baseUrl}/api/erp/customers`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fullName: 'Blocked', mobile: '9830011223', village: 'Domkal' }),
@@ -784,7 +844,12 @@ test('Gate B Task 4-5: Non-blocking PENDING_VERIFICATION device handling vs enfo
   const store = new SecurityStore();
   const phase03Store = new Phase03Store();
   const erpStore = new ErpStore(store, phase03Store);
-  const phase08Store = new Phase08Store();
+  const cscStore = new CscStore();
+  const financeStore = new FinanceStore(store, phase03Store, erpStore);
+  const reportStore = new ReportStore();
+  const phase08Store = new Phase08Store(store, phase03Store, erpStore, financeStore, reportStore, {
+    cscStore,
+  });
 
   const adm = store.findUserByUserId('MC2627110001')!;
   adm.passwordHash = hashPassword('GateBDevice!2026');
@@ -792,13 +857,21 @@ test('Gate B Task 4-5: Non-blocking PENDING_VERIFICATION device handling vs enfo
   adm.passwordMigrationRequired = false;
   adm.isFirstLogin = false;
 
-  const app = createApp(store, { phase03Store, erpStore, phase08Store, enableRateLimit: false });
+  const app = createApp(store, {
+    phase03Store,
+    erpStore,
+    cscStore,
+    financeStore,
+    reportStore,
+    phase08Store,
+    enableRateLimit: false,
+  });
   const srv = http.createServer(app);
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
   const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
 
   try {
-    const cfgRes = await fetch(`${baseUrl}/api/auth/session-config`);
+    const cfgRes = await fetch(`${baseUrl}/api/auth/config`);
     assert.equal(cfgRes.status, 200);
     const cfgBody = (await cfgRes.json()) as any;
     assert.equal(cfgBody.data.authMode, '4-layer-sequential');
@@ -809,7 +882,8 @@ test('Gate B Task 4-5: Non-blocking PENDING_VERIFICATION device handling vs enfo
     });
     const cookieHeader = `mun_session=${encodeURIComponent(login.cookies.mun_session)}; mun_csrf=${encodeURIComponent(login.cookies.mun_csrf)}`;
     const deviceId = login.verifyData.device.deviceId as string;
-    const regDevice = phase08Store.registeredDevices.get(deviceId)!;
+    const regDevice = phase08Store.registeredDevices.get(`MC2627110001:${deviceId}`)!;
+    assert.ok(regDevice, 'Device record must exist under composite userId:deviceId key');
 
     // 1. Legacy PENDING_VERIFICATION status MUST NOT block session-status, refresh, or protected routes
     regDevice.verificationStatus = 'PENDING_VERIFICATION';
@@ -820,7 +894,7 @@ test('Gate B Task 4-5: Non-blocking PENDING_VERIFICATION device handling vs enfo
     const pendingStatusBody = (await pendingStatusRes.json()) as any;
     assert.equal(pendingStatusBody.data.authenticated, true);
 
-    const pendingCustRes = await fetch(`${baseUrl}/api/customers`, {
+    const pendingCustRes = await fetch(`${baseUrl}/api/erp/customers`, {
       headers: { Cookie: cookieHeader },
     });
     assert.equal(pendingCustRes.status, 200);
@@ -834,13 +908,11 @@ test('Gate B Task 4-5: Non-blocking PENDING_VERIFICATION device handling vs enfo
     // 2. Re-touch auto-trusts PENDING_VERIFICATION without clobbering REVOKED
     phase08Store.registerOrTouchDevice({
       userId: 'MC2627110001',
-      userRole: 'ADMIN',
+      deviceId,
       deviceName: 'Device Policy PC',
       browserInfo: 'Chrome 131',
       osInfo: 'Windows',
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/131.0',
       ipAddress: '127.0.0.1',
-      existingDeviceId: deviceId,
     });
     assert.equal(regDevice.verificationStatus, 'TRUSTED');
 
@@ -848,13 +920,11 @@ test('Gate B Task 4-5: Non-blocking PENDING_VERIFICATION device handling vs enfo
     regDevice.verificationStatus = 'REVOKED';
     phase08Store.registerOrTouchDevice({
       userId: 'MC2627110001',
-      userRole: 'ADMIN',
+      deviceId,
       deviceName: 'Device Policy PC',
       browserInfo: 'Chrome 131',
       osInfo: 'Windows',
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/131.0',
       ipAddress: '127.0.0.1',
-      existingDeviceId: deviceId,
     });
     assert.equal(regDevice.verificationStatus, 'REVOKED');
 
@@ -866,7 +936,7 @@ test('Gate B Task 4-5: Non-blocking PENDING_VERIFICATION device handling vs enfo
     assert.equal(revokedStatusBody.data.authenticated, false);
     assert.equal(revokedStatusBody.data.reason, 'REVOKED_DEVICE');
 
-    const revokedCustRes = await fetch(`${baseUrl}/api/customers`, {
+    const revokedCustRes = await fetch(`${baseUrl}/api/erp/customers`, {
       headers: { Cookie: cookieHeader },
     });
     assert.equal(revokedCustRes.status, 401);
@@ -883,12 +953,16 @@ test('Gate B Task 6-8: Non-blocking health endpoints, bounded deferred/lazy Fire
   const store = new SecurityStore();
   const phase03Store = new Phase03Store();
   const erpStore = new ErpStore(store, phase03Store);
-  const cscStore = new CscStore(erpStore);
+  const cscStore = new CscStore();
   const annapurnaStore = new AnnapurnaStore();
-  const financeStore = new FinanceStore();
-  const reportStore = new ReportStore(erpStore, financeStore);
-  const phase08Store = new Phase08Store();
+  const financeStore = new FinanceStore(store, phase03Store, erpStore);
+  const reportStore = new ReportStore();
   const qaStore = new QaStore();
+  const phase08Store = new Phase08Store(store, phase03Store, erpStore, financeStore, reportStore, {
+    cscStore,
+    annapurnaStore,
+    qaStore,
+  });
   const bundle: StoreBundle = {
     securityStore: store,
     phase03Store,
@@ -925,8 +999,8 @@ test('Gate B Task 6-8: Non-blocking health endpoints, bounded deferred/lazy Fire
     sha256: 'abc123',
     bundleJson: '{}',
   });
-  mockDb.setDocRaw('qaChecklists', 'CHK-1', {
-    id: 'CHK-1',
+  mockDb.setDocRaw('qaTestCases', 'TC-GATEB-01', {
+    caseCode: 'TC-GATEB-01',
     title: 'Sample QA Item',
   });
 
@@ -948,16 +1022,27 @@ test('Gate B Task 6-8: Non-blocking health endpoints, bounded deferred/lazy Fire
     const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
 
     try {
-      const readsBeforeHealth = mockDb.readCounts.size;
+      const guardedCols = [
+        'erp_customers',
+        'applications',
+        'payments',
+        'financeVouchers',
+        'reportArchiveBlobs',
+        'phase08_backup_bundles',
+        'qaTestCases',
+      ];
+      const beforeByCol = new Map(guardedCols.map((c) => [c, mockDb.readCounts.get(c) || 0]));
       for (const healthPath of ['/api/health', '/api/v1/health', '/api/system/health']) {
         const res = await fetch(`${baseUrl}${healthPath}`);
         assert.equal(res.status, 200, `${healthPath} must return 200`);
       }
-      assert.equal(
-        mockDb.readCounts.get('erp_customers') || 0,
-        readsBeforeHealth,
-        'Health probes must not trigger 93-collection hydration'
-      );
+      for (const c of guardedCols) {
+        assert.equal(
+          mockDb.readCounts.get(c) || 0,
+          beforeByCol.get(c) || 0,
+          `Health probes must not trigger 93-collection or deferred hydration read on ${c}`
+        );
+      }
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
     }
@@ -974,7 +1059,7 @@ test('Gate B Task 6-8: Non-blocking health endpoints, bounded deferred/lazy Fire
     assert.equal(isLazyGroupHydrated(bundle, 'qa_registry'), false);
     assert.equal(mockDb.readCounts.get('reportArchiveBlobs') || 0, 0);
     assert.equal(mockDb.readCounts.get('phase08_backup_bundles') || 0, 0);
-    assert.equal(mockDb.readCounts.get('qaChecklists') || 0, 0);
+    assert.equal(mockDb.readCounts.get('qaTestCases') || 0, 0);
 
     // Committing reports/phase08 domains before lazy hydration MUST NOT delete deferred archive/backup collections
     await commitDomainToFirestore('reports', bundle);
@@ -982,8 +1067,13 @@ test('Gate B Task 6-8: Non-blocking health endpoints, bounded deferred/lazy Fire
     assert.equal(mockDb.countDocs('reportArchiveBlobs'), 1);
     assert.equal(mockDb.countDocs('phase08_backup_bundles'), 1);
 
-    // 3. On-demand lazy hydration loads each deferred group cleanly and caches completion
-    await hydrateLazyGroupFromFirestore(bundle, 'report_blobs', { maxDocsPerCollection: 10 });
+    // 3. On-demand lazy hydration applies bounded limits by default and when explicitly specified
+    await hydrateLazyGroupFromFirestore(bundle, 'report_blobs');
+    assert.equal(
+      mockDb.limitCalls.get('reportArchiveBlobs'),
+      500,
+      'Lazy hydration must apply bounded default limit when maxDocsPerCollection is omitted'
+    );
     await hydrateLazyGroupFromFirestore(bundle, 'backup_bundles', { maxDocsPerCollection: 10 });
     await hydrateLazyGroupFromFirestore(bundle, 'qa_registry', { maxDocsPerCollection: 10 });
     assert.equal(isLazyGroupHydrated(bundle, 'report_blobs'), true);
@@ -991,13 +1081,34 @@ test('Gate B Task 6-8: Non-blocking health endpoints, bounded deferred/lazy Fire
     assert.equal(isLazyGroupHydrated(bundle, 'qa_registry'), true);
     assert.ok((mockDb.readCounts.get('reportArchiveBlobs') || 0) >= 1);
     assert.ok((mockDb.readCounts.get('phase08_backup_bundles') || 0) >= 1);
-    assert.ok((mockDb.readCounts.get('qaChecklists') || 0) >= 1);
+    assert.ok((mockDb.readCounts.get('qaTestCases') || 0) >= 1);
 
-    // 4. Frontend source checks: App.tsx surfaces Promise.allSettled failures visibly, and no ERP module gates on cloudSync.userUid
+    const serverAppSrc = fs.readFileSync(path.join(root, 'server/app.ts'), 'utf8');
+    assert.ok(
+      serverAppSrc.includes('maxDocsPerCollection:'),
+      'server/app.ts ensureLazyGroupHydrated must enforce bounded maxDocsPerCollection'
+    );
+
+    // 4. Frontend source checks: Promise.allSettled failures are surfaced visibly, and no ERP/report module gates on cloudSync.userUid
     const appSrc = fs.readFileSync(path.join(root, 'frontend/App.tsx'), 'utf8');
     assert.ok(appSrc.includes('workspaceLoadError'));
     assert.ok(appSrc.includes('role="alert"'));
-    assert.ok(appSrc.includes('Workspace Data Sync Partial Error'));
+    assert.ok(appSrc.includes('Workspace Sync Alert:'));
+
+    const apptSrc = fs.readFileSync(
+      path.join(root, 'frontend/pages/erp/AppointmentsWorkspacePage.tsx'),
+      'utf8'
+    );
+    assert.ok(
+      apptSrc.includes('Appointments Lookup Load Issue'),
+      'AppointmentsWorkspacePage must surface rejected Promise.allSettled lookups'
+    );
+
+    const dashSrc = fs.readFileSync(path.join(root, 'frontend/pages/DashboardPage.tsx'), 'utf8');
+    assert.ok(
+      dashSrc.includes('Dashboard Refresh Partial Error'),
+      'DashboardPage handleRefresh must surface rejected Promise.allSettled refresh failures'
+    );
 
     const erpPages = [
       'frontend/pages/erp/CustomersCrmPage.tsx',
@@ -1010,6 +1121,9 @@ test('Gate B Task 6-8: Non-blocking health endpoints, bounded deferred/lazy Fire
       'frontend/pages/erp/AppointmentsWorkspacePage.tsx',
       'frontend/pages/master-settings/MasterSettingsHub.tsx',
       'frontend/pages/ReportsPage.tsx',
+      'frontend/pages/reports/ScheduledReportsPage.tsx',
+      'frontend/pages/reports/ReportArchiveAuditPage.tsx',
+      'frontend/pages/reports/CustomReportBuilderPage.tsx',
     ];
     for (const rel of erpPages) {
       const content = fs.readFileSync(path.join(root, rel), 'utf8');

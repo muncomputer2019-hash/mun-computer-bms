@@ -382,7 +382,9 @@ export function createApp(
     await preloadFirebaseAdminModules();
     if (!isFirebaseAdminActive() || isTestRuntimeWithoutEmulator()) return;
     await ensureColdHydratedFn();
-    await hydrateLazyGroupFromFirestore(storeBundle, group);
+    await hydrateLazyGroupFromFirestore(storeBundle, group, {
+      maxDocsPerCollection: 500,
+    });
   };
   const createLazyHydrationMiddleware =
     (group: LazyHydrationGroup) => async (_req: Request, res: Response, next: NextFunction) => {

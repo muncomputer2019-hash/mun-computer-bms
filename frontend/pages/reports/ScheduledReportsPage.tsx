@@ -138,7 +138,7 @@ export const ScheduledReportsPage: React.FC<ScheduledReportsPageProps> = ({ onSh
     setBusyCode(sched.scheduleCode);
     try {
       const res = await reportApi.updateSchedule(sched.scheduleCode, { enabled: !sched.enabled });
-      if (cloudSync.userUid) {
+      if (activeSessionUid) {
         await saveReportScheduleToFirestore(res.data);
       }
       onShowToast('info', `${sched.scheduleCode} ${!sched.enabled ? 'Enabled' : 'Paused'}`);
@@ -154,7 +154,7 @@ export const ScheduledReportsPage: React.FC<ScheduledReportsPageProps> = ({ onSh
     setBusyCode(code);
     try {
       const res = await reportApi.runScheduleNow(code);
-      if (cloudSync.userUid) {
+      if (activeSessionUid) {
         await saveReportScheduleRunToFirestore(res.data);
       }
       onShowToast('success', `Executed ${code}`, `Run status: ${res.data.status}`);
@@ -170,7 +170,7 @@ export const ScheduledReportsPage: React.FC<ScheduledReportsPageProps> = ({ onSh
     setBusyCode(runCode);
     try {
       const res = await reportApi.retryScheduleRun(runCode);
-      if (cloudSync.userUid) {
+      if (activeSessionUid) {
         await saveReportScheduleRunToFirestore(res.data);
       }
       onShowToast('info', `Retry completed (${res.data.status})`, `Attempt #${res.data.attemptNo}`);

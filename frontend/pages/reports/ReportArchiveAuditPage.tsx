@@ -179,7 +179,7 @@ export const ReportArchiveAuditPage: React.FC<ReportArchiveAuditPageProps> = ({
   const handleRequestDeletion = async (arc: ReportArchiveItem) => {
     try {
       const res = await reportApi.requestArchiveDeletion(arc.archiveCode, 'Superseded report version cleanup');
-      if (cloudSync.userUid) {
+      if (activeSessionUid) {
         await saveReportArchiveToFirestore(res.data);
       }
       onShowToast('info', 'Deletion Requested', 'Awaiting Admin approval.');
@@ -192,7 +192,7 @@ export const ReportArchiveAuditPage: React.FC<ReportArchiveAuditPageProps> = ({
   const handleAdminReview = async (arc: ReportArchiveItem, decision: 'APPROVE' | 'REJECT') => {
     try {
       const res = await reportApi.reviewArchiveDeletion(arc.archiveCode, decision);
-      if (cloudSync.userUid) {
+      if (activeSessionUid) {
         await saveReportArchiveToFirestore(res.data);
       }
       onShowToast('success', `Archive Deletion ${decision === 'APPROVE' ? 'Approved' : 'Rejected'}`);

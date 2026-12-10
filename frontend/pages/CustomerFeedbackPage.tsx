@@ -4,6 +4,7 @@ import { UserProfile, ErpServiceItem } from '../modules/types';
 import { erpApi } from '../services/erpApi';
 import { Button } from '../components/Button';
 import { extractFriendlyErrorMessage } from '../services/firebase';
+import { SecurityApiError } from '../services/securityApi';
 import { useCloudSync } from '../services/cloudSync';
 import {
   FeedbackRecord,
@@ -64,17 +65,31 @@ export const CustomerFeedbackPage: React.FC<CustomerFeedbackPageProps> = ({
   const [ratingFilter, setRatingFilter] = useState<string>('ALL');
 
   useEffect(() => {
-    erpApi.listServices()
-      .then((res) => {
-        setServices(res.data);
-        if (res.data.length > 0) setServiceName(res.data[0].name);
-      })
-      .catch(() => {});
-
-    erpApi.listFeedback()
-      .then((res) => setBaseFeedbacks(res.data))
-      .catch(() => {});
-  }, []);
+    let active = true;
+    void Promise.allSettled([erpApi.listServices(), erpApi.listFeedback()]).then(
+      ([srvRes, fbRes]) => {
+        if (!active) return;
+        const errors: string[] = [];
+        if (srvRes.status === 'fulfilled') {
+          setServices(srvRes.value.data);
+          if (srvRes.value.data.length > 0) setServiceName(srvRes.value.data[0].name);
+        } else if (!(srvRes.reason instanceof SecurityApiError && srvRes.reason.status === 401)) {
+          errors.push(`Services: ${extractFriendlyErrorMessage(srvRes.reason)}`);
+        }
+        if (fbRes.status === 'fulfilled') {
+          setBaseFeedbacks(fbRes.value.data);
+        } else if (!(fbRes.reason instanceof SecurityApiError && fbRes.reason.status === 401)) {
+          errors.push(`Feedback: ${extractFriendlyErrorMessage(fbRes.reason)}`);
+        }
+        if (errors.length > 0) {
+          onShowToast('error', 'Failed to Load Feedback Data', errors.join(' | '));
+        }
+      }
+    );
+    return () => {
+      active = false;
+    };
+  }, [onShowToast]);
 
   const activeSessionUid =
     cloudSync.sessionUserId || currentUser.firebaseUid || currentUser.userId || null;

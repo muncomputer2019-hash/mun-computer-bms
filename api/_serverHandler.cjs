@@ -16985,6 +16985,7 @@ var require_utils = __commonJS({
     var defineProperty = require_es_define_property();
     var has = Object.prototype.hasOwnProperty;
     var isArray = Array.isArray;
+    var objectToString = Object.prototype.toString;
     var overflowChannel = getSideChannel();
     var markOverflow = function markOverflow2(obj, maxIndex) {
       overflowChannel.set(obj, maxIndex);
@@ -17010,6 +17011,14 @@ var require_utils = __commonJS({
     var getConflictIndex = function getConflictIndex2(obj) {
       return conflictChannel.get(obj);
     };
+    var namedOverflowChannel = getSideChannel();
+    var markNamedOverflow = function markNamedOverflow2(obj) {
+      namedOverflowChannel.set(obj, true);
+    };
+    var isIndexKey = function isIndexKey2(key) {
+      var index = parseInt(key, 10);
+      return String(index) === key && index >= 0;
+    };
     var hexTable = (function() {
       var array = [];
       for (var i = 0; i < 256; ++i) {
@@ -17017,15 +17026,27 @@ var require_utils = __commonJS({
       }
       return array;
     })();
+    var arrayIndices = function arrayIndices2(arr) {
+      var keys = Object.keys(arr);
+      var indices = [];
+      for (var i = 0; i < keys.length; ++i) {
+        var index = parseInt(keys[i], 10);
+        if (String(index) === keys[i] && index >= 0 && index < arr.length) {
+          indices[indices.length] = index;
+        }
+      }
+      return indices;
+    };
     var compactQueue = function compactQueue2(queue) {
       while (queue.length > 1) {
         var item = queue.pop();
         var obj = item.obj[item.prop];
         if (isArray(obj)) {
           var compacted = [];
-          for (var j = 0; j < obj.length; ++j) {
-            if (typeof obj[j] !== "undefined") {
-              compacted[compacted.length] = obj[j];
+          var indices = arrayIndices(obj);
+          for (var j = 0; j < indices.length; ++j) {
+            if (typeof obj[indices[j]] !== "undefined") {
+              compacted[compacted.length] = obj[indices[j]];
             }
           }
           item.obj[item.prop] = compacted;
@@ -17034,9 +17055,10 @@ var require_utils = __commonJS({
     };
     var arrayToObject = function arrayToObject2(source, options) {
       var obj = options && options.plainObjects ? { __proto__: null } : {};
-      for (var i = 0; i < source.length; ++i) {
-        if (typeof source[i] !== "undefined") {
-          obj[i] = source[i];
+      var indices = arrayIndices(source);
+      for (var i = 0; i < indices.length; ++i) {
+        if (typeof source[indices[i]] !== "undefined") {
+          obj[indices[i]] = source[indices[i]];
         }
       }
       return obj;
@@ -17064,6 +17086,15 @@ var require_utils = __commonJS({
       }
       return max;
     };
+    var countElements = function countElements2(arr) {
+      var count = 0;
+      for (var i = 0; i < arr.length; ++i) {
+        if (has.call(arr, i)) {
+          count += 1;
+        }
+      }
+      return count;
+    };
     var limitedPair = function limitedPair2(first, second, options) {
       var pair = [first, second];
       if (options && typeof options.arrayLimit === "number" && pair.length > options.arrayLimit) {
@@ -17074,21 +17105,73 @@ var require_utils = __commonJS({
       }
       return pair;
     };
-    var merge = function merge2(target, source, options) {
-      if (!source) {
+    var isOpaqueObject = function isOpaqueObject2(value) {
+      return !!value && typeof value === "object" && !isArray(value) && objectToString.call(value) !== "[object Object]";
+    };
+    var mergeIntoOverflow = function mergeIntoOverflow2(merge2, target, source, options, merging) {
+      var keys = Object.keys(source);
+      for (var i = 0; i < keys.length; i++) {
+        var key = keys[i];
+        var item = source[key];
+        if (has.call(target, key)) {
+          var targetItem = target[key];
+          if (targetItem && typeof targetItem === "object" && item && typeof item === "object") {
+            setProperty(target, key, merge2(targetItem, item, options, merging));
+          } else {
+            var next = getMaxIndex(target) + 1;
+            target[next] = item;
+            setMaxIndex(target, next);
+          }
+        } else {
+          setProperty(target, key, item);
+          if (!isIndexKey(key)) {
+            markNamedOverflow(target);
+          } else if (parseInt(key, 10) > getMaxIndex(target)) {
+            setMaxIndex(target, parseInt(key, 10));
+          }
+        }
+      }
+      return target;
+    };
+    var arrayLikeOverflowTarget = function arrayLikeOverflowTarget2(target, source, options) {
+      if (!isArray(source)) {
+        if (!isOverflow(source) || isConflict(target)) {
+          return void 0;
+        }
+        if (isArray(target)) {
+          return markOverflow(arrayToObject(target, options), target.length - 1);
+        }
+      }
+      return isOverflow(target) && !namedOverflowChannel.has(target) ? target : void 0;
+    };
+    var mergeOnce = function mergeOnce2(merge2, target, source, options, merging) {
+      var inProgress = merging.get(target) || [];
+      for (var i = 0; i < inProgress.length; i++) {
+        if (inProgress[i] === source) {
+          return target;
+        }
+      }
+      inProgress[inProgress.length] = source;
+      merging.set(target, inProgress);
+      var merged = merge2(target, source, options, merging, true);
+      inProgress.length -= 1;
+      return merged;
+    };
+    var merge = function merge2(target, source, options, merging, entered) {
+      if (typeof source === "undefined") {
         return target;
       }
-      if (typeof source !== "object" && typeof source !== "function") {
+      if (source === null || typeof source !== "object" && typeof source !== "function" || isOpaqueObject(source)) {
         if (isArray(target)) {
           var nextIndex = target.length;
-          if (options && typeof options.arrayLimit === "number" && nextIndex >= options.arrayLimit) {
+          if (options && typeof options.arrayLimit === "number" && target.length >= options.arrayLimit && countElements(target) >= options.arrayLimit) {
             if (options.throwOnLimitExceeded) {
               throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
             }
             return markOverflow(arrayToObject(target.concat(source), options), nextIndex);
           }
           target[nextIndex] = source;
-        } else if (target && typeof target === "object") {
+        } else if (target && typeof target === "object" && !isOpaqueObject(target)) {
           if (isOverflow(target)) {
             var newIndex = getMaxIndex(target) + 1;
             target[newIndex] = source;
@@ -17103,7 +17186,9 @@ var require_utils = __commonJS({
           } else if (options && options.strictMerge) {
             var conflict = limitedPair(target, source, options);
             return isArray(conflict) ? markConflict(conflict, 1) : conflict;
-          } else if (options && (options.plainObjects || options.allowPrototypes) || !has.call(Object.prototype, source)) {
+          } else if (isOpaqueObject(source)) {
+            return limitedPair(target, source, options);
+          } else if (source !== null && source !== "" && (options && (options.plainObjects || options.allowPrototypes) || !has.call(Object.prototype, source))) {
             target[source] = true;
           }
         } else {
@@ -17111,38 +17196,47 @@ var require_utils = __commonJS({
         }
         return target;
       }
-      if (!target || typeof target !== "object") {
+      if (!target || typeof target !== "object" || isOpaqueObject(target)) {
         if (isOverflow(source)) {
+          var shift = has.call(source, 0) ? 1 : 0;
           var sourceKeys = Object.keys(source);
           var result = options && options.plainObjects ? { __proto__: null, 0: target } : { 0: target };
           for (var m = 0; m < sourceKeys.length; m++) {
             var oldKey = parseInt(sourceKeys[m], 10);
-            result[oldKey + 1] = source[sourceKeys[m]];
+            result[oldKey + shift] = source[sourceKeys[m]];
           }
-          return markOverflow(result, getMaxIndex(source) + 1);
+          return markOverflow(result, getMaxIndex(source) + shift);
         }
         var combined = [target].concat(source);
-        if (options && typeof options.arrayLimit === "number" && combined.length > options.arrayLimit) {
+        if (options && typeof options.arrayLimit === "number" && countElements(combined) > options.arrayLimit) {
           if (options.throwOnLimitExceeded) {
             throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
           }
           return markOverflow(arrayToObject(combined, options), combined.length - 1);
         }
+        if (options && options.strictMerge && !isArray(source)) {
+          markConflict(combined, combined.length - 1);
+        }
         return combined;
       }
-      var mergeTarget = target;
-      if (isArray(target) && !isArray(source)) {
-        mergeTarget = arrayToObject(target, options);
-        if (isConflict(target)) {
-          markConflict(mergeTarget, target.length - 1);
-        }
+      if (merging && !entered) {
+        return mergeOnce(merge2, target, source, options, merging);
+      }
+      var overflowTarget = arrayLikeOverflowTarget(target, source, options);
+      if (overflowTarget) {
+        return mergeIntoOverflow(merge2, overflowTarget, source, options, merging);
+      }
+      var mergeTarget = isArray(target) && !isArray(source) ? arrayToObject(target, options) : target;
+      if (mergeTarget !== target && isConflict(target)) {
+        markConflict(mergeTarget, target.length - 1);
       }
       if (isArray(target) && isArray(source)) {
-        source.forEach(function(item, i) {
+        Object.keys(source).forEach(function(i) {
+          var item = source[i];
           if (has.call(target, i)) {
             var targetItem = target[i];
             if (targetItem && typeof targetItem === "object" && item && typeof item === "object") {
-              target[i] = merge2(targetItem, item, options);
+              target[i] = merge2(targetItem, item, options, merging);
             } else {
               target[target.length] = item;
             }
@@ -17150,7 +17244,7 @@ var require_utils = __commonJS({
             target[i] = item;
           }
         });
-        if (options && typeof options.arrayLimit === "number" && target.length > options.arrayLimit) {
+        if (options && typeof options.arrayLimit === "number" && target.length > options.arrayLimit && countElements(target) > options.arrayLimit) {
           if (options.throwOnLimitExceeded) {
             throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
           }
@@ -17161,7 +17255,7 @@ var require_utils = __commonJS({
       return Object.keys(source).reduce(function(acc, key) {
         var value = source[key];
         if (has.call(acc, key)) {
-          setProperty(acc, key, merge2(acc[key], value, options));
+          setProperty(acc, key, merge2(acc[key], value, options, merging));
         } else {
           setProperty(acc, key, value);
         }
@@ -17169,9 +17263,9 @@ var require_utils = __commonJS({
           markOverflow(acc, maxNumericIndex(acc, getMaxIndex(source)));
         }
         if (isOverflow(acc)) {
-          var keyNum = parseInt(key, 10);
-          if (String(keyNum) === key && keyNum >= 0 && keyNum > getMaxIndex(acc)) {
-            setMaxIndex(acc, keyNum);
+          markNamedOverflow(acc);
+          if (isIndexKey(key) && parseInt(key, 10) > getMaxIndex(acc)) {
+            setMaxIndex(acc, parseInt(key, 10));
           }
         }
         if (isConflict(acc)) {
@@ -17206,8 +17300,10 @@ var require_utils = __commonJS({
     var hasToPrimitive = typeof Symbol === "function" && typeof Symbol.toPrimitive === "symbol";
     var arrayJoin = Array.prototype.join;
     var arrayToString = Array.prototype.toString;
-    var objectToString = Object.prototype.toString;
     var toCoercible = function toCoercible2(value, joining) {
+      if (typeof value === "symbol") {
+        return Symbol.prototype.toString.call(value);
+      }
       if (!value || typeof value !== "object" && typeof value !== "function") {
         return value;
       }
@@ -17250,8 +17346,12 @@ var require_utils = __commonJS({
       return objectToString.call(value);
     };
     var limit = 1024;
+    var reservedChar = /[^\w.-]/;
+    var isUnreserved = function isUnreserved2(c) {
+      return c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c === 45 || c === 46 || c === 95;
+    };
     var encode3 = function encode4(str, defaultEncoder, charset, kind, format) {
-      if (str.length === 0) {
+      if (str.length === 0 && (typeof str === "string" || isArray(str))) {
         return str;
       }
       var string = str;
@@ -17261,13 +17361,36 @@ var require_utils = __commonJS({
         string = String(toCoercible(str));
       }
       if (charset === "iso-8859-1") {
-        return escape(string).replace(/%u[0-9a-f]{4}/gi, function($0) {
-          return "%26%23" + parseInt($0.slice(2), 16) + "%3B";
+        return escape(string).replace(/%u(D[89AB][0-9A-F]{2})%u(D[C-F][0-9A-F]{2})|%u([0-9A-F]{4})/gi, function($0, high, low, unit) {
+          var codePoint;
+          if (high) {
+            codePoint = 65536 + (parseInt(high, 16) - 55296 << 10) + (parseInt(low, 16) - 56320);
+          } else {
+            codePoint = parseInt(unit, 16);
+            if (codePoint >= 55296 && codePoint <= 57343) {
+              codePoint = 65533;
+            }
+          }
+          return "%26%23" + codePoint + "%3B";
         }).replace(/\+/g, "%2B");
       }
-      var out = "";
-      for (var j = 0; j < string.length; j += limit) {
-        var segment = string.length >= limit ? string.slice(j, j + limit) : string;
+      var start = 0;
+      if (string.length > 16) {
+        start = string.search(reservedChar);
+        if (start === -1) {
+          start = string.length;
+        }
+      } else {
+        while (start < string.length && isUnreserved(string.charCodeAt(start))) {
+          start += 1;
+        }
+      }
+      if (start === string.length) {
+        return string;
+      }
+      var out = string.slice(0, start);
+      for (var j = start; j < string.length; j += limit) {
+        var segment = string.slice(j, j + limit);
         if (j + limit < string.length) {
           var last = segment.charCodeAt(segment.length - 1);
           if (last >= 55296 && last <= 56319) {
@@ -17275,30 +17398,37 @@ var require_utils = __commonJS({
             j -= 1;
           }
         }
-        var arr = [];
+        var arr = string.length >= limit ? [] : null;
         for (var i = 0; i < segment.length; ++i) {
           var c = segment.charCodeAt(i);
+          var piece;
           if (c === 45 || c === 46 || c === 95 || c === 126 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || format === formats.RFC1738 && (c === 40 || c === 41)) {
-            arr[arr.length] = segment.charAt(i);
-            continue;
+            piece = segment.charAt(i);
+          } else if (c < 128) {
+            piece = hexTable[c];
+          } else if (c < 2048) {
+            piece = hexTable[192 | c >> 6] + hexTable[128 | c & 63];
+          } else if (c < 55296 || c >= 57344) {
+            piece = hexTable[224 | c >> 12] + hexTable[128 | c >> 6 & 63] + hexTable[128 | c & 63];
+          } else {
+            var next = segment.charCodeAt(i + 1);
+            if (c <= 56319 && next >= 56320 && next <= 57343) {
+              i += 1;
+              c = 65536 + ((c & 1023) << 10 | next & 1023);
+              piece = hexTable[240 | c >> 18] + hexTable[128 | c >> 12 & 63] + hexTable[128 | c >> 6 & 63] + hexTable[128 | c & 63];
+            } else {
+              piece = "%EF%BF%BD";
+            }
           }
-          if (c < 128) {
-            arr[arr.length] = hexTable[c];
-            continue;
+          if (arr) {
+            arr[arr.length] = piece;
+          } else {
+            out += piece;
           }
-          if (c < 2048) {
-            arr[arr.length] = hexTable[192 | c >> 6] + hexTable[128 | c & 63];
-            continue;
-          }
-          if (c < 55296 || c >= 57344) {
-            arr[arr.length] = hexTable[224 | c >> 12] + hexTable[128 | c >> 6 & 63] + hexTable[128 | c & 63];
-            continue;
-          }
-          i += 1;
-          c = 65536 + ((c & 1023) << 10 | segment.charCodeAt(i) & 1023);
-          arr[arr.length] = hexTable[240 | c >> 18] + hexTable[128 | c >> 12 & 63] + hexTable[128 | c >> 6 & 63] + hexTable[128 | c & 63];
         }
-        out += arr.join("");
+        if (arr) {
+          out += arr.join("");
+        }
       }
       return out;
     };
@@ -17330,10 +17460,23 @@ var require_utils = __commonJS({
       }
       return !!(obj.constructor && typeof obj.constructor.isBuffer === "function" && obj.constructor.isBuffer(obj));
     };
+    var isPrimitive = function isPrimitive2(value) {
+      return value === null || typeof value !== "object" && typeof value !== "function";
+    };
+    var appendOverflow = function appendOverflow2(target, offset, source) {
+      var keys = Object.keys(source);
+      for (var i = 0; i < keys.length; ++i) {
+        target[offset + parseInt(keys[i], 10)] = source[keys[i]];
+      }
+      return markOverflow(target, offset + getMaxIndex(source));
+    };
     var combine = function combine2(a, b, arrayLimit, plainObjects, throwOnLimitExceeded) {
       if (isOverflow(a)) {
         if (throwOnLimitExceeded) {
           throw new RangeError("Array limit exceeded. Only " + arrayLimit + " element" + (arrayLimit === 1 ? "" : "s") + " allowed in an array.");
+        }
+        if (isOverflow(b)) {
+          return appendOverflow(a, getMaxIndex(a) + 1, b);
         }
         var bValues = isArray(b) ? b : [b];
         var newIndex = getMaxIndex(a);
@@ -17344,7 +17487,11 @@ var require_utils = __commonJS({
         setMaxIndex(a, newIndex);
         return a;
       }
-      var result = [].concat(a, b);
+      if (isOverflow(b)) {
+        var head = [].concat(a);
+        return appendOverflow(arrayToObject(head, { plainObjects }), head.length, b);
+      }
+      var result = isPrimitive(a) && isPrimitive(b) ? [a, b] : [].concat(a, b);
       if (result.length > arrayLimit) {
         if (throwOnLimitExceeded) {
           throw new RangeError("Array limit exceeded. Only " + arrayLimit + " element" + (arrayLimit === 1 ? "" : "s") + " allowed in an array.");
@@ -17372,10 +17519,12 @@ var require_utils = __commonJS({
       encode: encode3,
       isBuffer,
       isOverflow,
+      isPrimitive,
       isRegExp,
       markOverflow,
       maybeMap,
       merge,
+      setProperty,
       toCoercible
     };
   }
@@ -17407,6 +17556,36 @@ var require_stringify = __commonJS({
       push.apply(arr, isArray(valueOrArray) ? valueOrArray : [valueOrArray]);
     };
     var toISO = Date.prototype.toISOString;
+    var arrayJoin = Array.prototype.join;
+    var arrayToString = Array.prototype.toString;
+    var serializeJoinedDates = function serializeJoinedDates2(value, serializeDate, ancestors) {
+      if (value instanceof Date) {
+        return serializeDate(value);
+      }
+      if (!isArray(value) || value.toString !== arrayToString || value.join !== arrayJoin) {
+        return value;
+      }
+      var joining = ancestors || getSideChannel();
+      if (joining.has(value)) {
+        return "";
+      }
+      joining.set(value, true);
+      var copy;
+      for (var i = 0; i < value.length; i += 1) {
+        var serialized = serializeJoinedDates2(value[i], serializeDate, joining);
+        if (!copy && serialized !== value[i]) {
+          copy = [];
+          for (var j = 0; j < i; j += 1) {
+            copy[j] = value[j];
+          }
+        }
+        if (copy) {
+          copy[i] = serialized;
+        }
+      }
+      joining["delete"](value);
+      return copy || value;
+    };
     var defaultFormat = formats["default"];
     var defaults = {
       addQueryPrefix: false,
@@ -17436,27 +17615,25 @@ var require_stringify = __commonJS({
     var isNonNullishPrimitive = function isNonNullishPrimitive2(v) {
       return typeof v === "string" || typeof v === "number" || typeof v === "boolean" || typeof v === "symbol" || typeof v === "bigint";
     };
-    var sentinel = {};
+    var cannotCycle = function cannotCycle2(value, filter) {
+      return typeof filter !== "function" && (!value || typeof value !== "object" && typeof value !== "function");
+    };
+    var encodeKeysOnly = function encodeKeysOnly2(encoder2, encodedValue) {
+      return function(str, defaultEncoder, charset, type, format) {
+        return type === "value" && str === encodedValue ? str : encoder2(str, defaultEncoder, charset, type, format);
+      };
+    };
     var stringify = function stringify2(object, prefix, generateArrayPrefix, commaRoundTrip, allowEmptyArrays, strictNullHandling, skipNulls, encodeDotInKeys, encoder2, filter, sort, allowDots, serializeDate, format, formatter, encodeValuesOnly, charset, sideChannel, depth, currentDepth) {
       var obj = object;
       if (currentDepth > depth) {
         throw new RangeError("Input depth exceeded depth option of " + depth);
       }
-      var tmpSc = sideChannel;
+      var ancestor = cannotCycle(object, filter) ? void 0 : sideChannel.get(object);
       var step = 0;
-      var findFlag = false;
-      while ((tmpSc = tmpSc.get(sentinel)) !== void 0 && !findFlag) {
-        var pos = tmpSc.get(object);
-        step += 1;
-        if (typeof pos !== "undefined") {
-          if (pos === step) {
-            throw new RangeError("Cyclic object value");
-          } else {
-            findFlag = true;
-          }
-        }
-        if (typeof tmpSc.get(sentinel) === "undefined") {
-          step = 0;
+      if (ancestor && ancestor.depth > 0) {
+        step = currentDepth - ancestor.depth;
+        if (ancestor.step === step) {
+          throw new RangeError("Cyclic object value");
         }
       }
       obj = typeof filter === "function" ? filter(prefix, obj) : obj;
@@ -17464,10 +17641,7 @@ var require_stringify = __commonJS({
         obj = serializeDate(obj);
       } else if (generateArrayPrefix === "comma" && isArray(obj)) {
         obj = utils.maybeMap(obj, function(value2) {
-          if (value2 instanceof Date) {
-            return serializeDate(value2);
-          }
-          return value2;
+          return serializeJoinedDates(value2, serializeDate);
         });
       }
       if (obj === null) {
@@ -17489,12 +17663,12 @@ var require_stringify = __commonJS({
       }
       var objKeys;
       if (generateArrayPrefix === "comma" && isArray(obj)) {
-        if (encodeValuesOnly && encoder2) {
+        if (encoder2) {
           obj = utils.maybeMap(obj, function(v) {
             return v == null ? v : encoder2(v, defaults.encoder, charset, "value", format);
           });
         }
-        objKeys = [{ value: obj.length > 0 ? utils.toCoercible(obj).join(",") || null : void 0 }];
+        objKeys = [{ value: obj.length > 0 ? obj.length === 1 && obj[0] == null ? null : utils.toCoercible(obj).join(",") : void 0 }];
       } else if (isArray(filter)) {
         objKeys = filter;
       } else {
@@ -17506,17 +17680,15 @@ var require_stringify = __commonJS({
       if (allowEmptyArrays && isArray(obj) && obj.length === 0 && Object.keys(obj).length === 0) {
         return formatter(encoder2 && !encodeValuesOnly ? encoder2(adjustedPrefix, defaults.encoder, charset, "key", format) : adjustedPrefix) + "[]";
       }
+      sideChannel.set(object, { depth: currentDepth, step });
       for (var j = 0; j < objKeys.length; ++j) {
         var key = objKeys[j];
         var value = typeof key === "object" && key && typeof key.value !== "undefined" ? key.value : obj[key];
-        if (skipNulls && value === null) {
+        if (key == null || skipNulls && value === null) {
           continue;
         }
         var encodedKey = allowDots && encodeDotInKeys ? String(key).replace(/\./g, "%2E") : String(key);
         var keyPrefix = isArray(obj) ? typeof generateArrayPrefix === "function" ? generateArrayPrefix(adjustedPrefix, encodedKey) : adjustedPrefix : adjustedPrefix + (allowDots ? "." + encodedKey : "[" + encodedKey + "]");
-        sideChannel.set(object, step);
-        var valueSideChannel = getSideChannel();
-        valueSideChannel.set(sentinel, sideChannel);
         pushToArray(values, stringify2(
           value,
           keyPrefix,
@@ -17526,7 +17698,7 @@ var require_stringify = __commonJS({
           strictNullHandling,
           skipNulls,
           encodeDotInKeys,
-          generateArrayPrefix === "comma" && encodeValuesOnly && isArray(obj) ? null : encoder2,
+          generateArrayPrefix === "comma" && encoder2 && isArray(obj) ? !encodeValuesOnly && encodeKeysOnly(encoder2, value) || null : encoder2,
           filter,
           sort,
           allowDots,
@@ -17535,10 +17707,15 @@ var require_stringify = __commonJS({
           formatter,
           encodeValuesOnly,
           charset,
-          valueSideChannel,
+          sideChannel,
           depth,
           currentDepth + 1
         ));
+      }
+      if (ancestor) {
+        sideChannel.set(object, ancestor);
+      } else {
+        sideChannel["delete"](object);
       }
       return values;
     };
@@ -17579,7 +17756,7 @@ var require_stringify = __commonJS({
       } else {
         arrayFormat = defaults.arrayFormat;
       }
-      if ("commaRoundTrip" in opts && typeof opts.commaRoundTrip !== "boolean") {
+      if (typeof opts.commaRoundTrip !== "undefined" && typeof opts.commaRoundTrip !== "boolean") {
         throw new TypeError("`commaRoundTrip` must be a boolean, or absent");
       }
       var allowDots = typeof opts.allowDots === "undefined" ? opts.encodeDotInKeys === true ? true : defaults.allowDots : !!opts.allowDots;
@@ -17615,7 +17792,7 @@ var require_stringify = __commonJS({
         filter = options.filter;
         obj = filter("", obj);
       } else if (isArray(options.filter)) {
-        filter = options.filter;
+        filter = options.filter.slice();
         objKeys = filter;
       }
       var keys = [];
@@ -17651,7 +17828,7 @@ var require_stringify = __commonJS({
           options.skipNulls,
           options.encodeDotInKeys,
           options.encode ? options.encoder : null,
-          options.filter,
+          filter,
           options.sort,
           options.allowDots,
           options.serializeDate,
@@ -17687,6 +17864,7 @@ var require_parse = __commonJS({
     var has = Object.prototype.hasOwnProperty;
     var isArray = Array.isArray;
     var getPrototypeOf = Object.getPrototypeOf;
+    var fromCharCode = String.fromCharCode;
     var isPlainContainer = function isPlainContainer2(value) {
       if (!value || typeof value !== "object") {
         return false;
@@ -17697,15 +17875,15 @@ var require_parse = __commonJS({
       var proto = getPrototypeOf(value);
       return proto === Object.prototype || proto === null;
     };
-    var emptyCopyOf = function emptyCopyOf2(value) {
+    var emptyCopyOf = function emptyCopyOf2(value, options) {
       if (isArray(value)) {
         var arr = [];
         arr.length = value.length;
         return arr;
       }
-      return getPrototypeOf(value) === null ? { __proto__: null } : {};
+      return options.plainObjects || getPrototypeOf(value) === null ? { __proto__: null } : {};
     };
-    var copyInput = function copyInput2(input) {
+    var copyInput = function copyInput2(input, options) {
       var copies = getSideChannel();
       var result = {};
       var queue = [{ source: input, target: result }];
@@ -17717,13 +17895,13 @@ var require_parse = __commonJS({
           var value = source[keys[j]];
           if (isPlainContainer(value)) {
             if (!copies.has(value)) {
-              var copy = emptyCopyOf(value);
+              var copy = emptyCopyOf(value, options);
               copies.set(value, copy);
               queue[queue.length] = { source: value, target: copy };
             }
-            target[keys[j]] = copies.get(value);
+            utils.setProperty(target, keys[j], copies.get(value));
           } else {
-            target[keys[j]] = value;
+            utils.setProperty(target, keys[j], value);
           }
         }
       }
@@ -17754,8 +17932,29 @@ var require_parse = __commonJS({
       throwOnLimitExceeded: false
     };
     var interpretNumericEntities = function(str) {
-      return str.replace(/&#(\d+);/g, function($0, numberStr) {
-        return String.fromCharCode(parseInt(numberStr, 10));
+      var skipLowSurrogate = false;
+      return str.replace(/&#(\d+);(?=(?:&#(\d+);)?)/g, function($0, numberStr, nextStr) {
+        if (skipLowSurrogate) {
+          skipLowSurrogate = false;
+          return "";
+        }
+        var c = parseInt(numberStr, 10);
+        if (c > 1114111) {
+          return "\uFFFD";
+        }
+        if (c > 65535) {
+          c -= 65536;
+          return fromCharCode(55296 | c >> 10, 56320 | c & 1023);
+        }
+        if (c >= 55296 && c <= 57343) {
+          var next = nextStr ? parseInt(nextStr, 10) : 0;
+          if (c <= 56319 && next >= 56320 && next <= 57343) {
+            skipLowSurrogate = true;
+            return fromCharCode(c, next);
+          }
+          return "\uFFFD";
+        }
+        return fromCharCode(c);
       });
     };
     var parseArrayValue = function(val, options, currentArrayLength) {
@@ -17773,141 +17972,27 @@ var require_parse = __commonJS({
         }
         return val.split(",");
       }
-      if (options.throwOnLimitExceeded && currentArrayLength >= options.arrayLimit) {
+      if (options.throwOnLimitExceeded && currentArrayLength >= options.arrayLimit && currentArrayLength > 0) {
         throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
       }
       return val;
     };
-    var isoSentinel = "utf8=%26%2310003%3B";
-    var charsetSentinel = "utf8=%E2%9C%93";
-    var parseValues = function parseQueryStringValues(str, options) {
-      var obj = { __proto__: null };
-      var cleanStr2 = options.ignoreQueryPrefix ? str.replace(/^\?/, "") : str;
-      cleanStr2 = cleanStr2.replace(/%5B/gi, "[").replace(/%5D/gi, "]");
-      var limit = options.parameterLimit === Infinity ? void 0 : options.parameterLimit;
-      var parts = cleanStr2.split(
-        options.delimiter,
-        options.throwOnLimitExceeded && typeof limit !== "undefined" ? limit + 1 : limit
-      );
-      if (options.throwOnLimitExceeded && typeof limit !== "undefined" && parts.length > limit) {
-        throw new RangeError("Parameter limit exceeded. Only " + limit + " parameter" + (limit === 1 ? "" : "s") + " allowed.");
-      }
-      var skipIndex = -1;
-      var i;
-      var charset = options.charset;
-      if (options.charsetSentinel) {
-        for (i = 0; i < parts.length; ++i) {
-          if (parts[i].indexOf("utf8=") === 0) {
-            if (parts[i] === charsetSentinel) {
-              charset = "utf-8";
-            } else if (parts[i] === isoSentinel) {
-              charset = "iso-8859-1";
-            }
-            skipIndex = i;
-            i = parts.length;
+    var combineDuplicate = function combineDuplicate2(existing, val, own, options) {
+      var values = isArray(val) ? val : [val];
+      if (own && isArray(existing) && !utils.isOverflow(val) && existing.length + values.length <= options.arrayLimit) {
+        var offset = existing.length;
+        for (var i = 0; i < values.length; ++i) {
+          if (has.call(values, i)) {
+            existing[offset + i] = values[i];
           }
         }
+        existing.length = offset + values.length;
+        return existing;
       }
-      for (i = 0; i < parts.length; ++i) {
-        if (i === skipIndex) {
-          continue;
-        }
-        var part = parts[i];
-        var bracketEqualsPos = part.indexOf("]=");
-        var pos = bracketEqualsPos === -1 ? part.indexOf("=") : bracketEqualsPos + 1;
-        var isEmptyBracketKey = pos > 1 && part.slice(pos - 2, pos) === "[]";
-        var key;
-        var val;
-        if (pos === -1) {
-          key = options.decoder(part, defaults.decoder, charset, "key");
-          val = options.strictNullHandling ? null : "";
-        } else {
-          key = options.decoder(part.slice(0, pos), defaults.decoder, charset, "key");
-          if (key !== null) {
-            val = utils.maybeMap(
-              parseArrayValue(
-                part.slice(pos + 1),
-                options,
-                isArray(obj[key]) ? obj[key].length : 0
-              ),
-              function(encodedVal) {
-                return options.decoder(encodedVal, defaults.decoder, charset, "value");
-              }
-            );
-          }
-        }
-        if (val && options.interpretNumericEntities && charset === "iso-8859-1") {
-          val = interpretNumericEntities(String(val));
-        }
-        if (isEmptyBracketKey) {
-          val = isArray(val) ? [val] : val;
-        }
-        if (options.comma && isArray(val) && val.length > options.arrayLimit) {
-          val = utils.combine([], val, options.arrayLimit, options.plainObjects, options.throwOnLimitExceeded);
-        }
-        if (key !== null) {
-          var existing = has.call(obj, key);
-          if (existing && (options.duplicates === "combine" || isEmptyBracketKey)) {
-            obj[key] = utils.combine(
-              obj[key],
-              val,
-              options.arrayLimit,
-              options.plainObjects,
-              options.throwOnLimitExceeded
-            );
-          } else if (!existing || options.duplicates === "last") {
-            obj[key] = val;
-          }
-        }
-      }
-      return obj;
+      return utils.combine(existing, val, options.arrayLimit, options.plainObjects, options.throwOnLimitExceeded);
     };
-    var parseObject = function(chain, val, options, valuesParsed) {
-      var currentArrayLength = 0;
-      if (chain.length > 0 && chain[chain.length - 1] === "[]") {
-        var parentKey = chain.slice(0, -1).join("");
-        currentArrayLength = Array.isArray(val) && val[parentKey] ? val[parentKey].length : 0;
-      }
-      var leaf = valuesParsed ? val : parseArrayValue(val, options, currentArrayLength);
-      for (var i = chain.length - 1; i >= 0; --i) {
-        var obj;
-        var root = chain[i];
-        if (root === "[]" && options.parseArrays) {
-          if (utils.isOverflow(leaf)) {
-            obj = leaf;
-          } else {
-            obj = options.allowEmptyArrays && (leaf === "" || options.strictNullHandling && leaf === null) ? [] : utils.combine(
-              [],
-              leaf,
-              options.arrayLimit,
-              options.plainObjects,
-              options.throwOnLimitExceeded
-            );
-          }
-        } else {
-          obj = options.plainObjects ? { __proto__: null } : {};
-          var cleanRoot = root.charAt(0) === "[" && root.charAt(root.length - 1) === "]" ? root.slice(1, -1) : root;
-          var decodedRoot = options.decodeDotInKeys ? cleanRoot.replace(/%2E/g, ".") : cleanRoot;
-          var index = parseInt(decodedRoot, 10);
-          var isValidArrayIndex = !isNaN(index) && root !== decodedRoot && String(index) === decodedRoot && index >= 0 && options.parseArrays;
-          if (!options.parseArrays && decodedRoot === "") {
-            obj = { 0: leaf };
-          } else if (isValidArrayIndex && index < options.arrayLimit) {
-            obj = [];
-            obj[index] = leaf;
-          } else if (isValidArrayIndex && options.throwOnLimitExceeded) {
-            throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
-          } else if (isValidArrayIndex) {
-            obj[index] = leaf;
-            utils.markOverflow(obj, index);
-          } else if (decodedRoot !== "__proto__") {
-            obj[decodedRoot] = leaf;
-          }
-        }
-        leaf = obj;
-      }
-      return leaf;
-    };
+    var isoSentinel = "utf8=%26%2310003%3b";
+    var charsetSentinel = "utf8=%e2%9c%93";
     var topLevelDotsToBrackets = function topLevelDotsToBrackets2(key) {
       var result = "";
       var depth = 0;
@@ -17935,10 +18020,158 @@ var require_parse = __commonJS({
       }
       return result;
     };
+    var parseValues = function parseQueryStringValues(str, options) {
+      var obj = { __proto__: null };
+      var combined = { __proto__: null };
+      var cleanStr2 = options.ignoreQueryPrefix ? str.replace(/^\?/, "") : str;
+      var rawStr = cleanStr2;
+      cleanStr2 = cleanStr2.replace(/%5B/gi, "[").replace(/%5D/gi, "]");
+      var limit = options.parameterLimit === Infinity ? void 0 : options.parameterLimit;
+      var splitLimit = options.throwOnLimitExceeded && typeof limit !== "undefined" ? limit + 1 : limit;
+      var parts = cleanStr2.split(options.delimiter, splitLimit);
+      var rawParts;
+      var hasLiteralBracketEquals = function(index) {
+        if (!rawParts) {
+          rawParts = rawStr.split(options.delimiter, splitLimit);
+        }
+        return rawParts.length !== parts.length || rawParts[index].indexOf("]=") !== -1;
+      };
+      if (options.throwOnLimitExceeded && typeof limit !== "undefined" && parts.length > limit) {
+        throw new RangeError("Parameter limit exceeded. Only " + limit + " parameter" + (limit === 1 ? "" : "s") + " allowed.");
+      }
+      var skipIndex = -1;
+      var i;
+      var charset = options.charset;
+      if (options.charsetSentinel) {
+        for (i = 0; i < parts.length; ++i) {
+          if (parts[i].indexOf("utf8=") === 0) {
+            var sentinel = parts[i].toLowerCase();
+            if (sentinel === charsetSentinel) {
+              charset = "utf-8";
+            } else if (sentinel === isoSentinel) {
+              charset = "iso-8859-1";
+            }
+            skipIndex = i;
+            i = parts.length;
+          }
+        }
+      }
+      for (i = 0; i < parts.length; ++i) {
+        if (i === skipIndex) {
+          continue;
+        }
+        var part = parts[i];
+        var equalsPos = part.indexOf("=");
+        var bracketEqualsPos = part.indexOf("]=");
+        var pos = bracketEqualsPos === -1 || bracketEqualsPos + 1 === equalsPos || part.lastIndexOf("[", equalsPos) === -1 && !hasLiteralBracketEquals(i) ? equalsPos : bracketEqualsPos + 1;
+        var keyEnd = pos === -1 ? part.length : pos;
+        var isEmptyBracketKey = keyEnd > 1 && part.slice(keyEnd - 2, keyEnd) === "[]";
+        var key;
+        var val;
+        if (pos === -1) {
+          key = options.decoder(part, defaults.decoder, charset, "key");
+          if (key === null) {
+            continue;
+          }
+          val = options.strictNullHandling ? null : "";
+        } else {
+          key = options.decoder(part.slice(0, pos), defaults.decoder, charset, "key");
+          if (key === null) {
+            continue;
+          }
+        }
+        if (typeof key === "string" && options.decodeDotInKeys) {
+          key = key.replace(/%2e/g, "%2E");
+        }
+        if (pos !== -1) {
+          val = utils.maybeMap(
+            parseArrayValue(
+              part.slice(pos + 1),
+              options,
+              isArray(obj[key]) && (options.duplicates === "combine" || isEmptyBracketKey) ? obj[key].length : 0
+            ),
+            function(encodedVal) {
+              return options.decoder(encodedVal, defaults.decoder, charset, "value");
+            }
+          );
+        }
+        if (val && options.interpretNumericEntities && charset === "iso-8859-1") {
+          val = utils.maybeMap(val, function(value) {
+            return value ? interpretNumericEntities(String(value)) : value;
+          });
+        }
+        if (isEmptyBracketKey) {
+          val = isArray(val) ? [val] : val;
+        }
+        if (options.comma && isArray(val) && val.length > options.arrayLimit) {
+          val = utils.combine([], val, options.arrayLimit, options.plainObjects, options.throwOnLimitExceeded);
+        }
+        var existing = has.call(obj, key);
+        if (existing && (options.duplicates === "combine" || isEmptyBracketKey)) {
+          obj[key] = combineDuplicate(obj[key], val, obj[key] === combined[key], options);
+          combined[key] = obj[key];
+        } else if (!existing || options.duplicates === "last") {
+          obj[key] = val;
+        }
+      }
+      return obj;
+    };
+    var stripWrappingBrackets = function stripWrappingBrackets2(key) {
+      return key.charAt(0) === "[" && key.charAt(key.length - 1) === "]" ? key.slice(1, -1) : key;
+    };
+    var parseObject = function(chain, val, options, valuesParsed) {
+      var currentArrayLength = 0;
+      if (chain.length > 0 && chain[chain.length - 1] === "[]") {
+        var parentKey = chain.slice(0, -1).join("");
+        currentArrayLength = Array.isArray(val) && val[parentKey] ? val[parentKey].length : 0;
+      }
+      var leaf = valuesParsed ? val : parseArrayValue(val, options, currentArrayLength);
+      if (leaf !== val && isArray(leaf) && leaf.length > options.arrayLimit) {
+        leaf = utils.combine([], leaf, options.arrayLimit, options.plainObjects, options.throwOnLimitExceeded);
+      }
+      for (var i = chain.length - 1; i >= 0; --i) {
+        var obj;
+        var root = chain[i];
+        if (root === "[]" && options.parseArrays) {
+          if (utils.isOverflow(leaf)) {
+            obj = leaf;
+          } else {
+            obj = options.allowEmptyArrays && (leaf === "" || options.strictNullHandling && leaf === null) ? [] : utils.isPrimitive(leaf) && options.arrayLimit >= 1 ? [leaf] : utils.combine(
+              [],
+              leaf,
+              options.arrayLimit,
+              options.plainObjects,
+              options.throwOnLimitExceeded
+            );
+          }
+        } else {
+          obj = options.plainObjects ? { __proto__: null } : {};
+          var cleanRoot = stripWrappingBrackets(root);
+          var decodedRoot = options.decodeDotInKeys ? cleanRoot.replace(/%2E/gi, ".") : cleanRoot;
+          var index = parseInt(decodedRoot, 10);
+          var isValidArrayIndex = !isNaN(index) && root !== decodedRoot && String(index) === decodedRoot && index >= 0 && options.parseArrays;
+          if (!options.parseArrays && decodedRoot === "") {
+            obj[0] = leaf;
+          } else if (isValidArrayIndex && index < options.arrayLimit) {
+            obj = [];
+            obj[index] = leaf;
+          } else if (isValidArrayIndex && options.throwOnLimitExceeded) {
+            throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
+          } else if (isValidArrayIndex) {
+            obj[index] = leaf;
+            utils.markOverflow(obj, index);
+          } else if (decodedRoot !== "__proto__") {
+            obj[decodedRoot] = leaf;
+          }
+        }
+        leaf = obj;
+      }
+      return leaf;
+    };
     var splitKeyIntoSegments = function splitKeyIntoSegments2(originalKey, options) {
       var key = options.allowDots ? topLevelDotsToBrackets(originalKey) : originalKey;
       if (options.depth <= 0) {
-        if (!options.plainObjects && has.call(Object.prototype, key)) {
+        if (!options.plainObjects && has.call(Object.prototype, stripWrappingBrackets(key))) {
           if (!options.allowPrototypes) {
             return;
           }
@@ -17995,6 +18228,9 @@ var require_parse = __commonJS({
         segments[segments.length] = "[" + key.slice(open) + "]";
       }
       return segments;
+    };
+    var isFlatKey = function isFlatKey2(key, options) {
+      return key !== "" && key !== "__proto__" && key.indexOf("[") === -1 && (!options.allowDots || key.indexOf(".") === -1) && (!options.decodeDotInKeys || key.indexOf("%") === -1) && (options.plainObjects || options.allowPrototypes || !has.call(Object.prototype, key));
     };
     var parseKeys = function parseQueryStringKeys(givenKey, val, options, valuesParsed) {
       if (!givenKey) {
@@ -18062,13 +18298,18 @@ var require_parse = __commonJS({
       if (str === "" || str === null || typeof str === "undefined") {
         return options.plainObjects ? { __proto__: null } : {};
       }
-      var tempObj = typeof str === "string" ? parseValues(str, options) : copyInput(str);
+      var isString = typeof str === "string";
+      var tempObj = isString ? parseValues(str, options) : copyInput(str, options);
       var obj = options.plainObjects ? { __proto__: null } : {};
+      var merging = isString ? null : getSideChannel();
       var keys = Object.keys(tempObj);
       for (var i = 0; i < keys.length; ++i) {
         var key = keys[i];
-        var newObj = parseKeys(key, tempObj[key], options, typeof str === "string");
-        obj = utils.merge(obj, newObj, options);
+        if (isString && isFlatKey(key, options)) {
+          obj[key] = has.call(obj, key) ? utils.merge(obj[key], tempObj[key], options) : tempObj[key];
+        } else {
+          obj = utils.merge(obj, parseKeys(key, tempObj[key], options, isString), options, merging);
+        }
       }
       if (options.allowSparse === true) {
         return obj;
@@ -40823,7 +41064,7 @@ async function verifyActiveSessionInFirebase(tokenHash, userId, deviceId) {
   ]);
   if (deviceSnap && deviceSnap.exists) {
     const dev = deviceSnap.data();
-    if (dev.verificationStatus && dev.verificationStatus !== "TRUSTED") {
+    if (dev.verificationStatus === "REVOKED" || dev.verificationStatus === "SUSPICIOUS") {
       return {
         checked: true,
         valid: false,
@@ -45503,8 +45744,44 @@ var quarantinedCustomerDocs = /* @__PURE__ */ new WeakMap();
 var quarantinedDocIdsByAnchor = /* @__PURE__ */ new WeakMap();
 var lastMultiBatchFailures = /* @__PURE__ */ new WeakMap();
 var hydratedAnchors = /* @__PURE__ */ new WeakSet();
+var LAZY_GROUP_COLLECTIONS = {
+  report_blobs: ["reportArchiveBlobs", "reportArchiveBlobChunks"],
+  backup_bundles: ["phase08_backup_bundles", "phase08_backup_bundle_chunks"],
+  qa_registry: [
+    "qaTestCases",
+    "qaExecutions",
+    "qaBugs",
+    "qaReconciliations",
+    "qaBackupDrills",
+    "qaUatSessions",
+    "qaReleases",
+    "qaRegistry",
+    "qaRegistryShards"
+  ]
+};
+var ALL_DEFERRED_COLLECTIONS = new Set(
+  Object.values(LAZY_GROUP_COLLECTIONS).flat()
+);
+var deferredCollectionsSkipped = /* @__PURE__ */ new WeakMap();
+var hydratedLazyGroups = /* @__PURE__ */ new WeakMap();
+var lazyHydrationInFlight = /* @__PURE__ */ new WeakMap();
 var activeOperationLocks = /* @__PURE__ */ new Map();
 var activeLocalJournals = /* @__PURE__ */ new Set();
+async function mapWithConcurrency(items, concurrency, worker) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const cur = nextIdx++;
+        results[cur] = await worker(items[cur], cur);
+      }
+    })
+  );
+  return results;
+}
 async function withOperationLock(lockKey, fn) {
   const cleanLock = sanitizeKey(lockKey || "global");
   const prev = activeOperationLocks.get(cleanLock) ?? Promise.resolve();
@@ -47345,6 +47622,7 @@ async function commitDomainToFirestore(domain, stores, opts) {
     "phase08_backup_bundles",
     "phase08_backup_bundle_chunks"
   ]);
+  const skippedDeferredCols = deferredCollectionsSkipped.get(stores);
   const changedOps = [];
   const nextHashes = /* @__PURE__ */ new Map();
   const currentIdsByCol = /* @__PURE__ */ new Map();
@@ -47354,6 +47632,9 @@ async function commitDomainToFirestore(domain, stores, opts) {
       continue;
     }
     if (!isHydrated && UNHYDRATED_SKIP_COLS.has(op.collection)) {
+      continue;
+    }
+    if (skippedDeferredCols?.has(op.collection)) {
       continue;
     }
     const cleanId = sanitizeKey(op.id);
@@ -47489,20 +47770,30 @@ async function commitDomainToFirestore(domain, stores, opts) {
   }
   return changedOps.length;
 }
-async function readCollectionDocs(firestore, collection) {
-  const snap = await firestore.collection(collection).get();
+async function readCollectionDocs(firestore, collection, maxDocs) {
+  const colRef = firestore.collection(collection);
+  const queryRef = typeof maxDocs === "number" && Number.isFinite(maxDocs) && maxDocs > 0 && typeof colRef.limit === "function" ? colRef.limit(Math.floor(maxDocs)) : colRef;
+  const snap = await queryRef.get();
   const list = [];
   snap.forEach((d) => {
     list.push({ id: d.id, data: d.data() || {} });
   });
   return list;
 }
-async function hydrateAllStoresFromFirestore(stores) {
+var EAGER_HYDRATION_CONCURRENCY = 10;
+var LAZY_HYDRATION_CONCURRENCY = 4;
+var DEFAULT_LAZY_MAX_DOCS_PER_COLLECTION = 500;
+async function hydrateAllStoresFromFirestore(stores, opts) {
   if (isTestRuntimeWithoutEmulator()) return false;
   await preloadFirebaseAdminModules();
   if (!isFirebaseAdminActive()) return false;
   const firestore = getFirebaseAdminFirestore();
   if (!firestore) return false;
+  const includeDeferredArchives = opts?.includeDeferredArchives !== false;
+  const concurrency = Math.max(
+    1,
+    Math.min(24, Number(opts?.concurrency ?? EAGER_HYDRATION_CONCURRENCY))
+  );
   let batchRecoveryReport = {
     detectedCount: 0,
     recoveredCount: 0,
@@ -47544,195 +47835,107 @@ async function hydrateAllStoresFromFirestore(stores) {
       return [];
     }
   };
-  const [
-    departments,
-    managerAssignments,
-    staffRequests,
-    staffPerms,
-    serviceApprovalLogs,
-    masterSettingsDocs,
-    serviceRates,
-    branches,
-    counters,
-    settingsProposals,
-    dailyCashClosings,
-    uploadedDocs,
-    sequencesDocs,
-    erpCustomers,
-    legacyCustomers,
-    custTombstones,
-    serviceCats,
-    serviceSubcats,
-    servicesDocs,
-    deletedServicesDocs,
-    applicationsDocs,
-    deliveriesDocs,
-    paymentsDocs,
-    refundsDocs,
-    expensesDocs,
-    incomeDocs,
-    feedbacksDocs,
-    notificationsDocs,
-    appointmentsDocs,
-    appSettingsDocs,
-    rewardSettingsDocs,
-    rewardCardsDocs,
-    rewardRefDocs,
-    rewardLedgerDocs,
-    rewardAuditDocs,
-    cscCatsDocs,
-    cscSvcsDocs,
-    cscRateHistDocs,
-    pvcSlabsDocs,
-    pvcRateHistDocs,
-    wholesaleDocs,
-    pvcOrdersDocs,
-    cscOrdersDocs,
-    cscGrievancesDocs,
-    cscDocsDocs,
-    annapurnaDocs,
-    finAcctsDocs,
-    finConfigDocs,
-    finConfigChunkDocs,
-    finVouchersDocs,
-    finPeriodsDocs,
-    pnbCspDocs,
-    finSuppliersDocs,
-    finBillsDocs,
-    finBankDocs,
-    finAssetsLoansDocs,
-    finVaultDocs,
-    finTasksDocs,
-    finFraudDocs,
-    employeesDocs,
-    attendanceDocs,
-    payrollDocs,
-    productsDocs,
-    repTemplatesDocs,
-    repArchivesDocs,
-    repBlobsDocs,
-    repBlobChunksDocs,
-    repSchedDocs,
-    repRunsDocs,
-    repAuditDocs,
-    auditLogsDocs,
-    regDevicesDocs,
-    deletedRecordsDocs,
-    secAlertsDocs,
-    secIncidentsDocs,
-    sysBackupsDocs,
-    sysRestoreDocs,
-    p8BundlesDocs,
-    p8BundleChunksDocs,
-    sysSecurityDocs,
-    sysSecurityConfigDocs,
-    sysSecurityChunkDocs,
-    qaCasesDocs,
-    qaExecDocs,
-    qaBugsDocs,
-    qaReconDocs,
-    qaDrillDocs,
-    qaUatDocs,
-    qaRelDocs,
-    qaRegDocs,
-    qaRegShardDocs,
-    securityLogsDocs,
-    authAuditLogsDocs
-  ] = await Promise.all([
-    loadCol("departments"),
-    loadCol("managerServiceAssignments"),
-    loadCol("staffServiceRequests"),
-    loadCol("staffServicePermissions"),
-    loadCol("serviceApprovalLogs"),
-    loadCol("masterSettings"),
-    loadCol("serviceRates"),
-    loadCol("branches"),
-    loadCol("counters"),
-    loadCol("settingsProposals"),
-    loadCol("dailyCashClosings"),
-    loadCol("uploadedDocuments"),
-    loadCol("sequences"),
-    loadCol("erp_customers"),
-    loadCol("customers"),
-    loadCol("erp_customer_tombstones"),
-    loadCol("serviceCategories"),
-    loadCol("serviceSubcategories"),
-    loadCol("services"),
-    loadCol("deleted_services"),
-    loadCol("applications"),
-    loadCol("deliveryRecords"),
-    loadCol("payments"),
-    loadCol("refunds"),
-    loadCol("expenses"),
-    loadCol("income"),
-    loadCol("feedbacks"),
-    loadCol("notifications"),
-    loadCol("appointments"),
-    loadCol("settings"),
-    loadCol("rewardSettings"),
-    loadCol("rewardScratchCards"),
-    loadCol("rewardReferralEarnings"),
-    loadCol("rewardLedger"),
-    loadCol("rewardAuditLogs"),
-    loadCol("cscCustomCategories"),
-    loadCol("cscServiceOverrides"),
-    loadCol("cscRateHistory"),
-    loadCol("pvcSlabs"),
-    loadCol("pvcRateHistory"),
-    loadCol("wholesaleShops"),
-    loadCol("pvcOrders"),
-    loadCol("cscOrders"),
-    loadCol("cscGrievances"),
-    loadCol("cscDocuments"),
-    loadCol("annapurnaCases"),
-    loadCol("financeAccounts"),
-    loadCol("financeConfig"),
-    loadCol("financeConfigChunks"),
-    loadCol("financeVouchers"),
-    loadCol("financePeriods"),
-    loadCol("pnbCspLedger"),
-    loadCol("financeSuppliers"),
-    loadCol("financeSupplierBills"),
-    loadCol("financeBankStatements"),
-    loadCol("financeAssetsLoans"),
-    loadCol("financeVaultDocs"),
-    loadCol("financeTasks"),
-    loadCol("financeFraudAlerts"),
-    loadCol("employees"),
-    loadCol("attendance"),
-    loadCol("payrollRuns"),
-    loadCol("products"),
-    loadCol("reportTemplates"),
-    loadCol("reportArchives"),
-    loadCol("reportArchiveBlobs"),
-    loadCol("reportArchiveBlobChunks"),
-    loadCol("reportSchedules"),
-    loadCol("reportScheduleRuns"),
-    loadCol("reportAuditLogs"),
-    loadCol("auditLogs"),
-    loadCol("registeredDevices"),
-    loadCol("deletedRecords"),
-    loadCol("securityAlerts"),
-    loadCol("securityIncidents"),
-    loadCol("systemBackups"),
-    loadCol("systemRestoreHistory"),
-    loadCol("phase08_backup_bundles"),
-    loadCol("phase08_backup_bundle_chunks"),
-    loadCol("systemSecurity"),
-    loadCol("systemSecurityConfig"),
-    loadCol("systemSecurityChunks"),
-    loadCol("qaTestCases"),
-    loadCol("qaExecutions"),
-    loadCol("qaBugs"),
-    loadCol("qaReconciliations"),
-    loadCol("qaBackupDrills"),
-    loadCol("qaUatSessions"),
-    loadCol("qaReleases"),
-    loadCol("qaRegistry"),
-    loadCol("qaRegistryShards"),
-    loadCol("securityLogs"),
-    loadCol("auth_audit_logs")
-  ]);
+  const allCollectionNames = [
+    "departments",
+    "managerServiceAssignments",
+    "staffServiceRequests",
+    "staffServicePermissions",
+    "serviceApprovalLogs",
+    "masterSettings",
+    "serviceRates",
+    "branches",
+    "counters",
+    "settingsProposals",
+    "dailyCashClosings",
+    "uploadedDocuments",
+    "sequences",
+    "erp_customers",
+    "customers",
+    "erp_customer_tombstones",
+    "serviceCategories",
+    "serviceSubcategories",
+    "services",
+    "deleted_services",
+    "applications",
+    "deliveryRecords",
+    "payments",
+    "refunds",
+    "expenses",
+    "income",
+    "feedbacks",
+    "notifications",
+    "appointments",
+    "settings",
+    "rewardSettings",
+    "rewardScratchCards",
+    "rewardReferralEarnings",
+    "rewardLedger",
+    "rewardAuditLogs",
+    "cscCustomCategories",
+    "cscServiceOverrides",
+    "cscRateHistory",
+    "pvcSlabs",
+    "pvcRateHistory",
+    "wholesaleShops",
+    "pvcOrders",
+    "cscOrders",
+    "cscGrievances",
+    "cscDocuments",
+    "annapurnaCases",
+    "financeAccounts",
+    "financeConfig",
+    "financeConfigChunks",
+    "financeVouchers",
+    "financePeriods",
+    "pnbCspLedger",
+    "financeSuppliers",
+    "financeSupplierBills",
+    "financeBankStatements",
+    "financeAssetsLoans",
+    "financeVaultDocs",
+    "financeTasks",
+    "financeFraudAlerts",
+    "employees",
+    "attendance",
+    "payrollRuns",
+    "products",
+    "reportTemplates",
+    "reportArchives",
+    "reportArchiveBlobs",
+    "reportArchiveBlobChunks",
+    "reportSchedules",
+    "reportScheduleRuns",
+    "reportAuditLogs",
+    "auditLogs",
+    "registeredDevices",
+    "deletedRecords",
+    "securityAlerts",
+    "securityIncidents",
+    "systemBackups",
+    "systemRestoreHistory",
+    "phase08_backup_bundles",
+    "phase08_backup_bundle_chunks",
+    "systemSecurity",
+    "systemSecurityConfig",
+    "systemSecurityChunks",
+    "qaTestCases",
+    "qaExecutions",
+    "qaBugs",
+    "qaReconciliations",
+    "qaBackupDrills",
+    "qaUatSessions",
+    "qaReleases",
+    "qaRegistry",
+    "qaRegistryShards",
+    "securityLogs",
+    "auth_audit_logs"
+  ];
+  const activeCollections = includeDeferredArchives ? [...allCollectionNames] : allCollectionNames.filter((col) => !ALL_DEFERRED_COLLECTIONS.has(col));
+  const loadedByCol = /* @__PURE__ */ new Map();
+  await mapWithConcurrency(activeCollections, concurrency, async (col) => {
+    const docs = await loadCol(col);
+    loadedByCol.set(col, docs);
+  });
   if (failedCols.length > 0) {
     throw new FirestorePersistenceError(
       `Firestore cold-start hydration aborted due to read failures on ${failedCols.length} collection(s) (${failedCols.slice(0, 5).map((f) => f.col).join(", ")}): ${failedCols[0].message}`,
@@ -47740,11 +47943,115 @@ async function hydrateAllStoresFromFirestore(stores) {
       "FIRESTORE_HYDRATION_FAILED"
     );
   }
+  const getCol = (col) => loadedByCol.get(col) ?? [];
+  const departments = getCol("departments");
+  const managerAssignments = getCol("managerServiceAssignments");
+  const staffRequests = getCol("staffServiceRequests");
+  const staffPerms = getCol("staffServicePermissions");
+  const serviceApprovalLogs = getCol("serviceApprovalLogs");
+  const masterSettingsDocs = getCol("masterSettings");
+  const serviceRates = getCol("serviceRates");
+  const branches = getCol("branches");
+  const counters = getCol("counters");
+  const settingsProposals = getCol("settingsProposals");
+  const dailyCashClosings = getCol("dailyCashClosings");
+  const uploadedDocs = getCol("uploadedDocuments");
+  const sequencesDocs = getCol("sequences");
+  const erpCustomers = getCol("erp_customers");
+  const legacyCustomers = getCol("customers");
+  const custTombstones = getCol("erp_customer_tombstones");
+  const serviceCats = getCol("serviceCategories");
+  const serviceSubcats = getCol("serviceSubcategories");
+  const servicesDocs = getCol("services");
+  const deletedServicesDocs = getCol("deleted_services");
+  const applicationsDocs = getCol("applications");
+  const deliveriesDocs = getCol("deliveryRecords");
+  const paymentsDocs = getCol("payments");
+  const refundsDocs = getCol("refunds");
+  const expensesDocs = getCol("expenses");
+  const incomeDocs = getCol("income");
+  const feedbacksDocs = getCol("feedbacks");
+  const notificationsDocs = getCol("notifications");
+  const appointmentsDocs = getCol("appointments");
+  const appSettingsDocs = getCol("settings");
+  const rewardSettingsDocs = getCol("rewardSettings");
+  const rewardCardsDocs = getCol("rewardScratchCards");
+  const rewardRefDocs = getCol("rewardReferralEarnings");
+  const rewardLedgerDocs = getCol("rewardLedger");
+  const rewardAuditDocs = getCol("rewardAuditLogs");
+  const cscCatsDocs = getCol("cscCustomCategories");
+  const cscSvcsDocs = getCol("cscServiceOverrides");
+  const cscRateHistDocs = getCol("cscRateHistory");
+  const pvcSlabsDocs = getCol("pvcSlabs");
+  const pvcRateHistDocs = getCol("pvcRateHistory");
+  const wholesaleDocs = getCol("wholesaleShops");
+  const pvcOrdersDocs = getCol("pvcOrders");
+  const cscOrdersDocs = getCol("cscOrders");
+  const cscGrievancesDocs = getCol("cscGrievances");
+  const cscDocsDocs = getCol("cscDocuments");
+  const annapurnaDocs = getCol("annapurnaCases");
+  const finAcctsDocs = getCol("financeAccounts");
+  const finConfigDocs = getCol("financeConfig");
+  const finConfigChunkDocs = getCol("financeConfigChunks");
+  const finVouchersDocs = getCol("financeVouchers");
+  const finPeriodsDocs = getCol("financePeriods");
+  const pnbCspDocs = getCol("pnbCspLedger");
+  const finSuppliersDocs = getCol("financeSuppliers");
+  const finBillsDocs = getCol("financeSupplierBills");
+  const finBankDocs = getCol("financeBankStatements");
+  const finAssetsLoansDocs = getCol("financeAssetsLoans");
+  const finVaultDocs = getCol("financeVaultDocs");
+  const finTasksDocs = getCol("financeTasks");
+  const finFraudDocs = getCol("financeFraudAlerts");
+  const employeesDocs = getCol("employees");
+  const attendanceDocs = getCol("attendance");
+  const payrollDocs = getCol("payrollRuns");
+  const productsDocs = getCol("products");
+  const repTemplatesDocs = getCol("reportTemplates");
+  const repArchivesDocs = getCol("reportArchives");
+  const repBlobsDocs = getCol("reportArchiveBlobs");
+  const repBlobChunksDocs = getCol("reportArchiveBlobChunks");
+  const repSchedDocs = getCol("reportSchedules");
+  const repRunsDocs = getCol("reportScheduleRuns");
+  const repAuditDocs = getCol("reportAuditLogs");
+  const auditLogsDocs = getCol("auditLogs");
+  const regDevicesDocs = getCol("registeredDevices");
+  const deletedRecordsDocs = getCol("deletedRecords");
+  const secAlertsDocs = getCol("securityAlerts");
+  const secIncidentsDocs = getCol("securityIncidents");
+  const sysBackupsDocs = getCol("systemBackups");
+  const sysRestoreDocs = getCol("systemRestoreHistory");
+  const p8BundlesDocs = getCol("phase08_backup_bundles");
+  const p8BundleChunksDocs = getCol("phase08_backup_bundle_chunks");
+  const sysSecurityDocs = getCol("systemSecurity");
+  const sysSecurityConfigDocs = getCol("systemSecurityConfig");
+  const sysSecurityChunkDocs = getCol("systemSecurityChunks");
+  const qaCasesDocs = getCol("qaTestCases");
+  const qaExecDocs = getCol("qaExecutions");
+  const qaBugsDocs = getCol("qaBugs");
+  const qaReconDocs = getCol("qaReconciliations");
+  const qaDrillDocs = getCol("qaBackupDrills");
+  const qaUatDocs = getCol("qaUatSessions");
+  const qaRelDocs = getCol("qaReleases");
+  const qaRegDocs = getCol("qaRegistry");
+  const qaRegShardDocs = getCol("qaRegistryShards");
+  const securityLogsDocs = getCol("securityLogs");
+  const authAuditLogsDocs = getCol("auth_audit_logs");
   for (const [k, h] of stagedHashes.entries()) {
     hashMap.set(k, h);
   }
   for (const [col, ids] of stagedColIds.entries()) {
     colIdMap.set(col, ids);
+  }
+  if (includeDeferredArchives) {
+    deferredCollectionsSkipped.delete(stores);
+    hydratedLazyGroups.set(
+      stores,
+      /* @__PURE__ */ new Set(["report_blobs", "backup_bundles", "qa_registry"])
+    );
+  } else {
+    deferredCollectionsSkipped.set(stores, new Set(ALL_DEFERRED_COLLECTIONS));
+    hydratedLazyGroups.set(stores, /* @__PURE__ */ new Set());
   }
   const cscCustIds = getCscCustomerIdSet(stores);
   cscCustIds.clear();
@@ -48171,19 +48478,21 @@ async function hydrateAllStoresFromFirestore(stores) {
   if (!stores.phase03Store.lastSuccessfulBackupAt && latestP8Success?.completedAt) {
     stores.phase03Store.lastSuccessfulBackupAt = latestP8Success.completedAt;
   }
-  const legacyQaReg = qaRegDocs.find((d) => d.id === "qaRegistryState")?.data;
-  const qaRegManifest = qaRegShardDocs.find((d) => d.id === "qaRegistryState")?.data;
-  const qaReg = reconstructShardedBundle(legacyQaReg, qaRegManifest, qaRegShardDocs);
-  stores.qaStore.hydrateSnapshot({
-    ...qaReg,
-    ...qaCasesDocs.length > 0 ? { testCases: qaCasesDocs.map((d) => d.data) } : {},
-    ...qaExecDocs.length > 0 ? { executions: qaExecDocs.map((d) => d.data) } : {},
-    ...qaBugsDocs.length > 0 ? { bugs: qaBugsDocs.map((d) => d.data) } : {},
-    ...qaReconDocs.length > 0 ? { financialReconciliations: qaReconDocs.map((d) => d.data) } : {},
-    ...qaDrillDocs.length > 0 ? { backupDrills: qaDrillDocs.map((d) => d.data) } : {},
-    ...qaUatDocs.length > 0 ? { uatSessions: qaUatDocs.map((d) => d.data) } : {},
-    ...qaRelDocs.length > 0 ? { releaseHistory: qaRelDocs.map((d) => d.data) } : {}
-  });
+  if (includeDeferredArchives) {
+    const legacyQaReg = qaRegDocs.find((d) => d.id === "qaRegistryState")?.data;
+    const qaRegManifest = qaRegShardDocs.find((d) => d.id === "qaRegistryState")?.data;
+    const qaReg = reconstructShardedBundle(legacyQaReg, qaRegManifest, qaRegShardDocs);
+    stores.qaStore.hydrateSnapshot({
+      ...qaReg,
+      ...qaCasesDocs.length > 0 ? { testCases: qaCasesDocs.map((d) => d.data) } : {},
+      ...qaExecDocs.length > 0 ? { executions: qaExecDocs.map((d) => d.data) } : {},
+      ...qaBugsDocs.length > 0 ? { bugs: qaBugsDocs.map((d) => d.data) } : {},
+      ...qaReconDocs.length > 0 ? { financialReconciliations: qaReconDocs.map((d) => d.data) } : {},
+      ...qaDrillDocs.length > 0 ? { backupDrills: qaDrillDocs.map((d) => d.data) } : {},
+      ...qaUatDocs.length > 0 ? { uatSessions: qaUatDocs.map((d) => d.data) } : {},
+      ...qaRelDocs.length > 0 ? { releaseHistory: qaRelDocs.map((d) => d.data) } : {}
+    });
+  }
   if (quarantineList.length > 0) {
     const alertTitle = `Quarantined ${quarantineList.length} Unclassifiable Legacy Customer Document(s)`;
     const alreadyOpen = stores.phase08Store.securityAlerts.some(
@@ -48223,6 +48532,158 @@ async function hydrateAllStoresFromFirestore(stores) {
     });
   }
   return hydratedAny;
+}
+async function hydrateLazyGroupFromFirestore(stores, group, opts) {
+  if (isTestRuntimeWithoutEmulator()) return false;
+  await preloadFirebaseAdminModules();
+  if (!isFirebaseAdminActive()) return false;
+  const firestore = getFirebaseAdminFirestore();
+  if (!firestore) return false;
+  const doneSet = hydratedLazyGroups.get(stores) ?? /* @__PURE__ */ new Set();
+  if (doneSet.has(group)) {
+    return true;
+  }
+  let groupMap = lazyHydrationInFlight.get(stores);
+  if (!groupMap) {
+    groupMap = /* @__PURE__ */ new Map();
+    lazyHydrationInFlight.set(stores, groupMap);
+  }
+  const existingPromise = groupMap.get(group);
+  if (existingPromise) {
+    return existingPromise;
+  }
+  const runPromise = (async () => {
+    const collections = LAZY_GROUP_COLLECTIONS[group];
+    const hashMap = getHashMap(stores);
+    const colIdMap = getCollectionIdMap(stores);
+    const stagedHashes = /* @__PURE__ */ new Map();
+    const stagedColIds = /* @__PURE__ */ new Map();
+    const failedCols = [];
+    const loadedByCol = /* @__PURE__ */ new Map();
+    const maxDocs = typeof opts?.maxDocsPerCollection === "number" && Number.isFinite(opts.maxDocsPerCollection) && opts.maxDocsPerCollection > 0 ? Math.floor(opts.maxDocsPerCollection) : DEFAULT_LAZY_MAX_DOCS_PER_COLLECTION;
+    const concurrency = Math.max(
+      1,
+      Math.min(8, Number(opts?.concurrency ?? LAZY_HYDRATION_CONCURRENCY))
+    );
+    await mapWithConcurrency(collections, concurrency, async (col) => {
+      try {
+        const docs = await readCollectionDocs(firestore, col, maxDocs);
+        loadedByCol.set(col, docs);
+        for (const d of docs) {
+          const cleanId = sanitizeKey(d.id);
+          stagedHashes.set(makeDocKey(col, cleanId), stableHash(stripUndefinedDeep(d.data)));
+          recordCommittedId(stagedColIds, col, cleanId);
+        }
+      } catch (err) {
+        const formatted = formatAdminFirestoreError(col, err);
+        console.error(`[FirestoreRepo LazyHydrate:${group}] ${col}:`, formatted.message);
+        failedCols.push({ col, message: formatted.message });
+      }
+    });
+    if (failedCols.length > 0) {
+      throw new FirestorePersistenceError(
+        `On-demand ${group} hydration failed on ${failedCols.length} collection(s) (${failedCols.map((f) => f.col).join(", ")}): ${failedCols[0].message}`,
+        503,
+        "FIRESTORE_LAZY_HYDRATION_FAILED"
+      );
+    }
+    for (const [k, h] of stagedHashes.entries()) {
+      hashMap.set(k, h);
+    }
+    for (const [col, ids] of stagedColIds.entries()) {
+      colIdMap.set(col, ids);
+    }
+    const skippedSet = deferredCollectionsSkipped.get(stores);
+    if (skippedSet) {
+      for (const col of collections) skippedSet.delete(col);
+    }
+    if (group === "report_blobs") {
+      const repBlobsDocs = loadedByCol.get("reportArchiveBlobs") ?? [];
+      const repBlobChunksDocs = loadedByCol.get("reportArchiveBlobChunks") ?? [];
+      const repBlobChunkMap = new Map(
+        repBlobChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
+      );
+      const repBlobMap = {
+        ...stores.reportStore.exportSnapshot().encryptedArchiveBlobs
+      };
+      for (const b of repBlobsDocs) {
+        const fname = String(b.data.storageFileName || b.id);
+        const reconstructed = reconstructChunkedBlobFromDocs({
+          parentCollection: "reportArchiveBlobs",
+          parentId: fname,
+          manifest: b.data,
+          blobFieldName: "encryptedBlob",
+          chunkDocsById: repBlobChunkMap
+        });
+        if (reconstructed) {
+          repBlobMap[fname] = reconstructed;
+        }
+      }
+      if (Object.keys(repBlobMap).length > 0) {
+        stores.reportStore.hydrateSnapshot({
+          encryptedArchiveBlobs: repBlobMap
+        });
+      }
+    } else if (group === "backup_bundles") {
+      const p8BundlesDocs = loadedByCol.get("phase08_backup_bundles") ?? [];
+      const p8BundleChunksDocs = loadedByCol.get("phase08_backup_bundle_chunks") ?? [];
+      const p8ChunkMap = new Map(
+        p8BundleChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
+      );
+      const mergedPayloads = new Map(
+        stores.phase08Store.exportSnapshot().encryptedBackupPayloads
+      );
+      for (const d of p8BundlesDocs) {
+        const code = String(d.data.backupCode || d.id);
+        const reconstructed = reconstructChunkedBlobFromDocs({
+          parentCollection: "phase08_backup_bundles",
+          parentId: code,
+          manifest: d.data,
+          blobFieldName: "serializedBundle",
+          chunkDocsById: p8ChunkMap
+        });
+        if (reconstructed) {
+          mergedPayloads.set(code, reconstructed);
+        }
+      }
+      if (mergedPayloads.size > 0) {
+        stores.phase08Store.hydrateSnapshot({
+          encryptedBackupPayloads: Array.from(mergedPayloads.entries())
+        });
+      }
+    } else if (group === "qa_registry") {
+      const qaCasesDocs = loadedByCol.get("qaTestCases") ?? [];
+      const qaExecDocs = loadedByCol.get("qaExecutions") ?? [];
+      const qaBugsDocs = loadedByCol.get("qaBugs") ?? [];
+      const qaReconDocs = loadedByCol.get("qaReconciliations") ?? [];
+      const qaDrillDocs = loadedByCol.get("qaBackupDrills") ?? [];
+      const qaUatDocs = loadedByCol.get("qaUatSessions") ?? [];
+      const qaRelDocs = loadedByCol.get("qaReleases") ?? [];
+      const qaRegDocs = loadedByCol.get("qaRegistry") ?? [];
+      const qaRegShardDocs = loadedByCol.get("qaRegistryShards") ?? [];
+      const legacyQaReg = qaRegDocs.find((d) => d.id === "qaRegistryState")?.data;
+      const qaRegManifest = qaRegShardDocs.find((d) => d.id === "qaRegistryState")?.data;
+      const qaReg = reconstructShardedBundle(legacyQaReg, qaRegManifest, qaRegShardDocs);
+      stores.qaStore.hydrateSnapshot({
+        ...qaReg,
+        ...qaCasesDocs.length > 0 ? { testCases: qaCasesDocs.map((d) => d.data) } : {},
+        ...qaExecDocs.length > 0 ? { executions: qaExecDocs.map((d) => d.data) } : {},
+        ...qaBugsDocs.length > 0 ? { bugs: qaBugsDocs.map((d) => d.data) } : {},
+        ...qaReconDocs.length > 0 ? { financialReconciliations: qaReconDocs.map((d) => d.data) } : {},
+        ...qaDrillDocs.length > 0 ? { backupDrills: qaDrillDocs.map((d) => d.data) } : {},
+        ...qaUatDocs.length > 0 ? { uatSessions: qaUatDocs.map((d) => d.data) } : {},
+        ...qaRelDocs.length > 0 ? { releaseHistory: qaRelDocs.map((d) => d.data) } : {}
+      });
+    }
+    const updatedSet = hydratedLazyGroups.get(stores) ?? /* @__PURE__ */ new Set();
+    updatedSet.add(group);
+    hydratedLazyGroups.set(stores, updatedSet);
+    return true;
+  })().finally(() => {
+    lazyHydrationInFlight.get(stores)?.delete(group);
+  });
+  groupMap.set(group, runPromise);
+  return runPromise;
 }
 function captureDomainSnapshots(domains, stores) {
   const has = (d) => domains.includes("all") || domains.includes(d);
@@ -49924,23 +50385,10 @@ function registerAuthRoutes(deps) {
             if (blockedRevoked) {
               return { result, shouldPersist: false };
             }
-            const secLogs = result.device.verificationStatus === "PENDING_VERIFICATION" ? [
-              store.addSecurityLog(
-                {
-                  actorUserId: user.userId,
-                  eventType: "UNAUTHORIZED_ACCESS",
-                  result: "BLOCKED",
-                  ipAddress: clientIpForDevice,
-                  deviceInfo: deviceInfoForLog,
-                  summary: `Blocked login on unapproved device ${result.device.deviceId} (${result.approvedDeviceCount}/${result.maxApprovedDevices} global approved devices used).`
-                },
-                { skipFirebaseSync: true }
-              )
-            ] : [];
             return {
               result,
               shouldPersist: true,
-              securityLogs: secLogs
+              securityLogs: []
             };
           }
         });
@@ -49972,7 +50420,7 @@ function registerAuthRoutes(deps) {
         return null;
       });
       if (!regOutcome) return;
-      const { device, isNewDevice, quotaExceeded, approvedDeviceCount, maxApprovedDevices } = regOutcome;
+      const { device } = regOutcome;
       if (device.verificationStatus === "REVOKED" || device.verificationStatus === "SUSPICIOUS") {
         phase08Store.registeredDevices.clear();
         prevDevicesSnap.forEach(([k, d]) => phase08Store.registeredDevices.set(k, structuredClone(d)));
@@ -49989,31 +50437,6 @@ function registerAuthRoutes(deps) {
           `Device ${device.deviceId} is marked ${device.verificationStatus}. Contact Master Admin to restore device access.`,
           403
         );
-      }
-      if (device.verificationStatus === "PENDING_VERIFICATION") {
-        Object.assign(user, prevUserSnap);
-        Object.assign(challenge, prevChallengeSnap);
-        persistSecurityState?.();
-        appendDeviceBindingCookie(req, res, device.deviceId);
-        return res.status(403).json({
-          success: false,
-          message: quotaExceeded ? `Global approved device limit (${approvedDeviceCount}/${maxApprovedDevices}) reached. Master Admin approval is required before signing in from this device.` : `Unrecognized device ${device.deviceName} (${device.deviceId}) requires Master Admin approval before signing in.`,
-          data: {
-            code: "DEVICE_APPROVAL_REQUIRED",
-            approvalRequired: true,
-            quotaExceeded,
-            approvedDeviceCount,
-            maxApprovedDevices,
-            device: {
-              deviceId: device.deviceId,
-              deviceName: device.deviceName,
-              browserInfo: device.browserInfo,
-              osInfo: device.osInfo,
-              verificationStatus: device.verificationStatus
-            }
-          },
-          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
-        });
       }
       const prevSessionsSnap = new Map(
         Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
@@ -50344,23 +50767,10 @@ function registerAuthRoutes(deps) {
             if (blockedRevoked) {
               return { result, shouldPersist: false };
             }
-            const secLogs = result.device.verificationStatus === "PENDING_VERIFICATION" ? [
-              store.addSecurityLog(
-                {
-                  actorUserId: user.userId,
-                  eventType: "UNAUTHORIZED_ACCESS",
-                  result: "BLOCKED",
-                  ipAddress: clientIpForDevice,
-                  deviceInfo: deviceInfoForLog,
-                  summary: `Blocked login on unapproved device ${result.device.deviceId} (${result.approvedDeviceCount}/${result.maxApprovedDevices} global approved devices used).`
-                },
-                { skipFirebaseSync: true }
-              )
-            ] : [];
             return {
               result,
               shouldPersist: true,
-              securityLogs: secLogs
+              securityLogs: []
             };
           }
         });
@@ -50392,7 +50802,7 @@ function registerAuthRoutes(deps) {
         return null;
       });
       if (!regOutcome) return;
-      const { device, isNewDevice, quotaExceeded, approvedDeviceCount, maxApprovedDevices } = regOutcome;
+      const { device, isNewDevice } = regOutcome;
       if (device.verificationStatus === "REVOKED" || device.verificationStatus === "SUSPICIOUS") {
         phase08Store.registeredDevices.clear();
         prevDevicesSnap.forEach(([k, d]) => phase08Store.registeredDevices.set(k, structuredClone(d)));
@@ -50409,31 +50819,6 @@ function registerAuthRoutes(deps) {
           `Device ${device.deviceId} is marked ${device.verificationStatus}. Contact Master Admin to restore device access.`,
           403
         );
-      }
-      if (device.verificationStatus === "PENDING_VERIFICATION") {
-        Object.assign(user, prevUserSnap);
-        Object.assign(challenge, prevChallengeSnap);
-        persistSecurityState?.();
-        appendDeviceBindingCookie(req, res, device.deviceId);
-        return res.status(403).json({
-          success: false,
-          message: quotaExceeded ? `Global approved device limit (${approvedDeviceCount}/${maxApprovedDevices}) reached. Master Admin approval is required before signing in from this device.` : `Unrecognized device ${device.deviceName} (${device.deviceId}) requires Master Admin approval before signing in.`,
-          data: {
-            code: "DEVICE_APPROVAL_REQUIRED",
-            approvalRequired: true,
-            quotaExceeded,
-            approvedDeviceCount,
-            maxApprovedDevices,
-            device: {
-              deviceId: device.deviceId,
-              deviceName: device.deviceName,
-              browserInfo: device.browserInfo,
-              osInfo: device.osInfo,
-              verificationStatus: device.verificationStatus
-            }
-          },
-          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
-        });
       }
       const prevSessionsSnap = new Map(
         Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
@@ -51804,7 +52189,7 @@ function registerAuthRoutes(deps) {
       }
       const { user, session, rawToken, cookies } = resolved;
       const localDeviceRec = session.deviceId ? phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`) : void 0;
-      if (localDeviceRec && localDeviceRec.verificationStatus !== "TRUSTED") {
+      if (localDeviceRec && (localDeviceRec.verificationStatus === "REVOKED" || localDeviceRec.verificationStatus === "SUSPICIOUS")) {
         session.status = "REVOKED";
         store.revokedTokenHashes.add(session.tokenHash);
         store.revokedTokenHashes.add(sha256(rawToken));
@@ -51814,7 +52199,7 @@ function registerAuthRoutes(deps) {
         return apiSuccess2(
           res,
           unauthenticatedPayload("REVOKED_DEVICE"),
-          `Device ${localDeviceRec.deviceId} is ${localDeviceRec.verificationStatus}. Sign in again after Master Admin approval.`
+          `Device ${localDeviceRec.deviceId} is ${localDeviceRec.verificationStatus}. Sign in again after Master Admin restores device access.`
         );
       }
       try {
@@ -51855,7 +52240,12 @@ function registerAuthRoutes(deps) {
         return apiError2(res, "Unable to verify active session state with Firestore.", 503);
       }
       session.lastActiveAt = (/* @__PURE__ */ new Date()).toISOString();
-      const csrfToken = cookies["mun_csrf"] ? decodeURIComponent(cookies["mun_csrf"]) : null;
+      let csrfToken = cookies["mun_csrf"] ? decodeURIComponent(cookies["mun_csrf"]) : null;
+      if (resolved.source === "cookie" && !csrfToken) {
+        csrfToken = generateToken(24);
+        const remainingMs = Math.max(6e4, session.expiresAt - Date.now());
+        setSessionCookies(res, rawToken, csrfToken, remainingMs);
+      }
       return apiSuccess2(res, {
         authenticated: true,
         user: store?.sanitizePublicUser ? store.sanitizePublicUser(user, true) : user,
@@ -51948,7 +52338,7 @@ function registerAuthRoutes(deps) {
       }
       if (session.deviceId) {
         const devRec = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
-        if (devRec && devRec.verificationStatus !== "TRUSTED") {
+        if (devRec && (devRec.verificationStatus === "REVOKED" || devRec.verificationStatus === "SUSPICIOUS")) {
           session.status = "REVOKED";
           store.revokedTokenHashes.add(session.tokenHash);
           store.revokedTokenHashes.add(sha256(rawToken));
@@ -77563,7 +77953,9 @@ var Phase08Store = class _Phase08Store {
     if (existing) {
       existing.lastActiveAt = now;
       existing.lastIp = params.ipAddress;
-      existing.verificationStatus = "TRUSTED";
+      if (existing.verificationStatus === "PENDING_VERIFICATION") {
+        existing.verificationStatus = "TRUSTED";
+      }
       if (params.deviceName && !existing.deviceName) {
         existing.deviceName = params.deviceName;
       }
@@ -89021,6 +89413,8 @@ function createApp(store = new SecurityStore(), options = {}) {
     };
     saveRuntimeStoresToDisk(erpStore, phase03Store, extraOpts);
   };
+  let ensureLazyGroupHydrated = async () => {
+  };
   ensureColdHydratedFn = async () => {
     await preloadFirebaseAdminModules();
     if (!isFirebaseAdminActive() || isTestRuntimeWithoutEmulator()) return;
@@ -89033,7 +89427,9 @@ function createApp(store = new SecurityStore(), options = {}) {
               hydrateAuthStateFromFirebase(store),
               hydratePhase03IntegrationsFromFirebase(phase03Store)
             ]);
-            const hydrated = await hydrateAllStoresFromFirestore(storeBundle);
+            const hydrated = await hydrateAllStoresFromFirestore(storeBundle, {
+              includeDeferredArchives: false
+            });
             firebaseRuntimeHydrationAttempted = true;
             coldHydrationStatus = "ready";
             if (hydrated) {
@@ -89058,6 +89454,26 @@ function createApp(store = new SecurityStore(), options = {}) {
       ]);
     }
   };
+  ensureLazyGroupHydrated = async (group) => {
+    await preloadFirebaseAdminModules();
+    if (!isFirebaseAdminActive() || isTestRuntimeWithoutEmulator()) return;
+    await ensureColdHydratedFn();
+    await hydrateLazyGroupFromFirestore(storeBundle, group, {
+      maxDocsPerCollection: 500
+    });
+  };
+  const createLazyHydrationMiddleware = (group) => async (_req, res, next) => {
+    try {
+      await ensureLazyGroupHydrated(group);
+      return next();
+    } catch (err) {
+      logSafeFirestoreSyncError(`Lazy Hydration (${group})`, err);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      const code = err instanceof FirestorePersistenceError ? err.code : "FIRESTORE_LAZY_HYDRATION_FAILED";
+      const msg = err instanceof Error ? err.message : `On-demand ${group} hydration failed. Retry shortly.`;
+      return apiError(res, msg, status, { code: [code] });
+    }
+  };
   persistAndCommitDomainFn = async (domain) => {
     persistRuntimeState();
     if (domain === "phase08") {
@@ -89068,7 +89484,10 @@ function createApp(store = new SecurityStore(), options = {}) {
     }
   };
   const backupScheduler = new BackupSchedulerService(phase08Store, {
-    onBeforeTick: () => ensureColdHydratedFn(),
+    onBeforeTick: async () => {
+      await ensureColdHydratedFn();
+      await ensureLazyGroupHydrated("backup_bundles");
+    },
     onAfterCommit: () => persistAndCommitDomainFn("phase08")
   });
   app.locals.cscStore = cscStore;
@@ -89313,7 +89732,7 @@ function createApp(store = new SecurityStore(), options = {}) {
   });
   app.use("/api/", async (req, res, next) => {
     const cleanPath = (req.path || "").split("?")[0];
-    if (cleanPath === "/auth/captcha" || cleanPath === "/version" || cleanPath === "/health" || cleanPath === "/system/health") {
+    if (cleanPath === "/auth/captcha" || cleanPath === "/version" || cleanPath === "/health" || cleanPath === "/v1/health" || cleanPath === "/system/health") {
       return next();
     }
     try {
@@ -89525,7 +89944,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     }
     if (session.deviceId) {
       const regDevice = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
-      if (regDevice && regDevice.verificationStatus !== "TRUSTED") {
+      if (regDevice && (regDevice.verificationStatus === "REVOKED" || regDevice.verificationStatus === "SUSPICIOUS")) {
         session.status = "REVOKED";
         store.revokedTokenHashes.add(tokenHash);
         store.revokedTokenHashes.add(session.tokenHash);
@@ -89661,7 +90080,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     }
     if (session.deviceId) {
       const regDevice = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
-      if (regDevice && regDevice.verificationStatus !== "TRUSTED") {
+      if (regDevice && (regDevice.verificationStatus === "REVOKED" || regDevice.verificationStatus === "SUSPICIOUS")) {
         session.status = "REVOKED";
         store.revokedTokenHashes.add(session.tokenHash);
         store.revokedTokenHashes.add(sha256(rawToken));
@@ -89814,7 +90233,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
     apiSuccess(res, readLiveBuildManifest());
   });
-  app.get("/api/health", async (_req, res) => {
+  app.get(["/api/health", "/api/v1/health", "/api/system/health"], async (_req, res) => {
     await preloadFirebaseAdminModules();
     await hydratePhase03IntegrationsFromFirebase(phase03Store);
     const smsCfg = phase03Store.getSmsGatewayConfig();
@@ -92198,6 +92617,17 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     }
   );
   registerFinanceRoutes(app, store, financeStore, requireAuth);
+  app.use(
+    [
+      "/api/reports/archives/:archiveCode/download",
+      "/api/reports/archives/:archiveCode/reprint",
+      "/api/reports/generate",
+      "/api/v1/reports/archives/:archiveCode/download",
+      "/api/v1/reports/archives/:archiveCode/reprint",
+      "/api/v1/reports/generate"
+    ],
+    createLazyHydrationMiddleware("report_blobs")
+  );
   registerReportRoutes(
     app,
     store,
@@ -92225,6 +92655,27 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     phase08Store,
     onPersistRuntime: () => persistRuntimeState()
   });
+  app.use(
+    [
+      "/api/security/backups/create",
+      "/api/security/backups/compare",
+      "/api/security/backups/schedules/:scheduleCode/run",
+      "/api/security/backups/:backupCode/download",
+      "/api/security/backups/:backupCode/verify",
+      "/api/security/restore/preview",
+      "/api/security/restore/execute",
+      "/api/v1/security/backups/create",
+      "/api/v1/security/backups/compare",
+      "/api/v1/security/backups/schedules/:scheduleCode/run",
+      "/api/v1/security/backups/:backupCode/download",
+      "/api/v1/security/backups/:backupCode/verify",
+      "/api/v1/security/restore/preview",
+      "/api/v1/security/restore/execute",
+      "/api/phase08/restore/preview",
+      "/api/phase08/restore/execute"
+    ],
+    createLazyHydrationMiddleware("backup_bundles")
+  );
   registerPhase08Routes(
     app,
     store,
@@ -92241,6 +92692,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     });
   }
   registerFirebaseBackupRoutes(app, requireAuth, firebaseBackupOrchestrator, store);
+  app.use(["/api/qa", "/api/v1/qa"], createLazyHydrationMiddleware("qa_registry"));
   registerQaRoutes(
     app,
     store,

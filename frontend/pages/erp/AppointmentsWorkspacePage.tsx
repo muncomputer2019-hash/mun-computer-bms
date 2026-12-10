@@ -27,6 +27,8 @@ import {
   AppointmentSlotsResponse,
 } from '../../services/appointmentApi';
 import { erpApi } from '../../services/erpApi';
+import { SecurityApiError } from '../../services/securityApi';
+import { extractFriendlyErrorMessage } from '../../services/firebase';
 import {
   saveAppointmentToFirestore,
   subscribeAppointmentsFromFirestore,
@@ -521,6 +523,26 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
           setApiCustomers(activeList);
           upsertCachedCustomers(activeList);
         }
+        const lookupFailures: string[] = [];
+        const failedPairs: Array<[string, PromiseSettledResult<unknown>]> = [
+          ['Services', srvRes],
+          ['Customers', custRes],
+        ];
+        for (const [label, res] of failedPairs) {
+          if (res.status === 'rejected') {
+            if (res.reason instanceof SecurityApiError && res.reason.status === 401) {
+              continue;
+            }
+            lookupFailures.push(`${label}: ${extractFriendlyErrorMessage(res.reason)}`);
+          }
+        }
+        if (lookupFailures.length > 0) {
+          onShowToast(
+            'error',
+            'Appointments Lookup Load Issue',
+            lookupFailures.join('; ')
+          );
+        }
       })
       .finally(() => {
         if (active) setLoadingCustomers(false);
@@ -528,7 +550,7 @@ export const AppointmentsWorkspacePage: React.FC<AppointmentsWorkspacePageProps>
     return () => {
       active = false;
     };
-  }, [servicesProp, customersProp]);
+  }, [servicesProp, customersProp, onShowToast]);
 
   const activeSessionUid =
     cloudSync.sessionUserId ||

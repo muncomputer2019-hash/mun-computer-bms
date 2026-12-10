@@ -6,7 +6,7 @@ import {
   ServicePermissionsOverviewPayload,
   UserProfile,
 } from '../modules/types';
-import { securityRequest } from '../services/securityApi';
+import { SecurityApiError, securityRequest } from '../services/securityApi';
 import {
   CustomRoleItem,
   PermissionChangeRequestItem,
@@ -96,15 +96,31 @@ const ROLE_DESCRIPTIONS: Record<
 export const RolesPage: React.FC = () => {
   const [roles, setRoles] = useState<RoleSummary[]>([]);
   const [customRoles, setCustomRoles] = useState<CustomRoleItem[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
-    securityRequest<RoleSummary[]>('/api/roles')
-      .then((res) => setRoles(res.data))
-      .catch(() => {});
-    phase08Api
-      .getCustomRoles()
-      .then((res) => setCustomRoles(res.data))
-      .catch(() => {});
+    let active = true;
+    void Promise.allSettled([
+      securityRequest<RoleSummary[]>('/api/roles'),
+      phase08Api.getCustomRoles(),
+    ]).then(([rolesRes, customRes]) => {
+      if (!active) return;
+      const errors: string[] = [];
+      if (rolesRes.status === 'fulfilled') {
+        setRoles(rolesRes.value.data);
+      } else if (!(rolesRes.reason instanceof SecurityApiError && rolesRes.reason.status === 401)) {
+        errors.push(`Roles: ${extractFriendlyErrorMessage(rolesRes.reason)}`);
+      }
+      if (customRes.status === 'fulfilled') {
+        setCustomRoles(customRes.value.data);
+      } else if (!(customRes.reason instanceof SecurityApiError && customRes.reason.status === 401)) {
+        errors.push(`Custom Roles: ${extractFriendlyErrorMessage(customRes.reason)}`);
+      }
+      setLoadError(errors.length > 0 ? errors.join(' | ') : null);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   return (
@@ -115,6 +131,15 @@ export const RolesPage: React.FC = () => {
           Four-tier hierarchy + Phase 08 Custom Role templates enforced at backend API boundaries
         </p>
       </div>
+
+      {loadError && (
+        <div
+          role="alert"
+          className="rounded-md border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-4 py-2.5 text-xs text-red-700 dark:text-red-300"
+        >
+          Unable to load live role data: {loadError}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
         {(['ADMIN', 'MANAGER', 'STAFF', 'AUDITOR'] as RoleName[]).map((roleKey) => {

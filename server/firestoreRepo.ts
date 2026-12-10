@@ -3051,6 +3051,7 @@ async function readCollectionDocs(
 
 const EAGER_HYDRATION_CONCURRENCY = 10;
 const LAZY_HYDRATION_CONCURRENCY = 4;
+const DEFAULT_LAZY_MAX_DOCS_PER_COLLECTION = 500;
 
 export async function hydrateAllStoresFromFirestore(
   stores: StoreBundle,
@@ -4050,7 +4051,7 @@ export async function hydrateLazyGroupFromFirestore(
       Number.isFinite(opts.maxDocsPerCollection) &&
       opts.maxDocsPerCollection > 0
         ? Math.floor(opts.maxDocsPerCollection)
-        : undefined;
+        : DEFAULT_LAZY_MAX_DOCS_PER_COLLECTION;
     const concurrency = Math.max(
       1,
       Math.min(8, Number(opts?.concurrency ?? LAZY_HYDRATION_CONCURRENCY))
