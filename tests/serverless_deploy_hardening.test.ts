@@ -302,14 +302,22 @@ test('Serverless hardening 3: Cold auth lambda hydrates Firestore Fast2SMS confi
     assert.equal(sentBodies[0].route, 'dlt');
     assert.equal(sentBodies[0].message, '199123');
 
-    // 3. /api/health reports sessionSecretConfigured + configWarnings cleanly with zero secrets
+    // 3. /api/health reports real SESSION_SECRET configuration vs dev fallback + configWarnings cleanly with zero secrets
     const healthRes = await originalFetch(`${baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as { data: Record<string, unknown> };
-    assert.equal(healthJson.data.sessionSecretConfigured, true);
+    assert.equal(healthJson.data.sessionSecretConfigured, false);
+    assert.equal(healthJson.data.sessionSecretUsingDevFallback, true);
     assert.equal(healthJson.data.fast2smsConfigured, true);
     assert.ok(Array.isArray(healthJson.data.configWarnings));
     assert.equal(/hydrated-fast2sms-live-key|BEGIN PRIVATE KEY|private_key|client_email/i.test(JSON.stringify(healthJson)), false);
+
+    process.env.SESSION_SECRET = 'serverless-hardening-configured-secret-key-2026';
+    const healthConfiguredRes = await originalFetch(`${baseUrl}/api/health`);
+    assert.equal(healthConfiguredRes.status, 200);
+    const healthConfiguredJson = (await healthConfiguredRes.json()) as { data: Record<string, unknown> };
+    assert.equal(healthConfiguredJson.data.sessionSecretConfigured, true);
+    assert.equal(healthConfiguredJson.data.sessionSecretUsingDevFallback, false);
   } finally {
     setFirestoreTestAdapter(null);
     globalThis.fetch = originalFetch;

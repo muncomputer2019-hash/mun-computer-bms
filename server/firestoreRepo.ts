@@ -4,9 +4,11 @@ import type { Firestore, WriteBatch } from 'firebase-admin/firestore';
 import {
   FirestorePersistenceError,
   assertRequiredAdminFirestoreWrite,
+  buildAuthoritativeAuthPersistenceError,
   formatAdminFirestoreError,
   getFirebaseAdminFirestore,
   hydrateAuthStateFromFirebase,
+  isAuthoritativeFirestoreRequired,
   isFirebaseAdminActive,
   isTestRuntimeWithoutEmulator,
   normalizeAuthUserId,
@@ -884,7 +886,10 @@ export async function upsertEntityWithRevision<T extends Record<string, unknown>
     updatedAt: typeof payload.updatedAt === 'string' && payload.updatedAt ? payload.updatedAt : now,
   }) as Record<string, unknown>;
 
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError(`${collection}/${cleanId}`);
+    }
     const existingRev = Number((cleanPayload._rev as number | undefined) || 0);
     if (opts?.expectedRev !== undefined && existingRev > 0 && existingRev !== opts.expectedRev) {
       throw new FirestorePersistenceError(
@@ -973,7 +978,10 @@ export async function claimIdempotencyKey<TResult = Record<string, unknown>>(
     return { duplicate: false, result };
   }
 
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError(`idempotencyKeys/${cleanKey}`);
+    }
     const existing = claimInMemCache.get(cleanKey) as IdempotencyEntry<TResult> | undefined;
     if (existing) {
       if (existing.status === 'COMMITTED' && existing.result !== undefined) {
@@ -1070,7 +1078,12 @@ export async function claimIdempotencyKey<TResult = Record<string, unknown>>(
 }
 
 export async function deleteDocInFirestore(collection: string, rawId: string): Promise<void> {
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) return;
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError(`${collection}/${rawId} delete`);
+    }
+    return;
+  }
   const cleanId = sanitizeKey(rawId);
   const firestore = await requireAdminFirestore(`${collection}/${cleanId} delete`);
   await assertRequiredAdminFirestoreWrite(`${collection}/${cleanId} delete`, () =>
@@ -2806,7 +2819,10 @@ export async function commitDomainToFirestore(
   stores: StoreBundle,
   opts?: { forceFull?: boolean; skipAutoCompensate?: boolean }
 ): Promise<number> {
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError(`commit/${domain}`);
+    }
     return 0;
   }
 
@@ -4528,7 +4544,10 @@ export async function executeIdempotentMutation<T>(opts: {
     }
 
     const cleanKey = sanitizeKey(`${opts.scope}__${rawKey}`);
-    if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    if (!isFirebaseAdminActive()) {
+      if (isAuthoritativeFirestoreRequired()) {
+        throw buildAuthoritativeAuthPersistenceError(`idempotencyKeys/${cleanKey}`);
+      }
       const anchor = (opts.req.app as object | undefined) ?? opts.req;
       let map = inMemIdempotencyCache.get(anchor);
       if (!map) {

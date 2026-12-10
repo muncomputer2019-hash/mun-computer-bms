@@ -11,9 +11,11 @@ import {
   generateNumericOtp,
   generateRecoveryCodes,
   generateToken,
+  hasConfiguredServerSecret,
   hashPassword,
   hashRecoveryCode,
   hmacOtp,
+  isUsingDevServerSecretFallback,
   parseCookies,
   redactSensitiveErrorText,
   sanitizeText,
@@ -30,14 +32,18 @@ import {
   sendFast2SmsTemplateMessage,
 } from './fast2smsService.js';
 import {
+  assertAuthoritativeAuthPersistenceAsync,
   assertRequiredAdminFirestoreWrite,
   consumeAuthChallengeInFirebase,
   consumeOtpChallengeInFirebase,
+  findAndRefreshUserByIdentifierFromFirebase,
   FirestorePersistenceError,
   type GlobalDeviceQuotaRecordLike,
   hydratePhase03IntegrationsFromFirebase,
   inspectAuthChallengeInFirebase,
   inspectOtpChallengeInFirebase,
+  isAuthoritativeAuthPersistenceAvailable,
+  isAuthoritativeFirestoreRequired,
   isFirebaseAdminActive,
   logSafeFirestoreSyncError,
   refreshUserRecordFromFirebase,
@@ -50,6 +56,13 @@ import {
   type VerifiedFirestoreUserProfile,
   verifyActiveSessionInFirebase,
 } from './firebaseAdminDb.js';
+import {
+  getRuntimeEnvironment,
+  isEphemeralDevAuthAllowed,
+  isExplicitProductionEnv,
+  isPreviewEnv,
+  isStagingEnv,
+} from './runtimeEnv.js';
 import { commitDomainToFirestore, type StoreBundle, withOperationLock } from './firestoreRepo.js';
 import { MAX_REMEMBER_ME_MS, SecurityStore } from './securityStore.js';
 import { Phase03Store } from './phase03Store.js';
@@ -257,7 +270,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     const xfProto = req.headers['x-forwarded-proto'];
     const forwardedHttps =
       typeof xfProto === 'string' && xfProto.split(',')[0].trim().toLowerCase() === 'https';
-    const isHttps = Boolean(req.secure || forwardedHttps || process.env.NODE_ENV === 'production');
+    const isHttps = Boolean(
+      req.secure || forwardedHttps || isExplicitProductionEnv() || isStagingEnv()
+    );
     const sameSite = isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax';
     const signed = signDeviceBindingToken(deviceId);
     const cookieStr = `${DEVICE_BINDING_COOKIE}=${encodeURIComponent(signed)}; HttpOnly; ${sameSite}; Path=/; Max-Age=31536000`;
@@ -422,10 +437,20 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     await hydratePhase03IntegrationsFromFirebase(phase03Store);
     const captcha = getCaptchaConfig();
     const smsCfg = phase03Store.getSmsGatewayConfig();
+    const runtimeEnvironment = getRuntimeEnvironment();
+    const authPersistenceRequired = isAuthoritativeFirestoreRequired();
+    const authPersistenceAvailable = isAuthoritativeAuthPersistenceAvailable();
+    const ephemeralDevAuthAllowed = isEphemeralDevAuthAllowed();
     return apiSuccess(res, {
       authMode: '4-layer-sequential',
       firebaseAuthRemoved: true,
       step1RouteRemoved: true,
+      runtimeEnvironment,
+      authPersistenceRequired,
+      authPersistenceAvailable,
+      ephemeralDevAuthAllowed,
+      sessionSecretConfigured: hasConfiguredServerSecret(),
+      sessionSecretUsingDevFallback: isUsingDevServerSecretFallback(),
       captchaProvider: captcha.provider,
       captchaSiteKey: captcha.siteKey,
       fast2smsConfigured: isFast2SmsConfigured(smsCfg),
@@ -480,12 +505,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         });
       }
 
-      let user = store.findUserByIdentifier(rawIdentifier);
-      if (user) {
-        user = (await refreshUserRecordFromFirebase(store, user.userId)) || user;
-      } else if (/^mc/i.test(rawIdentifier)) {
-        user = await refreshUserRecordFromFirebase(store, rawIdentifier);
-      }
+      await assertAuthoritativeAuthPersistenceAsync('login-credentials');
+      const user = await findAndRefreshUserByIdentifierFromFirebase(store, rawIdentifier);
 
       store.pruneExpiredSecurityState();
 
@@ -751,6 +772,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // =========================================================================
   app.post('/api/auth/verify-captcha', rateLimit('auth_captcha_verify'), async (req, res) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync('verify-captcha');
       const { challengeId, captchaId, captchaAnswer, captchaToken } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, 'CAPTCHA', req, res);
       if (!challenge) return;
@@ -990,6 +1012,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // =========================================================================
   const handleResendChallengeOtp = async (req: Request, res: Response) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync('resend-otp');
       const { challengeId, channel } = req.body ?? {};
       const rawId = String(challengeId ?? '');
       const isLoginChallenge =
@@ -1327,6 +1350,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
   app.post('/api/auth/verify-sms-otp', rateLimit('auth_otp_verify'), async (req, res) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync('verify-sms-otp');
       const { challengeId, otp } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, 'SMS_OTP', req, res);
       if (!challenge) return;
@@ -1527,6 +1551,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // =========================================================================
   app.post('/api/auth/verify-totp', rateLimit('auth_totp_verify'), async (req, res) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync('verify-totp');
       const { challengeId, code, recoveryCode } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, 'TOTP', req, res);
       if (!challenge) return;
@@ -2056,13 +2081,15 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // NON-LOGIN OTP VERIFICATION (MOBILE_VERIFICATION / SENSITIVE_ACTION ONLY)
   // =========================================================================
   app.post('/api/auth/verify-otp', rateLimit('auth_otp_verify'), async (req, res) => {
-    const { challengeId, otp } = req.body ?? {};
-    if (!challengeId || !otp) {
-      return apiError(res, 'Challenge ID and verification code are required.', 422);
-    }
+    try {
+      await assertAuthoritativeAuthPersistenceAsync('verify-otp');
+      const { challengeId, otp } = req.body ?? {};
+      if (!challengeId || !otp) {
+        return apiError(res, 'Challenge ID and verification code are required.', 422);
+      }
 
-    const rawChallengeId = String(challengeId).trim();
-    const cloudOtp = await inspectOtpChallengeInFirebase(rawChallengeId).catch(() => null);
+      const rawChallengeId = String(challengeId).trim();
+      const cloudOtp = await inspectOtpChallengeInFirebase(rawChallengeId);
     if (cloudOtp?.checked && cloudOtp.consumed) {
       store.otpChallenges.delete(rawChallengeId);
       return apiError(res, 'OTP challenge already used.', 400);
@@ -2178,10 +2205,20 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     }
 
     return apiSuccess(res, { verified: true }, 'OTP verified.');
+    } catch (err) {
+      return respondWithAuthServerError(
+        req,
+        res,
+        'Auth Verify OTP Error',
+        'Server error while verifying OTP',
+        err
+      );
+    }
   });
 
   app.post('/api/auth/mobile-otp/send', rateLimit('auth_otp_send'), async (req, res) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync('mobile-otp/send');
       const { mobile } = req.body ?? {};
       if (!mobile || String(mobile).trim().length < 8) {
         return apiError(res, 'Valid mobile number is required.', 422, {
@@ -2245,6 +2282,15 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         'Mobile verification OTP dispatched.'
       );
     } catch (err) {
+      if (err instanceof FirestorePersistenceError) {
+        return respondWithAuthServerError(
+          req,
+          res,
+          'Auth Mobile OTP Send Error',
+          'Authoritative persistence error while sending mobile OTP',
+          err
+        );
+      }
       console.error('[Auth Mobile OTP Send Error]', redactSensitiveErrorText(err));
       if (!res.headersSent) {
         return apiError(res, 'Internal server error while sending mobile OTP.', 500);
@@ -2265,16 +2311,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         });
       }
 
+      await assertAuthoritativeAuthPersistenceAsync('forgot-password');
+
       const genericResetMessage =
         'If an eligible account matches the provided identifier, a password reset OTP has been dispatched.';
-      let user =
-        store.findUserByUserId(cleanIdentifier) ||
-        store.users.find((u) => u.email?.trim().toLowerCase() === cleanIdentifier.toLowerCase());
-      if (user) {
-        user = (await refreshUserRecordFromFirebase(store, user.userId)) || user;
-      } else if (/^mc/i.test(cleanIdentifier)) {
-        user = await refreshUserRecordFromFirebase(store, cleanIdentifier);
-      }
+      const user = await findAndRefreshUserByIdentifierFromFirebase(store, cleanIdentifier);
       const cleanMobile = user ? String(user.mobile || '').trim() : '';
 
       // Prevent account/mobile/status enumeration via uniform 200 + decoy sealed challenge (SL-30)
@@ -2324,10 +2365,12 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         runtimeConfig: phase03Store.getSmsGatewayConfig(),
       });
       if (!smsRes.sent) {
-        const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL_ENV);
+        const isProdOrStrict = isExplicitProductionEnv() || isPreviewEnv() || isStagingEnv();
         return apiError(
           res,
-          isProd ? 'Unable to dispatch verification OTP at this time. Please retry shortly.' : smsRes.detail || 'Fast2SMS failed to send reset OTP.',
+          isProdOrStrict
+            ? 'Unable to dispatch verification OTP at this time. Please retry shortly.'
+            : smsRes.detail || 'Fast2SMS failed to send reset OTP.',
           502
         );
       }
@@ -2404,6 +2447,15 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         genericResetMessage
       );
     } catch (err) {
+      if (err instanceof FirestorePersistenceError) {
+        return respondWithAuthServerError(
+          req,
+          res,
+          'Auth Forgot Password Error',
+          'Authoritative persistence error during password reset request',
+          err
+        );
+      }
       console.error('[Auth Forgot Password Error]', redactSensitiveErrorText(err));
       if (!res.headersSent) {
         return apiError(res, 'Internal server error during password reset request.', 500);
@@ -2413,6 +2465,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
   app.post('/api/auth/reset-password', rateLimit('auth_password_reset'), async (req, res) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync('reset-password');
       store.pruneExpiredSecurityState();
       const { challengeId, otp, totpCode, newPassword, confirmPassword } = req.body ?? {};
       const cleanOtp = typeof otp === 'string' ? otp.trim() : '';
@@ -3174,22 +3227,26 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // SESSION LIFECYCLE, RE-AUTHENTICATION & AUTH AUDIT LOGS
   // =========================================================================
   app.post('/api/auth/reauthenticate', rateLimit('auth_sensitive'), requireAuth, async (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    const currentSession = req.authSession!;
-    const { password } = req.body ?? {};
-    const cleanPassword = typeof password === 'string' ? password.trim() : '';
+    try {
+      await assertAuthoritativeAuthPersistenceAsync('reauthenticate');
+      const actorBase = req.authUser!;
+      const actor =
+        (await refreshUserRecordFromFirebase(store, actorBase.userId)) || actorBase;
+      const currentSession = req.authSession!;
+      const { password } = req.body ?? {};
+      const cleanPassword = typeof password === 'string' ? password.trim() : '';
 
-    if (!cleanPassword || !verifyPassword(cleanPassword, actor.passwordHash)) {
-      store.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'REAUTH_FAILED',
-        result: 'FAILURE',
-        ipAddress: getClientIp(req),
-        deviceInfo: getDeviceInfo(req),
-        summary: `Sensitive-operation re-authentication failed for ${actor.userId}.`,
-      });
-      return apiError(res, 'Re-authentication failed: invalid password.', 401);
-    }
+      if (!cleanPassword || !verifyPassword(cleanPassword, actor.passwordHash)) {
+        store.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: 'REAUTH_FAILED',
+          result: 'FAILURE',
+          ipAddress: getClientIp(req),
+          deviceInfo: getDeviceInfo(req),
+          summary: `Sensitive-operation re-authentication failed for ${actor.userId}.`,
+        });
+        return apiError(res, 'Re-authentication failed: invalid password.', 401);
+      }
 
     const prevRevoked = new Set(store.revokedTokenHashes);
     const prevSessionsSnap = new Map(
@@ -3280,6 +3337,15 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       },
       'Re-authentication confirmed and session token rotated.'
     );
+    } catch (err) {
+      return respondWithAuthServerError(
+        req,
+        res,
+        'Auth Reauthenticate Error',
+        'Server error during re-authentication',
+        err
+      );
+    }
   });
 
   app.post('/api/auth/logout', requireAuth, async (req: AuthedRequest, res) => {
@@ -3355,8 +3421,18 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           : {}),
       });
 
-      const resolved = resolveSessionFromRequest(req);
       const probeCookies = parseCookies(req.headers.cookie);
+      const hasCookieCredentials = Boolean(probeCookies['mun_session']?.trim());
+      const hasBearerCredentials = Boolean(
+        typeof req.headers.authorization === 'string' &&
+          req.headers.authorization.startsWith('Bearer ') &&
+          req.headers.authorization.slice(7).trim()
+      );
+      if (hasCookieCredentials || hasBearerCredentials) {
+        await assertAuthoritativeAuthPersistenceAsync('session-status');
+      }
+
+      const resolved = resolveSessionFromRequest(req);
       if (!verifyDeviceBindingToken(probeCookies[DEVICE_BINDING_COOKIE])) {
         const boundId =
           resolved.ok && resolved.session.deviceId
@@ -3494,6 +3570,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // Silent session refresh endpoint bounded strictly by session.maxAllowedExpiresAt
   app.post('/api/auth/refresh', rateLimit('auth_refresh'), async (req, res) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync('auth-refresh');
       const resolved = resolveSessionFromRequest(req);
       if (!resolved.ok) {
         if (resolved.hasCookieToken) {

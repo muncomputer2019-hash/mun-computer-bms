@@ -12,6 +12,7 @@ import {
   logSafeFirestoreSyncError,
   preloadFirebaseAdminModules,
 } from './firebaseAdminDb.js';
+import { isExplicitProductionEnv, isStagingEnv } from './runtimeEnv.js';
 
 export type RateLimitPolicyScope =
   | 'captcha_fetch'
@@ -535,9 +536,9 @@ export function resolveActiveRateLimitBackend(
     return getSharedFirestoreRateLimitBackend();
   }
 
-  // In non-test production without Firestore Admin SDK, fail closed (return null -> 503)
+  // In non-test production/staging without Firestore Admin SDK, fail closed (return null -> 503)
   // rather than silently dropping cross-instance rate limiting.
-  if (process.env.NODE_ENV === 'production' && !isTestRuntimeWithoutEmulator()) {
+  if ((isExplicitProductionEnv() || isStagingEnv()) && !isTestRuntimeWithoutEmulator()) {
     return null;
   }
 

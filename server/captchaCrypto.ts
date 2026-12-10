@@ -1,22 +1,29 @@
 import crypto from 'node:crypto';
+import {
+  getRuntimeEnvironment,
+  isExplicitProductionEnv,
+  isStagingEnv,
+  isTestRunnerEnv,
+} from './runtimeEnv.js';
 
-export function isExplicitProductionEnv(): boolean {
-  return (
-    process.env.NODE_ENV === 'production' ||
-    process.env.VERCEL_ENV === 'production' ||
-    process.env.APP_ENV === 'production'
-  );
+export { getRuntimeEnvironment, isExplicitProductionEnv, isStagingEnv };
+
+export function hasConfiguredServerSecret(): boolean {
+  return Boolean((process.env.SESSION_SECRET || process.env.JWT_SECRET || '').trim());
 }
 
-function isTestOrEmulatorDevRuntime(): boolean {
-  if (
-    process.env.NODE_ENV === 'test' ||
-    Boolean(process.env.NODE_TEST_CONTEXT) ||
-    Boolean(process.env.VITEST)
-  ) {
-    return true;
+export function isUsingDevServerSecretFallback(opts?: { enforceProduction?: boolean }): boolean {
+  if (hasConfiguredServerSecret()) {
+    return false;
   }
-  return !isExplicitProductionEnv();
+  if (isExplicitProductionEnv() || isStagingEnv()) {
+    return false;
+  }
+  if (opts?.enforceProduction) {
+    return !isExplicitProductionEnv() && !isStagingEnv();
+  }
+  const runtimeEnv = getRuntimeEnvironment();
+  return runtimeEnv === 'local_dev' || runtimeEnv === 'preview' || runtimeEnv === 'test' || isTestRunnerEnv();
 }
 
 export function getServerSecret(opts?: { enforceProduction?: boolean }): string {
@@ -28,10 +35,7 @@ export function getServerSecret(opts?: { enforceProduction?: boolean }): string 
   if (configured) {
     return configured;
   }
-  const allowDevFallback = opts?.enforceProduction
-    ? !isExplicitProductionEnv()
-    : isTestOrEmulatorDevRuntime();
-  if (allowDevFallback) {
+  if (isUsingDevServerSecretFallback(opts)) {
     return crypto
       .createHash('sha256')
       .update('mun-computer-phase02-dev-secret-key')

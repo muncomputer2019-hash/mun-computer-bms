@@ -176,8 +176,41 @@ let analyticsInstance: Analytics | null = null;
 let appCheckInstance: AppCheck | null = null;
 let initErrorMsg: string | null = null;
 
+function isBrowserPreviewOrLocalDev(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = String(window.location?.hostname || '').trim().toLowerCase();
+  const viteAppEnv = nonEmptyEnv(import.meta.env?.VITE_APP_ENV).toLowerCase();
+  if (viteAppEnv === 'preview' || viteAppEnv === 'local_dev' || viteAppEnv === 'development') {
+    return true;
+  }
+  if (viteAppEnv === 'production' || viteAppEnv === 'staging') {
+    return false;
+  }
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '[::1]' ||
+    host === '0.0.0.0' ||
+    /^ais-(dev|pre)-/i.test(host) ||
+    host.endsWith('.aistudio.google.com')
+  ) {
+    return true;
+  }
+  return Boolean(import.meta.env?.DEV);
+}
+
+const hasClientEmulatorHost = Boolean(nonEmptyEnv(import.meta.env?.VITE_FIREBASE_EMULATOR_HOST));
+const blockedProductionTarget =
+  isBrowserPreviewOrLocalDev() &&
+  !hasClientEmulatorHost &&
+  resolvedFirebaseConfig.projectId === TARGET_FIREBASE_PROJECT_ID;
+
 try {
-  if (resolvedFirebaseConfig.apiKey && resolvedFirebaseConfig.projectId) {
+  if (blockedProductionTarget) {
+    initErrorMsg =
+      `Blocked Production Firebase project "${TARGET_FIREBASE_PROJECT_ID}" in Preview/Local Development runtime without VITE_FIREBASE_EMULATOR_HOST.`;
+  } else if (resolvedFirebaseConfig.apiKey && resolvedFirebaseConfig.projectId) {
     const existingDefaultApp = getApps().find((a) => a.name === '[DEFAULT]');
     app =
       existingDefaultApp ??
@@ -294,6 +327,7 @@ export function getFirebaseRuntimeDiagnostics(): {
   authUid: string | null;
   authEmail: string | null;
   emailVerified: boolean | null;
+  blockedProductionTarget: boolean;
   initError: string | null;
 } {
   const user = authInstance?.currentUser ?? null;
@@ -312,6 +346,7 @@ export function getFirebaseRuntimeDiagnostics(): {
     authUid: nonAnonUser?.uid ?? null,
     authEmail: nonAnonUser?.email ?? null,
     emailVerified: nonAnonUser ? Boolean(nonAnonUser.emailVerified) : null,
+    blockedProductionTarget,
     initError: initErrorMsg,
   };
 }

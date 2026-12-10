@@ -125,30 +125,31 @@ test('Phase03Store SMS gateway runtime config supplies encrypted secret, route, 
   const { Phase03Store } = await import('../server/phase03Store.js');
   const originalFetch = globalThis.fetch;
   const originalEnv = { ...process.env };
-  process.env.NODE_ENV = 'production';
-  process.env.ALLOW_SANDBOX_OTP = 'false';
-  delete process.env.FAST2SMS_API_KEY;
-  delete process.env.FAST2SMS_TEMPLATE_ID;
-
-  const p3 = new Phase03Store();
-  p3.saveIntegrationCredential('SMS', 'runtime-encrypted-key');
-  const sms = p3.apiIntegrations.find((i) => i.channel === 'SMS')!;
-  sms.senderOrFrom = 'MUNCMP';
-  sms.smsRoute = 'dlt';
-  sms.dltTemplateId = '199887';
-
-  let capturedBody: any = null;
-  let capturedAuth = '';
-  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
-    capturedBody = init?.body ? JSON.parse(String(init.body)) : null;
-    capturedAuth = (init?.headers as Record<string, string>)?.authorization || '';
-    return new Response(
-      JSON.stringify({ return: true, request_id: 'req-runtime-003' }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } }
-    );
-  }) as typeof fetch;
-
   try {
+    process.env.NODE_ENV = 'production';
+    process.env.SESSION_SECRET = 'fast2sms-test-session-secret-0123456789';
+    process.env.ALLOW_SANDBOX_OTP = 'false';
+    delete process.env.FAST2SMS_API_KEY;
+    delete process.env.FAST2SMS_TEMPLATE_ID;
+
+    const p3 = new Phase03Store();
+    p3.saveIntegrationCredential('SMS', 'runtime-encrypted-key');
+    const sms = p3.apiIntegrations.find((i) => i.channel === 'SMS')!;
+    sms.senderOrFrom = 'MUNCMP';
+    sms.smsRoute = 'dlt';
+    sms.dltTemplateId = '199887';
+
+    let capturedBody: any = null;
+    let capturedAuth = '';
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedBody = init?.body ? JSON.parse(String(init.body)) : null;
+      capturedAuth = (init?.headers as Record<string, string>)?.authorization || '';
+      return new Response(
+        JSON.stringify({ return: true, request_id: 'req-runtime-003' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
     const res = await sendFast2SmsOtp({
       mobile: '9876543210',
       otp: '778899',
@@ -538,6 +539,7 @@ test('Unconfigured Fast2SMS strictly blocks sandbox OTP in production (even if A
 
     // Boot #2 verifies in production mode that the key saved by Test Connection is active for live OTP
     process.env.NODE_ENV = 'production';
+    process.env.SESSION_SECRET = 'fast2sms-test-prod-boot2-secret-0123456789';
     const store2 = new SecurityStore();
     const phase03_2 = new Phase03Store();
     store2.hydrateAuthSnapshot(secSnap2!);

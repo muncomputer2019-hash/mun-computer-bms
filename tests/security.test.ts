@@ -6,8 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { AddressInfo } from 'node:net';
 import * as OTPAuth from 'otpauth';
+import type { Firestore } from 'firebase-admin/firestore';
 import { decryptTotpSecret } from '../server/crypto';
 import { createApp } from '../server/app';
+import { setFirestoreTestAdapter } from '../server/firebaseAdminDb';
 import { SecurityStore } from '../server/securityStore';
 import { createTestUser, issueTestCaptcha, performFourLayerLogin } from './testAuthHelper';
 
@@ -1495,10 +1497,110 @@ test('24. Admin, Manager, and Staff complete 4-layer login and role-based Dashbo
   });
 });
 
+function createSecurityMemoryFirestoreDb(): Firestore {
+  const docsByCol: Record<string, Map<string, Record<string, unknown>>> = {};
+  const makeSnapshot = (colMap: Map<string, Record<string, unknown>>) => {
+    const entries = Array.from(colMap.entries());
+    return {
+      empty: entries.length === 0,
+      size: entries.length,
+      docs: entries.map(([id, data]) => ({ id, data: () => ({ ...data }) })),
+      forEach: (cb: (d: { id: string; data: () => Record<string, unknown> }) => void) => {
+        for (const [id, data] of entries) cb({ id, data: () => ({ ...data }) });
+      },
+    };
+  };
+  return {
+    collection: (name: string) => {
+      const colMap = docsByCol[name] ?? new Map<string, Record<string, unknown>>();
+      docsByCol[name] = colMap;
+      return {
+        doc: (id: string) => ({
+          id,
+          path: `${name}/${id}`,
+          get: async () => {
+            const val = colMap.get(id);
+            return { exists: val !== undefined, id, data: () => (val ? { ...val } : undefined) };
+          },
+          set: async (data: Record<string, unknown>) => {
+            colMap.set(id, { ...data });
+          },
+          delete: async () => {
+            colMap.delete(id);
+          },
+        }),
+        limit: () => ({ get: async () => makeSnapshot(colMap) }),
+        orderBy: () => ({
+          limit: () => ({ get: async () => makeSnapshot(colMap) }),
+          get: async () => makeSnapshot(colMap),
+        }),
+        get: async () => makeSnapshot(colMap),
+      };
+    },
+    batch: () => {
+      const ops: Array<() => void> = [];
+      return {
+        set: (ref: { path?: string; id: string }, data: Record<string, unknown>) => {
+          ops.push(() => {
+            const col = (ref.path || '').split('/')[0];
+            if (col) {
+              const colMap = docsByCol[col] ?? new Map<string, Record<string, unknown>>();
+              docsByCol[col] = colMap;
+              colMap.set(ref.id, { ...data });
+            }
+          });
+        },
+        delete: (ref: { path?: string; id: string }) => {
+          ops.push(() => {
+            const col = (ref.path || '').split('/')[0];
+            if (col) docsByCol[col]?.delete(ref.id);
+          });
+        },
+        commit: async () => {
+          for (const op of ops) op();
+        },
+      };
+    },
+    runTransaction: async <T>(
+      fn: (tx: {
+        get: (ref: { path?: string; id: string }) => Promise<{ exists: boolean; data: () => Record<string, unknown> | undefined }>;
+        set: (ref: { path?: string; id: string }, data: Record<string, unknown>) => void;
+      }) => Promise<T>
+    ): Promise<T> => {
+      const writes: Array<() => void> = [];
+      const out = await fn({
+        get: async (ref) => {
+          const col = (ref.path || '').split('/')[0];
+          const val = col ? docsByCol[col]?.get(ref.id) : undefined;
+          return { exists: val !== undefined, data: () => (val ? { ...val } : undefined) };
+        },
+        set: (ref, data) => {
+          writes.push(() => {
+            const col = (ref.path || '').split('/')[0];
+            if (col) {
+              const colMap = docsByCol[col] ?? new Map<string, Record<string, unknown>>();
+              docsByCol[col] = colMap;
+              colMap.set(ref.id, { ...data });
+            }
+          });
+        },
+      });
+      for (const w of writes) w();
+      return out;
+    },
+  } as unknown as Firestore;
+}
+
 test('25. Production serverless api/index handles prototype getter req.body, Buffer body, and returns 400 on malformed JSON', async () => {
   const originalEnv = { ...process.env };
+  const prevApp = (globalThis as Record<string, unknown>).__munApp;
+  const prevStore = (globalThis as Record<string, unknown>).__munStore;
+  (globalThis as Record<string, unknown>).__munApp = undefined;
+  (globalThis as Record<string, unknown>).__munStore = undefined;
   process.env.NODE_ENV = 'production';
   process.env.VERCEL = '1';
+  process.env.SESSION_SECRET = 'test-25-production-session-secret-0123456789abcdef';
+  setFirestoreTestAdapter(createSecurityMemoryFirestoreDb());
 
   const { default: serverlessHandler } = await import('../api/index.js');
 
@@ -1562,7 +1664,10 @@ test('25. Production serverless api/index handles prototype getter req.body, Buf
     const badJson = (await badJsonRes.json()) as any;
     assert.equal(badJson.success, false);
   } finally {
+    setFirestoreTestAdapter(null);
     process.env = originalEnv;
+    (globalThis as Record<string, unknown>).__munApp = prevApp;
+    (globalThis as Record<string, unknown>).__munStore = prevStore;
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
@@ -1576,10 +1681,12 @@ test('26. Serverless api/index cold-start fast CAPTCHA issues valid signed cap1 
   (globalThis as Record<string, unknown>).__munStore = undefined;
   process.env.NODE_ENV = 'production';
   process.env.VERCEL = '1';
+  process.env.SESSION_SECRET = 'test-26-production-session-secret-0123456789abcdef';
   process.env.ALLOW_SANDBOX_OTP = 'false';
   process.env.FAST2SMS_API_KEY = 'mock-live-fast2sms-key-test26';
   process.env.FAST2SMS_TEMPLATE_ID = '232252';
   process.env.FAST2SMS_SENDER_ID = 'MUNCMP';
+  setFirestoreTestAdapter(createSecurityMemoryFirestoreDb());
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
@@ -1652,6 +1759,7 @@ test('26. Serverless api/index cold-start fast CAPTCHA issues valid signed cap1 
     assert.equal(verifyJson.data?.nextStep, 'SMS_OTP');
     assert.equal(verifyJson.data?.sandboxOtpPreview, undefined);
   } finally {
+    setFirestoreTestAdapter(null);
     globalThis.fetch = realFetch;
     process.env = originalEnv;
     (globalThis as Record<string, unknown>).__munApp = prevApp;

@@ -321,6 +321,7 @@ test('1 & 5-6. Spoofed XFF ignored by Express app & Vercel CAPTCHA fast-path enf
     (globalThis as Record<string, unknown>).__munStore = undefined;
     process.env.NODE_ENV = 'production';
     process.env.VERCEL = '1';
+    process.env.SESSION_SECRET = 'step5-test-production-session-secret-0123456789';
     setGlobalRateLimitBackendForTests(sharedBackend);
 
     const { default: serverlessHandler } = await import('../api/index.js');

@@ -5,6 +5,7 @@ import {
   resolveFast2SmsEnvDefaultTemplateId,
   resolveFast2SmsEnvTemplateId,
 } from './smsDefaults.js';
+import { isExplicitProductionEnv } from './runtimeEnv.js';
 
 export type { Fast2SmsTemplatePurpose } from './smsDefaults.js';
 export type Fast2SmsRoute = 'dlt' | 'dlt_manual' | 'otp' | 'q';
@@ -152,11 +153,7 @@ export function isFast2SmsConfigured(runtime?: Fast2SmsRuntimeConfig): boolean {
 }
 
 export function isProductionRuntime(): boolean {
-  return (
-    process.env.NODE_ENV === 'production' ||
-    process.env.VERCEL_ENV === 'production' ||
-    process.env.APP_ENV === 'production'
-  );
+  return isExplicitProductionEnv();
 }
 
 export function isSandboxOtpAllowed(): boolean {

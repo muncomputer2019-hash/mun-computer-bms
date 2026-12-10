@@ -26,7 +26,18 @@ import {
   type RateLimitBackend,
   type RateLimitPolicyScope,
 } from './rateLimiter.js';
-import { getServerSecret } from './captchaCrypto.js';
+import {
+  getServerSecret,
+  hasConfiguredServerSecret,
+  isUsingDevServerSecretFallback,
+} from './captchaCrypto.js';
+import {
+  getRuntimeEnvironment,
+  isEphemeralDevAuthAllowed,
+  isExplicitProductionEnv,
+  isPreviewEnv,
+  isStagingEnv,
+} from './runtimeEnv.js';
 import {
   ALL_MODULES,
   ALL_PERMISSION_TYPES,
@@ -47,6 +58,7 @@ import {
   sendFast2SmsTemplateMessage,
 } from './fast2smsService.js';
 import {
+  assertAuthoritativeAuthPersistenceAsync,
   assertRequiredAdminFirestoreWrite,
   checkFirebaseConnectionHealth,
   consumeOtpChallengeInFirebase,
@@ -57,12 +69,15 @@ import {
   hydrateAuthStateFromFirebase,
   hydratePhase03IntegrationsFromFirebase,
   inspectOtpChallengeInFirebase,
+  isAuthoritativeAuthPersistenceAvailable,
+  isAuthoritativeFirestoreRequired,
   isFirebaseAdminActive,
   isTestRuntimeWithoutEmulator,
   logSafeFirestoreSyncError,
   markNotificationReadInFirebase,
   preloadFirebaseAdminModules,
   purgeDemoDataFromFirebaseAdmin,
+  refreshUserRecordFromFirebase,
   syncSessionRecordToFirebase,
   syncUserRecordToFirebase,
   type VerifiedFirestoreUserProfile,
@@ -205,9 +220,14 @@ function apiError(
   status = 400,
   errors?: Record<string, string[]>
 ) {
+  const explicitCode =
+    errors && Array.isArray(errors.code) && typeof errors.code[0] === 'string'
+      ? errors.code[0]
+      : undefined;
   return res.status(status).json({
     success: false,
     message,
+    ...(explicitCode ? { code: explicitCode, error: { code: explicitCode, message } } : {}),
     data: null,
     meta: {
       timestamp: new Date().toISOString(),
@@ -1141,6 +1161,20 @@ export function createApp(
   // Authentication & Session Expiration Middleware
   const remoteSessionCheckAt = new Map<string, number>();
   const requireAuth = async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      await assertAuthoritativeAuthPersistenceAsync('requireAuth');
+    } catch (err) {
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      const code =
+        err instanceof FirestorePersistenceError ? err.code : 'AUTH_PERSISTENCE_UNAVAILABLE';
+      return apiError(
+        res,
+        err instanceof Error ? err.message : 'Authoritative authentication persistence is unavailable.',
+        status,
+        { code: [code] }
+      );
+    }
+
     const resolved = resolveSessionFromRequest(req);
     if (!resolved.ok) {
       return apiError(res, resolved.message, resolved.status);
@@ -1311,7 +1345,7 @@ export function createApp(
     const xfProto = req?.headers?.['x-forwarded-proto'];
     const forwardedHttps =
       typeof xfProto === 'string' && xfProto.split(',')[0].trim().toLowerCase() === 'https';
-    return Boolean(req?.secure || forwardedHttps || process.env.NODE_ENV === 'production');
+    return Boolean(req?.secure || forwardedHttps || isExplicitProductionEnv() || isStagingEnv());
   };
 
   const setSessionCookies = (
@@ -1434,17 +1468,32 @@ export function createApp(
         : fbHealth.projectId === 'appmuncomputerorg' && fbHealth.firestoreDatabaseId === '(default)'
     );
     const encValidation = validateEncryptionConfiguration();
-    let sessionSecretConfigured = false;
+    const runtimeEnvironment = getRuntimeEnvironment();
+    const ephemeralDevAuthAllowed = isEphemeralDevAuthAllowed();
+    const authPersistenceRequired = isAuthoritativeFirestoreRequired();
+    const authPersistenceAvailable = isAuthoritativeAuthPersistenceAvailable();
+    const sessionSecretConfigured = hasConfiguredServerSecret();
+    const sessionSecretUsingDevFallback = isUsingDevServerSecretFallback();
+    const firebasePersistenceActive = isFirebaseAdminActive();
+    let activeServerSecretReady = false;
     try {
-      sessionSecretConfigured = Boolean(getServerSecret());
+      activeServerSecretReady = Boolean(getServerSecret());
     } catch {
-      sessionSecretConfigured = false;
+      activeServerSecretReady = false;
     }
     const fast2smsConfigured = isFast2SmsConfigured(smsCfg);
     const fast2smsTemplateConfigured = Boolean(smsCfg.dltTemplateId);
     const configWarnings: string[] = [];
     if (!sessionSecretConfigured) {
-      configWarnings.push('SESSION_SECRET (or JWT_SECRET) is missing in production environment variables.');
+      if (isExplicitProductionEnv() || isStagingEnv() || isPreviewEnv() || !activeServerSecretReady) {
+        configWarnings.push(
+          `SESSION_SECRET (or JWT_SECRET) is missing in ${runtimeEnvironment} environment variables.`
+        );
+      } else if (sessionSecretUsingDevFallback) {
+        configWarnings.push(
+          'SESSION_SECRET is not set; using development fallback secret for isolated local execution.'
+        );
+      }
     }
     for (const encErr of encValidation.errors) {
       if (
@@ -1453,6 +1502,11 @@ export function createApp(
       ) {
         configWarnings.push(encErr);
       }
+    }
+    if (authPersistenceRequired && !authPersistenceAvailable) {
+      configWarnings.push(
+        `Authoritative Firestore persistence is required in ${runtimeEnvironment} runtime but unavailable.`
+      );
     }
     if (!fbHealth.adminInitialized) {
       configWarnings.push(
@@ -1480,6 +1534,11 @@ export function createApp(
       appVersion: buildInfo.version,
       buildId: buildInfo.buildId,
       builtAt: buildInfo.builtAt,
+      runtimeEnvironment,
+      ephemeralDevAuthAllowed,
+      authPersistenceRequired,
+      authPersistenceAvailable,
+      firebasePersistenceActive,
       firebaseAuthRemoved: true,
       firebaseProjectId: fbHealth.projectId,
       firebaseDatabaseId: fbHealth.firestoreDatabaseId,
@@ -1492,6 +1551,7 @@ export function createApp(
       firebaseAdminError: fbHealth.error,
       firebasePreferRestActive: adminSummary.preferRestActive,
       sessionSecretConfigured,
+      sessionSecretUsingDevFallback,
       encryptionConfigValid: encValidation.valid,
       totpEncryptionKeyConfigured: encValidation.activeTotpKeySource === 'TOTP_ENCRYPTION_KEY',
       totpKeyPrecedenceSource: encValidation.activeTotpKeySource,
@@ -2116,7 +2176,8 @@ export function createApp(
         return apiError(
           res,
           err instanceof Error ? err.message : 'Unable to persist new user to Cloud Firestore.',
-          status
+          status,
+          err instanceof FirestorePersistenceError ? { code: [err.code] } : undefined
         );
       }
       persistSecurityState();
@@ -2188,8 +2249,24 @@ export function createApp(
   });
 
   app.put('/api/users/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      await assertAuthoritativeAuthPersistenceAsync('users-update');
+    } catch (err) {
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      const code =
+        err instanceof FirestorePersistenceError ? err.code : 'AUTH_PERSISTENCE_UNAVAILABLE';
+      return apiError(
+        res,
+        err instanceof Error ? err.message : 'Authoritative authentication persistence is unavailable.',
+        status,
+        { code: [code] }
+      );
+    }
     const actor = req.authUser!;
-    const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
+    const target =
+      (await refreshUserRecordFromFirebase(store, req.params.id)) ??
+      store.findUserByUserId(req.params.id) ??
+      store.findUserByNumericId(Number(req.params.id));
     if (!target) return apiError(res, 'User not found.', 404);
 
     const isSelf = actor.userId === target.userId;
@@ -2276,7 +2353,8 @@ export function createApp(
       return apiError(
         res,
         err instanceof Error ? err.message : 'Unable to persist user profile update to Cloud Firestore.',
-        status
+        status,
+        err instanceof FirestorePersistenceError ? { code: [err.code] } : undefined
       );
     }
     persistSecurityState();
@@ -2312,8 +2390,11 @@ export function createApp(
     requireAuth,
     async (req: AuthedRequest, res) => {
     try {
+      await assertAuthoritativeAuthPersistenceAsync('users-change-password');
       const actor = req.authUser!;
-      const target = store.findUserByUserId(req.params.id);
+      const target =
+        (await refreshUserRecordFromFirebase(store, req.params.id)) ??
+        store.findUserByUserId(req.params.id);
       if (!target || target.userId !== actor.userId) {
         return apiError(res, 'You may only change your own password here.', 403);
       }
@@ -2501,7 +2582,8 @@ export function createApp(
       return apiError(
         res,
         err instanceof Error ? err.message : 'Unable to persist password change to Cloud Firestore.',
-        status
+        status,
+        err instanceof FirestorePersistenceError ? { code: [err.code] } : undefined
       );
     }
 
@@ -2588,12 +2670,15 @@ export function createApp(
     requirePermission('users', 'EDIT'),
     async (req: AuthedRequest, res) => {
       try {
+        await assertAuthoritativeAuthPersistenceAsync('users-set-password');
         const actor = req.authUser!;
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, 'users', 'MANAGE')) {
         return apiError(res, 'Forbidden: users.MANAGE or Master Admin authority required to set another user password.', 403);
       }
       const target =
-        store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
+        (await refreshUserRecordFromFirebase(store, req.params.id)) ??
+        store.findUserByUserId(req.params.id) ??
+        store.findUserByNumericId(Number(req.params.id));
       if (!target) return apiError(res, 'User not found.', 404);
       if (target.userId === actor.userId) {
         return apiError(
@@ -2700,7 +2785,8 @@ export function createApp(
         return apiError(
           res,
           err instanceof Error ? err.message : 'Unable to persist admin password update to Cloud Firestore.',
-          status
+          status,
+          err instanceof FirestorePersistenceError ? { code: [err.code] } : undefined
         );
       }
 
@@ -2773,8 +2859,24 @@ export function createApp(
     requireAuth,
     requirePermission('users', 'EDIT'),
     async (req: AuthedRequest, res) => {
+      try {
+        await assertAuthoritativeAuthPersistenceAsync('users-status');
+      } catch (err) {
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        const code =
+          err instanceof FirestorePersistenceError ? err.code : 'AUTH_PERSISTENCE_UNAVAILABLE';
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Authoritative authentication persistence is unavailable.',
+          status,
+          { code: [code] }
+        );
+      }
       const actor = req.authUser!;
-      const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
+      const target =
+        (await refreshUserRecordFromFirebase(store, req.params.id)) ??
+        store.findUserByUserId(req.params.id) ??
+        store.findUserByNumericId(Number(req.params.id));
       if (!target) return apiError(res, 'User not found.', 404);
 
       if (store.isMasterAdminUser(target)) {
@@ -2851,7 +2953,8 @@ export function createApp(
         return apiError(
           res,
           err instanceof Error ? err.message : 'Unable to persist account status update to Cloud Firestore.',
-          status
+          status,
+          err instanceof FirestorePersistenceError ? { code: [err.code] } : undefined
         );
       }
       persistSecurityState();
@@ -2899,11 +3002,27 @@ export function createApp(
     requireAuth,
     requirePermission('users', 'DELETE'),
     async (req: AuthedRequest, res) => {
+      try {
+        await assertAuthoritativeAuthPersistenceAsync('users-deactivate');
+      } catch (err) {
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        const code =
+          err instanceof FirestorePersistenceError ? err.code : 'AUTH_PERSISTENCE_UNAVAILABLE';
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Authoritative authentication persistence is unavailable.',
+          status,
+          { code: [code] }
+        );
+      }
       const actor = req.authUser!;
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, 'users', 'MANAGE')) {
         return apiError(res, 'Forbidden: users.MANAGE or Master Admin authority required to deactivate accounts.', 403);
       }
-      const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
+      const target =
+        (await refreshUserRecordFromFirebase(store, req.params.id)) ??
+        store.findUserByUserId(req.params.id) ??
+        store.findUserByNumericId(Number(req.params.id));
       if (!target) return apiError(res, 'User not found.', 404);
       if (store.isMasterAdminUser(target) || store.isProtectedCoreUser(target)) {
         store.addSecurityLog({
@@ -2956,7 +3075,8 @@ export function createApp(
         return apiError(
           res,
           err instanceof Error ? err.message : 'Unable to persist account deactivation to Cloud Firestore.',
-          status
+          status,
+          err instanceof FirestorePersistenceError ? { code: [err.code] } : undefined
         );
       }
 

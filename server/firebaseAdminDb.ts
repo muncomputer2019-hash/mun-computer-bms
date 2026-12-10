@@ -27,6 +27,12 @@ import {
 import { AuthChallenge, OtpChallenge, SecurityLogRecord, ServerSession, ServerUser } from './types.js';
 import { redactSensitiveErrorText } from './captchaCrypto.js';
 import {
+  getRuntimeEnvironment,
+  isEphemeralDevAuthAllowed,
+  isLocalDevEnv,
+  isPreviewEnv,
+} from './runtimeEnv.js';
+import {
   ALLOWED_STORAGE_ROOTS,
   buildPrivateStorageFileUrl,
   isSafeCustomerPhotoUrl,
@@ -35,6 +41,7 @@ import {
 } from '../shared/photoPolicy.js';
 
 export { TARGET_FIREBASE_STORAGE_BUCKET };
+export const PRODUCTION_FIREBASE_PROJECT_ID = 'appmuncomputerorg';
 export let ENABLE_FIREBASE_STORAGE = false;
 
 type FirebaseAppModule = typeof import('firebase-admin/app');
@@ -93,8 +100,13 @@ export interface FirebaseStorageTestAdapter {
   bucket(name?: string): FirebaseStorageBucketLike;
 }
 
-let testFirestoreAdapter: Firestore | null = null;
-let testStorageAdapter: FirebaseStorageTestAdapter | null = null;
+const globalStoreRef = globalThis as typeof globalThis & {
+  __munFirestoreTestAdapter?: Firestore | null;
+  __munStorageTestAdapter?: FirebaseStorageTestAdapter | null;
+};
+
+let testStorageAdapter: FirebaseStorageTestAdapter | null =
+  globalStoreRef.__munStorageTestAdapter ?? null;
 let lastStorageVerifyCache: {
   bucketName: string;
   verified: boolean;
@@ -103,21 +115,22 @@ let lastStorageVerifyCache: {
 } | null = null;
 
 export function setFirestoreTestAdapter(adapter: Firestore | null): void {
-  testFirestoreAdapter = adapter;
+  globalStoreRef.__munFirestoreTestAdapter = adapter;
 }
 
 export function getFirestoreTestAdapter(): Firestore | null {
-  return testFirestoreAdapter;
+  return globalStoreRef.__munFirestoreTestAdapter ?? null;
 }
 
 export function setStorageTestAdapter(adapter: FirebaseStorageTestAdapter | null): void {
   testStorageAdapter = adapter;
+  globalStoreRef.__munStorageTestAdapter = adapter;
   lastStorageVerifyCache = null;
   ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(adapter || storageInstance);
 }
 
 export function getStorageTestAdapter(): FirebaseStorageTestAdapter | null {
-  return testStorageAdapter;
+  return globalStoreRef.__munStorageTestAdapter ?? testStorageAdapter;
 }
 
 export function resetFirebaseStorageHealthCache(): void {
@@ -133,13 +146,82 @@ export function isBackendStoragePolicyEnabled(): boolean {
 }
 
 export function isTestRuntimeWithoutEmulator(): boolean {
-  if (testFirestoreAdapter) {
+  if (getFirestoreTestAdapter()) {
     return false;
   }
   return (
-    (process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT)) &&
+    getRuntimeEnvironment() === 'test' &&
     !process.env.FIRESTORE_EMULATOR_HOST
   );
+}
+
+export function isAuthoritativeFirestoreRequired(): boolean {
+  if (getFirestoreTestAdapter() || process.env.FIRESTORE_EMULATOR_HOST) {
+    return true;
+  }
+  return !isEphemeralDevAuthAllowed();
+}
+
+export function isAuthoritativeAuthPersistenceAvailable(): boolean {
+  if (getFirestoreTestAdapter()) {
+    return true;
+  }
+  const init = ensureFirebaseAdminInitialized();
+  return Boolean(init.enabled && init.firestore);
+}
+
+export function buildAuthoritativeAuthPersistenceError(
+  context = 'authentication'
+): FirestorePersistenceError {
+  const runtimeEnv = getRuntimeEnvironment();
+  const safeReason = lastInitError ? ` (${redactSensitiveErrorText(lastInitError)})` : '';
+  return new FirestorePersistenceError(
+    `Authoritative Firestore persistence is unavailable for ${context} in "${runtimeEnv}" environment${safeReason}. Authentication fails closed without ephemeral starter accounts.`,
+    503,
+    'AUTH_PERSISTENCE_UNAVAILABLE'
+  );
+}
+
+export function assertAuthoritativeAuthPersistence(context = 'authentication'): void {
+  if (!isAuthoritativeFirestoreRequired()) {
+    return;
+  }
+  if (!isAuthoritativeAuthPersistenceAvailable()) {
+    throw buildAuthoritativeAuthPersistenceError(context);
+  }
+}
+
+export async function assertAuthoritativeAuthPersistenceAsync(
+  context = 'authentication'
+): Promise<void> {
+  if (!isAuthoritativeFirestoreRequired()) {
+    return;
+  }
+  if (!getFirestoreTestAdapter()) {
+    await preloadFirebaseAdminModules();
+  }
+  if (!isAuthoritativeAuthPersistenceAvailable()) {
+    throw buildAuthoritativeAuthPersistenceError(context);
+  }
+}
+
+export function resetFirebaseAdminInitStateForTests(): void {
+  if (getRuntimeEnvironment() !== 'test' && !process.env.NODE_TEST_CONTEXT) {
+    return;
+  }
+  initialized = false;
+  initAttempted = false;
+  adminAppInstance = null;
+  firestoreInstance = null;
+  storageInstance = null;
+  resolvedAuthMode = 'unconfigured';
+  resolvedProjectId = '';
+  resolvedDbId = '(default)';
+  resolvedStorageBucket = '';
+  lastInitError = null;
+  resolvedPreferRest = false;
+  cachedServiceAccount = null;
+  preloadPromise = null;
 }
 
 const preloadedRuntimeModules: {
@@ -533,7 +615,7 @@ export function validateAdminTargetProjectAlignment(
 }
 
 function shouldUseApplicationDefaultCredentials(): boolean {
-  if (process.env.NODE_ENV === 'test' && !process.env.FIRESTORE_EMULATOR_HOST) {
+  if (getRuntimeEnvironment() === 'test' && !process.env.FIRESTORE_EMULATOR_HOST) {
     return (process.env.FIREBASE_USE_ADC || '').trim().toLowerCase() === 'true';
   }
   return Boolean(
@@ -549,17 +631,19 @@ export function ensureFirebaseAdminInitialized(): {
   firestore: Firestore | null;
   storage: Storage | null;
 } {
-  if (testFirestoreAdapter) {
-    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter || storageInstance);
+  const activeTestAdapter = getFirestoreTestAdapter();
+  const activeStorageAdapter = getStorageTestAdapter();
+  if (activeTestAdapter) {
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(activeStorageAdapter || storageInstance);
     return {
       enabled: true,
       app: adminAppInstance,
-      firestore: testFirestoreAdapter,
-      storage: (testStorageAdapter as unknown as Storage) ?? storageInstance,
+      firestore: activeTestAdapter,
+      storage: (activeStorageAdapter as unknown as Storage) ?? storageInstance,
     };
   }
   if (initAttempted) {
-    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter || storageInstance);
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(activeStorageAdapter || storageInstance);
     return {
       enabled: initialized,
       app: adminAppInstance,
@@ -594,7 +678,7 @@ export function ensureFirebaseAdminInitialized(): {
     lastInitError = alignmentCheck.error || 'Mismatched Firebase Admin project configuration.';
     initialized = false;
     storageInstance = null;
-    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter);
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(activeStorageAdapter);
     return { enabled: false, app: null, firestore: null, storage: null };
   }
 
@@ -605,10 +689,27 @@ export function ensureFirebaseAdminInitialized(): {
   const firestoreDbId = resolveFirestoreDatabaseId(candidateProjectId);
   resolvedDbId = firestoreDbId || '(default)';
 
+  const runtimeEnv = getRuntimeEnvironment();
+  const hasEmulator = Boolean((process.env.FIRESTORE_EMULATOR_HOST || '').trim());
+  if (
+    (runtimeEnv === 'preview' || runtimeEnv === 'local_dev') &&
+    !hasEmulator &&
+    candidateProjectId === PRODUCTION_FIREBASE_PROJECT_ID
+  ) {
+    resolvedAuthMode = 'unconfigured';
+    initialized = false;
+    adminAppInstance = null;
+    firestoreInstance = null;
+    storageInstance = null;
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(activeStorageAdapter);
+    lastInitError = `Blocked connection to Production Firebase project (${PRODUCTION_FIREBASE_PROJECT_ID}) from ${runtimeEnv} environment without FIRESTORE_EMULATOR_HOST. Use an isolated staging/dev Firebase project or Firestore Emulator.`;
+    return { enabled: false, app: null, firestore: null, storage: null };
+  }
+
   if (!serviceAccount && !useAdc) {
     resolvedAuthMode = 'unconfigured';
     storageInstance = null;
-    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(testStorageAdapter);
+    ENABLE_FIREBASE_STORAGE = isBackendStoragePolicyEnabled() && Boolean(activeStorageAdapter);
     return { enabled: false, app: null, firestore: null, storage: null };
   }
 
@@ -739,7 +840,10 @@ export async function assertRequiredAdminFirestoreWrite(
   context: string,
   writeFn: () => Promise<unknown>
 ): Promise<void> {
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError(context);
+    }
     return;
   }
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -770,12 +874,16 @@ export async function assertRequiredAdminFirestoreWrite(
 }
 
 export async function requireAdminFirestore(area = 'operation'): Promise<Firestore> {
-  if (testFirestoreAdapter) {
-    return testFirestoreAdapter;
+  const activeTestAdapter = getFirestoreTestAdapter();
+  if (activeTestAdapter) {
+    return activeTestAdapter;
   }
   await preloadFirebaseAdminModules();
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   if (!enabled || !firestore) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError(area);
+    }
     throw new FirestorePersistenceError(
       lastInitError ||
         `Cloud Firestore Admin SDK is not initialized (${area}). Configure Firebase Admin credentials/ADC.`,
@@ -787,7 +895,7 @@ export async function requireAdminFirestore(area = 'operation'): Promise<Firesto
 }
 
 export function isFirebaseAdminActive(): boolean {
-  if (testFirestoreAdapter) return true;
+  if (getFirestoreTestAdapter()) return true;
   return ensureFirebaseAdminInitialized().enabled;
 }
 
@@ -801,13 +909,14 @@ export function getFirebaseAdminFirestore(): Firestore | null {
 
 export function getFirebaseAdminStorage(): Storage | null {
   if (!isBackendStoragePolicyEnabled()) return null;
-  if (testStorageAdapter) return testStorageAdapter as unknown as Storage;
+  const activeStorageAdapter = getStorageTestAdapter();
+  if (activeStorageAdapter) return activeStorageAdapter as unknown as Storage;
   return ensureFirebaseAdminInitialized().storage;
 }
 
 export function isFirebaseStorageInitialized(): boolean {
   if (!isBackendStoragePolicyEnabled()) return false;
-  if (testStorageAdapter) return true;
+  if (getStorageTestAdapter()) return true;
   return Boolean(ensureFirebaseAdminInitialized().storage);
 }
 
@@ -823,6 +932,13 @@ export async function verifyFirebaseIdToken(
   try {
     await preloadFirebaseAdminModules();
     const cfg = getResolvedFirebaseAdminConfig();
+    if (
+      (isPreviewEnv() || isLocalDevEnv()) &&
+      !process.env.FIRESTORE_EMULATOR_HOST &&
+      cfg.projectId === PRODUCTION_FIREBASE_PROJECT_ID
+    ) {
+      return null;
+    }
     const { app } = ensureFirebaseAdminInitialized();
     if (!app && !cfg.projectId) {
       return null;
@@ -915,6 +1031,13 @@ export async function fetchFirestoreUserDocWithIdToken(
 
   const cfg = getResolvedFirebaseAdminConfig();
   if (!cfg.projectId) return null;
+  if (
+    (isPreviewEnv() || isLocalDevEnv()) &&
+    !process.env.FIRESTORE_EMULATOR_HOST &&
+    cfg.projectId === PRODUCTION_FIREBASE_PROJECT_ID
+  ) {
+    return null;
+  }
 
   try {
     const dbId = cfg.firestoreDatabaseId || '(default)';
@@ -1452,7 +1575,7 @@ export async function syncUserRecordToFirebase(
   user: ServerUser,
   opts?: { allowTotpReset?: boolean }
 ): Promise<void> {
-  if (isTestRuntimeWithoutEmulator()) return;
+  if (!isFirebaseAdminActive() && !isAuthoritativeFirestoreRequired()) return;
   const firestore = await requireAdminFirestore('auth user write');
 
   const normalizedUserId = normalizeAuthUserId(user.userId) || String(user.userId || '').trim();
@@ -1555,7 +1678,7 @@ export async function syncUserRecordToFirebase(
 }
 
 export async function syncSessionRecordToFirebase(session: ServerSession): Promise<void> {
-  if (isTestRuntimeWithoutEmulator()) return;
+  if (!isFirebaseAdminActive() && !isAuthoritativeFirestoreRequired()) return;
   const firestore = await requireAdminFirestore('auth session write');
 
   const safeKey = sanitizeKey(session.tokenHash);
@@ -1585,8 +1708,17 @@ export async function syncSessionRecordToFirebase(session: ServerSession): Promi
 }
 
 async function getActiveSecurityChallengeFirestore(): Promise<Firestore | null> {
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) return null;
-  await preloadFirebaseAdminModules();
+  if (!getFirestoreTestAdapter()) {
+    await preloadFirebaseAdminModules();
+  }
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError('auth challenge');
+    }
+    return null;
+  }
+  const activeTestAdapter = getFirestoreTestAdapter();
+  if (activeTestAdapter) return activeTestAdapter;
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   return enabled && firestore ? firestore : null;
 }
@@ -1631,7 +1763,7 @@ export async function consumeCaptchaNonceInFirebase(
 }
 
 export async function syncAuthChallengeToFirebase(challenge: AuthChallenge): Promise<void> {
-  if (isTestRuntimeWithoutEmulator()) return;
+  if (!isFirebaseAdminActive() && !isAuthoritativeFirestoreRequired()) return;
   const firestore = await requireAdminFirestore('auth challenge write');
 
   const safeId = toFirestoreChallengeDocId('ac', challenge.id);
@@ -2099,13 +2231,17 @@ function applyFirestoreUserRecord(
 
     const recPwdTime = Date.parse(String(rec.passwordChangedAt || ''));
     const curPwdTime = Date.parse(String(existing.passwordChangedAt || ''));
+    const pwdTimestampMatchesOrNewer =
+      !Number.isFinite(curPwdTime) ||
+      (Number.isFinite(recPwdTime) && recPwdTime > curPwdTime) ||
+      (Number.isFinite(recPwdTime) &&
+        recPwdTime === curPwdTime &&
+        typeof rec.passwordHash === 'string' &&
+        rec.passwordHash.length > 0 &&
+        rec.passwordHash !== existing.passwordHash);
     const canOverwritePassword = existingChanged
-      ? !recIsSeed &&
-        (!Number.isFinite(curPwdTime) ||
-          (Number.isFinite(recPwdTime) && recPwdTime > curPwdTime))
-      : recHasChangedPwd ||
-        !Number.isFinite(curPwdTime) ||
-        (Number.isFinite(recPwdTime) && recPwdTime > curPwdTime);
+      ? !recIsSeed && pwdTimestampMatchesOrNewer
+      : recHasChangedPwd || pwdTimestampMatchesOrNewer;
 
     if (canOverwritePassword) {
       if (typeof rec.passwordHash === 'string' && rec.passwordHash) {
@@ -2143,13 +2279,31 @@ function applyFirestoreUserRecord(
       existing.recoveryCodeHashes = rec.recoveryCodeHashes;
     }
     if (rec.status) existing.status = rec.status;
+    const isProtectedDesignatedAccount =
+      upperId === 'MC2627110001' || upperId === 'MC2627110002';
     const normalizedExistingMobile =
       typeof rec.mobile === 'string'
         ? rec.mobile.trim()
         : typeof rec.mobile === 'number'
           ? String(rec.mobile).trim()
           : '';
-    if (normalizedExistingMobile && !existing.mobile) {
+    if (!isProtectedDesignatedAccount) {
+      if (typeof rec.fullName === 'string' && rec.fullName.trim()) {
+        existing.fullName = rec.fullName.trim();
+      }
+      if (typeof rec.email === 'string' && rec.email.trim()) {
+        const cleanEmail = rec.email.trim();
+        if (cleanEmail.toLowerCase() !== SINGLE_DESIGNATED_ADMIN_EMAIL) {
+          existing.email = cleanEmail;
+        }
+      }
+      if (normalizedExistingMobile) {
+        existing.mobile = normalizedExistingMobile;
+      }
+      if (typeof rec.role === 'string' && rec.role.trim()) {
+        existing.role = (rec.role === 'ADMIN' ? 'STAFF' : rec.role) as ServerUser['role'];
+      }
+    } else if (normalizedExistingMobile && !existing.mobile) {
       existing.mobile = normalizedExistingMobile;
     }
     if (typeof rec.firebaseUid === 'string' && rec.firebaseUid && !existing.firebaseUid) {
@@ -2333,6 +2487,30 @@ function applyFirestoreUserRecord(
   return undefined;
 }
 
+function doesUserMatchIdentifier(user: ServerUser, cleanIdentifier: string): boolean {
+  const clean = cleanIdentifier.trim();
+  if (!clean) return false;
+  const upperNormalized = normalizeAuthUserId(clean);
+  if (normalizeAuthUserId(user.userId) === upperNormalized) {
+    return true;
+  }
+  if (user.email && user.email.trim().toLowerCase() === clean.toLowerCase()) {
+    return true;
+  }
+  const cleanDigits = clean.replace(/\D/g, '');
+  if (cleanDigits.length >= 10 && user.mobile) {
+    const userDigits = String(user.mobile).replace(/\D/g, '');
+    if (userDigits.length >= 10 && userDigits.slice(-10) === cleanDigits.slice(-10)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findLocalUserByIdentifier(users: ServerUser[], cleanIdentifier: string): ServerUser | undefined {
+  return users.find((u) => doesUserMatchIdentifier(u, cleanIdentifier));
+}
+
 export async function refreshUserRecordFromFirebase(
   target: { users: ServerUser[] },
   userId: string
@@ -2341,12 +2519,23 @@ export async function refreshUserRecordFromFirebase(
   if (!cleanId) return undefined;
   const upperId = normalizeAuthUserId(cleanId);
   const localMatch = target.users.find((u) => normalizeAuthUserId(u.userId) === upperId);
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+  if (!getFirestoreTestAdapter()) {
+    await preloadFirebaseAdminModules();
+  }
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError('auth user lookup');
+    }
     return localMatch;
   }
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return localMatch;
+  const activeTestAdapter = getFirestoreTestAdapter();
+  const firestore = activeTestAdapter ?? ensureFirebaseAdminInitialized().firestore;
+  if (!firestore) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError('auth user lookup');
+    }
+    return localMatch;
+  }
 
   try {
     let snap = await firestore.collection('auth_users').doc(sanitizeKey(upperId)).get();
@@ -2361,11 +2550,93 @@ export async function refreshUserRecordFromFirebase(
   }
 }
 
+export async function findAndRefreshUserByIdentifierFromFirebase(
+  target: { users: ServerUser[] },
+  rawIdentifier: string
+): Promise<ServerUser | undefined> {
+  const clean = String(rawIdentifier || '').trim();
+  if (!clean) return undefined;
+  const localMatch = findLocalUserByIdentifier(target.users, clean);
+  if (!getFirestoreTestAdapter()) {
+    await preloadFirebaseAdminModules();
+  }
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError('auth identifier lookup');
+    }
+    return localMatch;
+  }
+
+  if (localMatch) {
+    const refreshed = await refreshUserRecordFromFirebase(target, localMatch.userId);
+    if (refreshed && doesUserMatchIdentifier(refreshed, clean)) {
+      return refreshed;
+    }
+  }
+
+  const activeTestAdapter = getFirestoreTestAdapter();
+  const firestore = activeTestAdapter ?? ensureFirebaseAdminInitialized().firestore;
+  if (!firestore) {
+    throw buildAuthoritativeAuthPersistenceError('auth identifier lookup');
+  }
+
+  try {
+    const cleanDigits = clean.replace(/\D/g, '');
+    const isLikelyUserId = !clean.includes('@') && cleanDigits.length < 10;
+    if (isLikelyUserId || /^mc/i.test(clean)) {
+      const upperId = normalizeAuthUserId(clean);
+      let snap = await firestore.collection('auth_users').doc(sanitizeKey(upperId)).get();
+      if (!snap.exists && clean !== upperId) {
+        snap = await firestore.collection('auth_users').doc(sanitizeKey(clean)).get();
+      }
+      if (snap.exists) {
+        const applied = applyFirestoreUserRecord(target, snap.data() as Partial<ServerUser>);
+        if (applied && doesUserMatchIdentifier(applied, clean)) {
+          return applied;
+        }
+      }
+    }
+
+    const colSnap = await firestore.collection('auth_users').get();
+    const matchedUsers: ServerUser[] = [];
+    colSnap.forEach((docSnap) => {
+      const rec = docSnap.data() as Partial<ServerUser>;
+      const applied = applyFirestoreUserRecord(target, rec);
+      if (applied && doesUserMatchIdentifier(applied, clean)) {
+        matchedUsers.push(applied);
+      }
+    });
+    if (matchedUsers.length > 0) {
+      return matchedUsers[0];
+    }
+
+    // Re-check local target in case a refreshed designated account matched
+    return findLocalUserByIdentifier(target.users, clean);
+  } catch (err) {
+    logSafeFirestoreSyncError('auth_users identifier lookup', err);
+    if (err instanceof FirestorePersistenceError) {
+      throw err;
+    }
+    throw formatAdminFirestoreError('auth_users/lookup', err);
+  }
+}
+
+const AUTH_HYDRATION_TTL_MS = 30_000;
 const authHydrationPromises = new WeakMap<object, Promise<void>>();
 const hydratedAuthTargets = new WeakSet<object>();
+const hydratedAuthTimestamps = new WeakMap<object, number>();
+
+export function invalidateAuthHydrationCache(target?: { users: ServerUser[] }): void {
+  if (!target?.users) return;
+  hydratedAuthTargets.delete(target.users);
+  hydratedAuthTimestamps.delete(target.users);
+  authHydrationPromises.delete(target.users);
+}
 
 export function isAuthStateHydrated(target: { users: ServerUser[] }): boolean {
-  return hydratedAuthTargets.has(target.users);
+  if (!hydratedAuthTargets.has(target.users)) return false;
+  const ts = hydratedAuthTimestamps.get(target.users) ?? 0;
+  return Date.now() - ts < AUTH_HYDRATION_TTL_MS;
 }
 
 export async function hydrateAuthStateFromFirebase(
@@ -2376,14 +2647,29 @@ export async function hydrateAuthStateFromFirebase(
     authChallenges: Map<string, AuthChallenge>;
     otpChallenges?: Map<string, OtpChallenge>;
   },
-  opts?: { timeoutMs?: number }
+  opts?: { timeoutMs?: number; force?: boolean }
 ): Promise<void> {
-  if (isTestRuntimeWithoutEmulator()) return;
+  if (!isFirebaseAdminActive() && !isAuthoritativeFirestoreRequired()) return;
+  if (!getFirestoreTestAdapter()) {
+    await preloadFirebaseAdminModules();
+  }
+  const activeTestAdapter = getFirestoreTestAdapter();
+  const initRes = activeTestAdapter
+    ? { enabled: true, firestore: activeTestAdapter }
+    : ensureFirebaseAdminInitialized();
+  if (!initRes.enabled || !initRes.firestore) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError('auth hydration');
+    }
+    return;
+  }
+  const firestore = initRes.firestore;
+
+  if (!opts?.force && isAuthStateHydrated(target)) {
+    return;
+  }
   const existingPromise = authHydrationPromises.get(target.users);
   if (existingPromise) return existingPromise;
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return;
 
   const timeoutMs = Math.max(4500, Number(opts?.timeoutMs ?? 15000));
   const promise = (async () => {
@@ -2469,15 +2755,18 @@ export async function hydrateAuthStateFromFirebase(
       }
 
       hydratedAuthTargets.add(target.users);
+      hydratedAuthTimestamps.set(target.users, Date.now());
     } catch (err) {
-      authHydrationPromises.delete(target.users);
       hydratedAuthTargets.delete(target.users);
+      hydratedAuthTimestamps.delete(target.users);
       if (err instanceof FirestorePersistenceError) {
         throw err;
       }
       const formatted = formatAdminFirestoreError('auth hydration', err);
       console.error('[Firestore Auth Hydration Error]', formatted.message);
       throw new FirestorePersistenceError(formatted.message, 503, 'FIRESTORE_HYDRATION_FAILED');
+    } finally {
+      authHydrationPromises.delete(target.users);
     }
   })();
 
@@ -2497,12 +2786,21 @@ export async function verifyActiveSessionInFirebase(
   remoteStatus?: ServerUser['status'];
   remotePasswordChangedAt?: string;
 }> {
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+  if (!getFirestoreTestAdapter()) {
+    await preloadFirebaseAdminModules();
+  }
+  if (!isFirebaseAdminActive()) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError('session verification');
+    }
     return { checked: false, valid: true };
   }
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) {
+  const activeTestAdapter = getFirestoreTestAdapter();
+  const firestore = activeTestAdapter ?? ensureFirebaseAdminInitialized().firestore;
+  if (!firestore) {
+    if (isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError('session verification');
+    }
     return { checked: false, valid: true };
   }
   const safeTokenKey = sanitizeKey(tokenHash);

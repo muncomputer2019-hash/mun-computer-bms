@@ -5,14 +5,26 @@ import {
   generateCaptchaChallenge,
   generateToken,
   getPreviousServerSecrets,
+  getRuntimeEnvironment,
   getServerSecret,
+  hasConfiguredServerSecret,
   hmacOtp,
   isExplicitProductionEnv,
+  isStagingEnv,
+  isUsingDevServerSecretFallback,
   redactSensitiveErrorText,
   verifyTimingSafeHex,
 } from './captchaCrypto.js';
 
-export { generateCaptchaChallenge, generateToken, hmacOtp, redactSensitiveErrorText, verifyTimingSafeHex };
+export {
+  generateCaptchaChallenge,
+  generateToken,
+  hasConfiguredServerSecret,
+  hmacOtp,
+  isUsingDevServerSecretFallback,
+  redactSensitiveErrorText,
+  verifyTimingSafeHex,
+};
 
 const BCRYPT_COST = (() => {
   const parsed = Number(process.env.BCRYPT_COST);
@@ -387,6 +399,8 @@ export const TOTP_KEY_PRECEDENCE_POLICY = 'TOTP_ENCRYPTION_KEY -> DATA_ENCRYPTIO
 export function validateEncryptionConfiguration(opts?: { strict?: boolean }): {
   valid: boolean;
   isProduction: boolean;
+  runtimeEnvironment: ReturnType<typeof getRuntimeEnvironment>;
+  sessionSecretConfigured: boolean;
   usingDevFallback: boolean;
   totpEncryptionKeyConfigured: boolean;
   dataEncryptionKeyConfigured: boolean;
@@ -405,17 +419,24 @@ export function validateEncryptionConfiguration(opts?: { strict?: boolean }): {
   const prevTotp = parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS);
   const prevData = parseSecretList(process.env.DATA_ENCRYPTION_KEY_PREVIOUS);
   const prevSess = parseSecretList(process.env.SESSION_SECRET_PREVIOUS);
+  const runtimeEnvironment = getRuntimeEnvironment();
   const isProd = isExplicitProductionEnv();
-  const usingDevFallback = !sessionSecret && !isProd;
+  const isStrictSecretEnv = isProd || isStagingEnv();
+  const sessionSecretConfigured = hasConfiguredServerSecret();
+  const usingDevFallback = isUsingDevServerSecretFallback();
   const errors: string[] = [];
   const warnings: string[] = [];
 
-  if (isProd && !sessionSecret) {
+  if (isStrictSecretEnv && !sessionSecretConfigured) {
     errors.push(
-      'Production security secret is missing: configure SESSION_SECRET (or JWT_SECRET) in server environment variables.'
+      `Security secret is missing in ${runtimeEnvironment}: configure SESSION_SECRET (or JWT_SECRET) in server environment variables.`
+    );
+  } else if (!sessionSecretConfigured && usingDevFallback) {
+    warnings.push(
+      'SESSION_SECRET (or JWT_SECRET) is not configured; using non-production development fallback secret.'
     );
   }
-  if (isProd && !totpKey) {
+  if (isStrictSecretEnv && !totpKey) {
     warnings.push(
       'TOTP_ENCRYPTION_KEY is not configured; falling back to derived SERVER_SECRET encryption key.'
     );
@@ -424,13 +445,15 @@ export function validateEncryptionConfiguration(opts?: { strict?: boolean }): {
   let activeTotpKeySource = 'SERVER_SECRET';
   if (totpKey) {
     activeTotpKeySource = 'TOTP_ENCRYPTION_KEY';
-  } else if (isProd && !sessionSecret) {
+  } else if (isStrictSecretEnv && !sessionSecretConfigured) {
     activeTotpKeySource = 'MISSING';
   }
 
   const result = {
     valid: errors.length === 0,
     isProduction: isProd,
+    runtimeEnvironment,
+    sessionSecretConfigured,
     usingDevFallback,
     totpEncryptionKeyConfigured: totpKey.length > 0,
     dataEncryptionKeyConfigured: dataKey.length > 0,
