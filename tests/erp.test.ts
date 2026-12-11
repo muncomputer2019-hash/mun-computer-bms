@@ -509,6 +509,26 @@ test('Q13-Q35: Dynamic Form Versioning, Private Docs, 12-Status State Machine, S
     assert.equal(upDoc.status, 201);
     const fileUuid = upDoc.body.data.document.fileUuid;
 
+    // Partial mandatory upload leaves checklist incomplete until second mandatory doc (poa_proof) is registered
+    const appAfterFirstDoc = await requestApi(baseUrl, 'GET', `/api/erp/applications/${app1No}`, undefined, staffCookies);
+    assert.equal(appAfterFirstDoc.body.data.application.checklistSummary.isSubmissionReady, false);
+
+    const upPoaDoc = await requestApi(
+      baseUrl,
+      'POST',
+      `/api/erp/applications/${app1No}/documents`,
+      {
+        docKey: 'poa_proof',
+        category: 'Address Proof',
+        originalName: 'voter_id_poa.pdf',
+        mimeType: 'application/pdf',
+        fileSizeBytes: 2048,
+        storagePath: `applications/${app1No}/voter_id_poa.pdf`,
+      },
+      staffCookies
+    );
+    assert.equal(upPoaDoc.status, 201);
+
     // List endpoint strips contentBase64; download endpoint fails closed with 503 STORAGE_NOT_ENABLED
     const appAfterDoc = await requestApi(baseUrl, 'GET', `/api/erp/applications/${app1No}`, undefined, staffCookies);
     assert.equal(appAfterDoc.body.data.application.documents[0].contentBase64, undefined);

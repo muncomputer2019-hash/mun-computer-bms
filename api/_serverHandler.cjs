@@ -38749,7 +38749,11 @@ var ErpStore = class {
     const appDocs = this.documents.filter(
       (d) => d.applicationNo === app.applicationNo && !d.deletedAt
     );
-    const reqDefs = (app.serviceSnapshot.requiredDocsSnapshot || []).filter((d) => d.enabled);
+    const reqDefs = (app.serviceSnapshot.requiredDocsSnapshot || []).filter(
+      (d) => d.enabled !== false
+    );
+    const mandatoryDefs = reqDefs.filter((d) => d.required !== false);
+    const optionalDefs = reqDefs.filter((d) => d.required === false);
     let verifiedCount = 0;
     let pendingCount = 0;
     let rejectedCount = 0;
@@ -38758,17 +38762,35 @@ var ErpStore = class {
       else if (doc.verificationStatus === "Pending") pendingCount += 1;
       else if (doc.verificationStatus === "Rejected") rejectedCount += 1;
     }
+    const activeSatisfyingDocs = appDocs.filter((d) => d.verificationStatus !== "Rejected");
+    const isDefSatisfied = (def) => {
+      const defKey = String(def.docKey || "").trim().toLowerCase();
+      const defCat = String(def.category || "").trim().toLowerCase();
+      return activeSatisfyingDocs.some((doc) => {
+        const docKey = String(doc.docKey || "").trim().toLowerCase();
+        const docCat = String(doc.category || "").trim().toLowerCase();
+        if (defKey && docKey === defKey) return true;
+        if (defKey === "applicant_id_proof" && (docKey === "aadhaar_copy" || docCat.includes("aadhaar") || docCat.includes("identity"))) {
+          return true;
+        }
+        if (defCat && docCat === defCat) return true;
+        return false;
+      });
+    };
+    const missingRequiredDefs = mandatoryDefs.filter((def) => !isDefSatisfied(def));
+    const uploadedMandatoryCount = mandatoryDefs.length - missingRequiredDefs.length;
+    const missingRequiredLabels = missingRequiredDefs.map((d) => d.label);
     return {
-      requiredDocuments: 0,
-      optionalDocuments: reqDefs.length,
+      requiredDocuments: mandatoryDefs.length,
+      optionalDocuments: optionalDefs.length,
       uploadedDocuments: appDocs.length,
-      uploadedMandatoryCount: 0,
+      uploadedMandatoryCount,
       verifiedDocuments: verifiedCount,
       pendingVerification: pendingCount,
       rejectedDocuments: rejectedCount,
-      missingCount: 0,
-      missingRequiredLabels: [],
-      isSubmissionReady: true
+      missingCount: missingRequiredLabels.length,
+      missingRequiredLabels,
+      isSubmissionReady: missingRequiredLabels.length === 0 || Boolean(app.mandatoryDocExceptionReason?.trim())
     };
   }
   computeSlaStatus(app) {
@@ -40464,6 +40486,7 @@ async function syncUserRecordToFirebase(user, opts) {
     passwordChanged: typeof user.passwordChanged === "boolean" ? user.passwordChanged : !(user.mustChangePassword || user.passwordMigrationRequired),
     totpEnabled: Boolean(user.totpEnabled),
     totpSecretEncrypted: rawSecret,
+    pendingTotpSecretEncrypted: typeof user.pendingTotpSecretEncrypted === "string" ? user.pendingTotpSecretEncrypted.trim() : "",
     totpEnrolledAt: user.totpEnrolledAt || "",
     lastTotpStepUsed: user.lastTotpStepUsed ?? null,
     recoveryCodeHashes: user.recoveryCodeHashes ?? [],
@@ -40957,6 +40980,9 @@ function applyFirestoreUserRecord(target, rec) {
     if (typeof rec.totpSecretEncrypted === "string") {
       existing.totpSecretEncrypted = rec.totpSecretEncrypted || void 0;
     }
+    if (typeof rec.pendingTotpSecretEncrypted === "string") {
+      existing.pendingTotpSecretEncrypted = rec.pendingTotpSecretEncrypted || void 0;
+    }
     if (typeof rec.totpEnrolledAt === "string") {
       existing.totpEnrolledAt = rec.totpEnrolledAt || void 0;
     }
@@ -41040,7 +41066,11 @@ function applyFirestoreUserRecord(target, rec) {
       existing.role = "ADMIN";
       existing.isMasterAdmin = true;
       existing.mobile = SINGLE_DESIGNATED_ADMIN_MOBILE;
-      existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
+      if (typeof rec.email === "string" && rec.email.trim().toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL) {
+        existing.email = rec.email.trim();
+      } else if (!existing.email || existing.email.trim().toLowerCase() !== SINGLE_DESIGNATED_ADMIN_EMAIL) {
+        existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
+      }
       existing.address = SINGLE_DESIGNATED_ADDRESS;
       existing.status = "ACTIVE";
     } else if (upperId === "MC2627110002") {
@@ -41048,7 +41078,11 @@ function applyFirestoreUserRecord(target, rec) {
       existing.role = "MANAGER";
       existing.isMasterAdmin = false;
       existing.mobile = SINGLE_DESIGNATED_MANAGER_MOBILE;
-      existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
+      if (typeof rec.email === "string" && rec.email.trim().toLowerCase() === SINGLE_DESIGNATED_MANAGER_EMAIL) {
+        existing.email = rec.email.trim();
+      } else if (!existing.email || existing.email.trim().toLowerCase() !== SINGLE_DESIGNATED_MANAGER_EMAIL) {
+        existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
+      }
       existing.address = SINGLE_DESIGNATED_ADDRESS;
       existing.status = "ACTIVE";
     }
@@ -41066,7 +41100,7 @@ function applyFirestoreUserRecord(target, rec) {
       fullName: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_NAME : isCoreManager ? SINGLE_DESIGNATED_MANAGER_NAME : rec.fullName,
       role: isCoreAdmin ? "ADMIN" : isCoreManager ? "MANAGER" : rec.role === "ADMIN" ? "STAFF" : rec.role,
       mobile: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_MOBILE : isCoreManager ? SINGLE_DESIGNATED_MANAGER_MOBILE : normalizedMobile,
-      email: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_EMAIL : isCoreManager ? SINGLE_DESIGNATED_MANAGER_EMAIL : rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL ? "staff@muncomputer.local" : rawEmail,
+      email: isCoreAdmin ? rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL ? rawEmail : SINGLE_DESIGNATED_ADMIN_EMAIL : isCoreManager ? rawEmail.toLowerCase() === SINGLE_DESIGNATED_MANAGER_EMAIL ? rawEmail : SINGLE_DESIGNATED_MANAGER_EMAIL : rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL ? "staff@muncomputer.local" : rawEmail,
       address: isCoreAdmin || isCoreManager ? SINGLE_DESIGNATED_ADDRESS : typeof rec.address === "string" ? rec.address : "",
       designation: typeof rec.designation === "string" ? rec.designation : "",
       departmentCode: typeof rec.departmentCode === "string" && rec.departmentCode ? rec.departmentCode : "DEPT-CSC",
@@ -41095,6 +41129,7 @@ function applyFirestoreUserRecord(target, rec) {
       firebaseUid: typeof rec.firebaseUid === "string" ? rec.firebaseUid || void 0 : void 0,
       totpEnabled: Boolean(rec.totpEnabled),
       totpSecretEncrypted: typeof rec.totpSecretEncrypted === "string" ? rec.totpSecretEncrypted || void 0 : void 0,
+      pendingTotpSecretEncrypted: typeof rec.pendingTotpSecretEncrypted === "string" ? rec.pendingTotpSecretEncrypted || void 0 : void 0,
       totpEnrolledAt: typeof rec.totpEnrolledAt === "string" ? rec.totpEnrolledAt || void 0 : void 0,
       lastTotpStepUsed: rec.lastTotpStepUsed ?? void 0,
       recoveryCodeHashes: Array.isArray(rec.recoveryCodeHashes) ? rec.recoveryCodeHashes : void 0
@@ -41200,7 +41235,50 @@ async function findAndRefreshUserByIdentifierFromFirebase(target, rawIdentifier)
         }
       }
     }
-    const colSnap = await firestore.collection("auth_users").get();
+    const colRef = firestore.collection("auth_users");
+    if (typeof colRef.where === "function") {
+      const queryField = async (field, value) => {
+        const q = colRef.where(field, "==", value);
+        const snap = await (typeof q.limit === "function" ? q.limit(5).get() : q.get());
+        let found;
+        snap.forEach((docSnap) => {
+          if (found) return;
+          const rec = docSnap.data();
+          const applied = applyFirestoreUserRecord(target, rec);
+          if (applied && doesUserMatchIdentifier(applied, clean)) {
+            found = applied;
+          }
+        });
+        return found;
+      };
+      if (clean.includes("@")) {
+        const lowerEmail = clean.toLowerCase();
+        const byLower = await queryField("email", lowerEmail);
+        if (byLower) return byLower;
+        if (clean !== lowerEmail) {
+          const byExact = await queryField("email", clean);
+          if (byExact) return byExact;
+        }
+        return findLocalUserByIdentifier(target.users, clean);
+      }
+      if (cleanDigits.length >= 10) {
+        const last10 = cleanDigits.slice(-10);
+        const byMobile = await queryField("mobile", last10);
+        if (byMobile) return byMobile;
+        if (clean !== last10) {
+          const byRawMobile = await queryField("mobile", clean);
+          if (byRawMobile) return byRawMobile;
+          const byPrefixed = await queryField("mobile", `+91${last10}`);
+          if (byPrefixed) return byPrefixed;
+        }
+        return findLocalUserByIdentifier(target.users, clean);
+      }
+      const upperId = normalizeAuthUserId(clean);
+      const byUserId = await queryField("userId", upperId);
+      if (byUserId) return byUserId;
+      return findLocalUserByIdentifier(target.users, clean);
+    }
+    const colSnap = await colRef.get();
     const matchedUsers = [];
     colSnap.forEach((docSnap) => {
       const rec = docSnap.data();
@@ -47231,13 +47309,13 @@ function buildDomainOps(domain, stores) {
     collectArrayDocs(
       ops,
       "serviceApprovalLogs",
-      sec.serviceApprovalLogs.slice(0, 500),
+      sec.serviceApprovalLogs,
       (l) => String(l.logCode || l.id)
     );
     collectArrayDocs(
       ops,
       "notifications",
-      sec.phase02Notifications.slice(0, 500),
+      sec.phase02Notifications,
       (n) => String(n.notificationCode || n.id),
       (n) => ({
         notificationId: String(n.notificationCode || n.id),
@@ -47251,19 +47329,19 @@ function buildDomainOps(domain, stores) {
     collectArrayDocs(
       ops,
       "securityLogs",
-      sec.securityLogs.slice(0, 500),
+      sec.securityLogs,
       (l) => `SEC-${String(l.id)}`
     );
     collectArrayDocs(
       ops,
       "auth_audit_logs",
-      sec.auditLogs.slice(0, 500),
+      sec.auditLogs,
       (l) => `AUD-${String(l.id)}`
     );
     collectArrayDocs(
       ops,
       "auth_audit_logs",
-      sec.permissionHistory.slice(0, 500),
+      sec.permissionHistory,
       (h) => `PERM-${String(h.id)}`
     );
     collectArrayDocs(
@@ -47300,13 +47378,23 @@ function buildDomainOps(domain, stores) {
       ["maintenanceSettings", p3.maintenanceSettings],
       ["userLanguagePrefs", { prefs: Object.fromEntries(p3.userLanguagePrefs.entries()) }],
       ["userUiPrefs", { prefs: Object.fromEntries(p3.userUiPrefs.entries()) }],
-      ["integrationsConfig", p3.exportIntegrationsSnapshot()],
-      ["settingsHistory", { items: p3.settingsHistory.slice(0, 500) }],
-      ["completedRateSnapshots", { items: p3.completedRateSnapshots.slice(0, 500) }]
+      ["integrationsConfig", p3.exportIntegrationsSnapshot()]
     ];
     for (const [docId, docData] of masterDocs) {
       ops.push({ collection: "masterSettings", id: docId, data: { ...docData, docId } });
     }
+    pushShardedBundleOps(ops, {
+      manifestCollection: "masterSettings",
+      manifestId: "settingsHistory",
+      shardCollection: "masterSettingsShards",
+      bundle: { items: p3.settingsHistory }
+    });
+    pushShardedBundleOps(ops, {
+      manifestCollection: "masterSettings",
+      manifestId: "completedRateSnapshots",
+      shardCollection: "masterSettingsShards",
+      bundle: { items: p3.completedRateSnapshots }
+    });
     collectArrayDocs(ops, "serviceRates", p3.serviceRates, (r) => String(r.serviceCode || r.id));
     collectArrayDocs(ops, "branches", p3.branches, (b) => String(b.branchCode || b.id));
     collectArrayDocs(ops, "counters", p3.counters, (c) => String(c.counterCode || c.id));
@@ -47443,20 +47531,21 @@ function buildDomainOps(domain, stores) {
       collectArrayDocs(
         ops,
         "notifications",
-        erp.notifications.slice(0, 500),
+        erp.notifications,
         (n) => `NOTIF-${String(n.id)}`
       );
-      ops.push({
-        collection: "masterSettings",
-        id: "erpWorkflowAux",
-        data: {
+      pushShardedBundleOps(ops, {
+        manifestCollection: "masterSettings",
+        manifestId: "erpWorkflowAux",
+        shardCollection: "masterSettingsShards",
+        bundle: {
           referenceFields: erp.referenceFields,
           reassignmentRequests: erp.reassignmentRequests,
           followUps: erp.followUps,
           notes: erp.notes,
           cancellationRequests: erp.cancellationRequests,
-          activities: erp.activities.slice(0, 400),
-          exportLogs: erp.exportLogs.slice(0, 300),
+          activities: erp.activities,
+          exportLogs: erp.exportLogs,
           deletedCategoryCodes: Array.from(erp.deletedCategoryCodes),
           deletedSubcategoryCodes: Array.from(erp.deletedSubcategoryCodes),
           deletedApplicationNos: Array.from(erp.deletedApplicationNos)
@@ -47512,13 +47601,13 @@ function buildDomainOps(domain, stores) {
       collectArrayDocs(
         ops,
         "rewardLedger",
-        erp.rewardLedger.slice(0, 500),
+        erp.rewardLedger,
         (l) => String(l.ledgerId)
       );
       collectArrayDocs(
         ops,
         "rewardAuditLogs",
-        erp.campaignAuditLogs.slice(0, 500),
+        erp.campaignAuditLogs,
         (a) => String(a.auditId)
       );
     }
@@ -47530,13 +47619,13 @@ function buildDomainOps(domain, stores) {
     collectArrayDocs(
       ops,
       "cscRateHistory",
-      csc.rateHistory.slice(0, 400),
+      csc.rateHistory,
       (r) => `RATE-${String(r.id)}`
     );
     collectArrayDocs(
       ops,
       "cscRateHistory",
-      csc.serviceHistory.slice(0, 400),
+      csc.serviceHistory,
       (s2) => `SVC-${String(s2.id)}`
     );
     collectArrayDocs(ops, "pvcSlabs", csc.pvcSlabs, (s2) => String(s2.id));
@@ -47544,7 +47633,7 @@ function buildDomainOps(domain, stores) {
     collectArrayDocs(
       ops,
       "pvcRateHistory",
-      csc.pvcRateHistory.slice(0, 400),
+      csc.pvcRateHistory,
       (r) => String(r.id)
     );
     collectArrayDocs(ops, "wholesaleShops", csc.wholesaleShops, (w) => String(w.id));
@@ -47690,7 +47779,7 @@ function buildDomainOps(domain, stores) {
         taxEntries: fin.taxEntries,
         budgets: fin.budgets,
         recurringRules: fin.recurringRules,
-        inventoryMovements: fin.inventoryMovements.slice(0, 500),
+        inventoryMovements: fin.inventoryMovements,
         partners: fin.partners,
         franchises: fin.franchises,
         subscriptions: fin.subscriptions,
@@ -47703,7 +47792,7 @@ function buildDomainOps(domain, stores) {
         workflowRules: fin.workflowRules,
         notificationRules: fin.notificationRules,
         latestAuditCertificate: fin.latestAuditCertificate,
-        aiQueryHistory: fin.aiQueryHistory.slice(0, 100)
+        aiQueryHistory: fin.aiQueryHistory
       }
     });
     const finSnap = fin.exportSnapshot();
@@ -47737,13 +47826,13 @@ function buildDomainOps(domain, stores) {
     collectArrayDocs(
       ops,
       "reportScheduleRuns",
-      rep.scheduleRuns.slice(0, 400),
+      rep.scheduleRuns,
       (r) => String(r.runCode || r.id)
     );
     collectArrayDocs(
       ops,
       "reportAuditLogs",
-      rep.auditLogs.slice(0, 400),
+      rep.auditLogs,
       (l) => String(l.auditCode || l.id)
     );
     ops.push({
@@ -47764,7 +47853,7 @@ function buildDomainOps(domain, stores) {
     collectArrayDocs(
       ops,
       "auditLogs",
-      p8.tamperAuditLogs.slice(0, 500),
+      p8.tamperAuditLogs,
       (a) => String(a.auditUuid || a.id)
     );
     collectArrayDocs(
@@ -47808,7 +47897,7 @@ function buildDomainOps(domain, stores) {
       bundle: {
         settings: p8Snap.settings,
         keyRing: p8Snap.keyRing,
-        otpLogs: p8Snap.otpLogs.slice(0, 300),
+        otpLogs: p8Snap.otpLogs,
         customRoles: p8Snap.customRoles,
         permissionGroups: p8Snap.permissionGroups,
         temporaryPermissions: p8Snap.temporaryPermissions,
@@ -47816,9 +47905,9 @@ function buildDomainOps(domain, stores) {
         lastAuditHash: p8Snap.lastAuditHash,
         backupSchedules: p8Snap.backupSchedules,
         storageLocations: p8Snap.storageLocations,
-        backupIntegrityLogs: p8Snap.backupIntegrityLogs.slice(0, 300),
-        dataRecoveryLogs: p8Snap.dataRecoveryLogs.slice(0, 300),
-        adminSecurityNotifications: p8Snap.adminSecurityNotifications.slice(0, 300),
+        backupIntegrityLogs: p8Snap.backupIntegrityLogs,
+        dataRecoveryLogs: p8Snap.dataRecoveryLogs,
+        adminSecurityNotifications: p8Snap.adminSecurityNotifications,
         cloudCredentialSealed: p8Snap.cloudCredentialSealed,
         nextSeq: p8Snap.nextSeq,
         backupVersionCounter: p8Snap.backupVersionCounter
@@ -47832,7 +47921,7 @@ function buildDomainOps(domain, stores) {
     collectArrayDocs(
       ops,
       "qaExecutions",
-      qa.executions.slice(0, 200),
+      qa.executions,
       (e) => String(e.executionCode)
     );
     collectArrayDocs(ops, "qaBugs", qa.bugs, (b) => String(b.bugCode));
@@ -47852,14 +47941,14 @@ function buildDomainOps(domain, stores) {
       bundle: {
         environments: qaSnap.environments,
         suites: qaSnap.suites,
-        results: qaSnap.results.slice(0, 300),
+        results: qaSnap.results,
         securityFindings: qaSnap.securityFindings,
         performanceResults: qaSnap.performanceResults,
         regressionRuns: qaSnap.regressionRuns,
         browserMatrix: qaSnap.browserMatrix,
         attachments: qaSnap.attachments,
         latestApproval: qaSnap.latestApproval,
-        bugNotifications: qaSnap.bugNotifications.slice(0, 200),
+        bugNotifications: qaSnap.bugNotifications,
         nextSeq: qaSnap.nextSeq
       }
     });
@@ -48157,6 +48246,7 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
     "staffServicePermissions",
     "serviceApprovalLogs",
     "masterSettings",
+    "masterSettingsShards",
     "serviceRates",
     "branches",
     "counters",
@@ -48265,6 +48355,7 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
   const staffPerms = getCol("staffServicePermissions");
   const serviceApprovalLogs = getCol("serviceApprovalLogs");
   const masterSettingsDocs = getCol("masterSettings");
+  const masterSettingsShardDocs = getCol("masterSettingsShards");
   const serviceRates = getCol("serviceRates");
   const branches = getCol("branches");
   const counters = getCol("counters");
@@ -48487,7 +48578,6 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
       ...serviceApprovalLogs.map((d) => d.data)
     );
   }
-  await hydrateAuthStateFromFirebase(stores.securityStore);
   const userSeq = seqMap.get("userSequence");
   if (userSeq) {
     stores.securityStore.sequenceService.hydrateState(userSeq);
@@ -48547,6 +48637,7 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
       ...hydratedRegRequests.length > 0 ? { registrationRequests: hydratedRegRequests } : {}
     });
   }
+  await hydrateAuthStateFromFirebase(stores.securityStore);
   const docSeq = seqMap.get("docSequence");
   if (docSeq) {
     stores.phase03Store.docSequence.hydrateState(docSeq);
@@ -48572,8 +48663,8 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
     ...masterMap.get("maintenanceSettings") ? { maintenanceSettings: masterMap.get("maintenanceSettings") } : {},
     ...masterMap.get("userLanguagePrefs")?.prefs ? { userLanguagePrefs: masterMap.get("userLanguagePrefs").prefs } : {},
     ...masterMap.get("userUiPrefs")?.prefs ? { userUiPrefs: masterMap.get("userUiPrefs").prefs } : {},
-    ...Array.isArray(masterMap.get("settingsHistory")?.items) ? { settingsHistory: masterMap.get("settingsHistory").items } : {},
-    ...Array.isArray(masterMap.get("completedRateSnapshots")?.items) ? { completedRateSnapshots: masterMap.get("completedRateSnapshots").items } : {},
+    ...Array.isArray(reconstructShardedBundle(void 0, masterMap.get("settingsHistory"), masterSettingsShardDocs).items) ? { settingsHistory: reconstructShardedBundle(void 0, masterMap.get("settingsHistory"), masterSettingsShardDocs).items } : {},
+    ...Array.isArray(reconstructShardedBundle(void 0, masterMap.get("completedRateSnapshots"), masterSettingsShardDocs).items) ? { completedRateSnapshots: reconstructShardedBundle(void 0, masterMap.get("completedRateSnapshots"), masterSettingsShardDocs).items } : {},
     ...serviceRates.length > 0 ? { serviceRates: serviceRates.map((d) => d.data) } : {},
     ...branches.length > 0 ? { branches: branches.map((d) => d.data) } : {},
     ...counters.length > 0 ? { counters: counters.map((d) => d.data) } : {},
@@ -48595,7 +48686,11 @@ async function hydrateAllStoresFromFirestore(stores, opts) {
   if (masterMap.get("integrationsConfig")) {
     stores.phase03Store.hydrateIntegrationsSnapshot(masterMap.get("integrationsConfig"));
   }
-  const erpAux = masterMap.get("erpWorkflowAux") ?? {};
+  const erpAux = reconstructShardedBundle(
+    void 0,
+    masterMap.get("erpWorkflowAux"),
+    masterSettingsShardDocs
+  );
   const erpSeq = seqMap.get("erpSequences") ?? {};
   const rawAppSettingsDoc = appSettingsDocs.find((d) => d.id === "appointmentSettings")?.data;
   const appSettingsDoc = rawAppSettingsDoc ? (({ settingKey: _sk, updatedByUid: _ub, createdAt: _ca, ...rest }) => rest)(rawAppSettingsDoc) : void 0;
@@ -49128,6 +49223,9 @@ function resolveDomainsForApiPath(method, reqPath) {
   if (clean.startsWith("/api/erp/rewards") || clean.startsWith("/api/rewards")) {
     return ["rewards", "erp", "phase08"];
   }
+  if (clean.startsWith("/api/erp/services")) {
+    return ["erp", "phase03", "phase08"];
+  }
   if (clean.startsWith("/api/erp/")) {
     return ["erp", "phase08"];
   }
@@ -49384,10 +49482,10 @@ function getBackupMasterMaterial(keyVersion) {
   }
   const configured = (process.env.BACKUP_MASTER_KEY || process.env.JWT_SECRET || process.env.SESSION_SECRET || "").trim();
   if (configured) return configured;
-  const isProd = (process.env.NODE_ENV === "production" || process.env.VERCEL_ENV === "production" || process.env.APP_ENV === "production") && process.env.NODE_ENV !== "test" && !process.env.NODE_TEST_CONTEXT;
-  if (isProd) {
+  const runtimeEnv = getRuntimeEnvironment();
+  if (runtimeEnv === "production" || runtimeEnv === "staging" || runtimeEnv === "preview") {
     throw new Error(
-      "Production backup encryption secret is missing: configure BACKUP_MASTER_KEY (or SESSION_SECRET)."
+      `${runtimeEnv} backup encryption secret is missing: configure BACKUP_MASTER_KEY (or SESSION_SECRET).`
     );
   }
   return import_node_crypto6.default.createHash("sha256").update("mun-computer-phase08-backup-master-key-seed").digest("hex");
@@ -51367,22 +51465,49 @@ function registerAuthRoutes(deps) {
       );
     }
   });
-  app.post("/api/auth/mobile-otp/send", rateLimit("auth_otp_send"), async (req, res) => {
+  app.post("/api/auth/mobile-otp/send", rateLimit("auth_otp_send"), requireAuth, async (req, res) => {
     try {
+      const actor = req.authUser;
+      if (actor.status !== "ACTIVE" || actor.role === "CUSTOMER") {
+        return apiError2(
+          res,
+          "Forbidden: Only active operational staff accounts may dispatch verification OTPs.",
+          403
+        );
+      }
       await assertAuthoritativeAuthPersistenceAsync("mobile-otp/send");
       const { mobile } = req.body ?? {};
-      if (!mobile || String(mobile).trim().length < 8) {
+      const rawMobile = typeof mobile === "string" ? mobile.trim() : "";
+      const compactMobile = rawMobile.replace(/[\s()-]/g, "");
+      const isValidPhone = /^(?:\+?[1-9]\d{9,14}|0?\d{10})$/.test(compactMobile) && compactMobile.replace(/\D/g, "").length >= 10;
+      if (!isValidPhone) {
         return apiError2(res, "Valid mobile number is required.", 422, {
-          mobile: ["Enter a valid mobile number."]
+          mobile: ["Enter a valid 10-digit or E.164 mobile number."]
         });
+      }
+      const now = Date.now();
+      for (const [cid, c] of store.otpChallenges.entries()) {
+        if (c.expiresAt <= now) {
+          store.otpChallenges.delete(cid);
+        }
+      }
+      const normalizedTargetDigits = compactMobile.replace(/\D/g, "").slice(-10);
+      for (const existing of store.otpChallenges.values()) {
+        if (existing.purpose === "MOBILE_VERIFICATION" && !existing.verified && existing.expiresAt > now && existing.resendAvailableAt && existing.resendAvailableAt > now && existing.target.replace(/\D/g, "").slice(-10) === normalizedTargetDigits) {
+          const waitSeconds = Math.max(1, Math.ceil((existing.resendAvailableAt - now) / 1e3));
+          return apiError2(
+            res,
+            `Please wait ${waitSeconds} second(s) before requesting another OTP for this number.`,
+            429
+          );
+        }
       }
       const challengeId = generateToken(16);
       const otp = generateNumericOtp(6);
-      const now = Date.now();
       const smsRes = await sendFast2SmsOtp({
-        mobile: String(mobile).trim(),
+        mobile: rawMobile,
         otp,
-        purpose: req.body?.portal === true ? "PORTAL_LOGIN_OTP" : "LOGIN_OTP",
+        purpose: "LOGIN_OTP",
         runtimeConfig: phase03Store.getSmsGatewayConfig()
       });
       if (!smsRes.sent) {
@@ -51394,7 +51519,7 @@ function registerAuthRoutes(deps) {
       }
       const otpRecord = {
         id: challengeId,
-        target: String(mobile).trim(),
+        target: rawMobile,
         purpose: "MOBILE_VERIFICATION",
         otpHash: hmacOtp(otp, challengeId),
         attempts: 0,
@@ -51921,19 +52046,79 @@ function registerAuthRoutes(deps) {
       userId: actor.userId
     });
   });
+  const verifyTotpMutationStepUp = async (req, res, actor) => {
+    const sess = req.authSession;
+    if (sess?.reauthenticatedUntil && sess.reauthenticatedUntil > Date.now()) {
+      return true;
+    }
+    const { currentPassword, totpCode } = req.body ?? {};
+    const cleanPassword = typeof currentPassword === "string" ? currentPassword.trim() : "";
+    if (cleanPassword) {
+      if (!verifyPassword(cleanPassword, actor.passwordHash)) {
+        store.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: "REAUTH_FAILED",
+          result: "FAILURE",
+          ipAddress: getClientIp2(req),
+          deviceInfo: getDeviceInfo2(req),
+          summary: `Authenticator change step-up failed (invalid password) for ${actor.userId}.`
+        });
+        apiError2(res, "Current password is incorrect.", 401);
+        return false;
+      }
+      return true;
+    }
+    const cleanTotp = typeof totpCode === "string" ? totpCode.trim() : "";
+    if (cleanTotp && actor.totpEnabled && actor.totpSecretEncrypted) {
+      if (!/^\d{6}$/.test(cleanTotp)) {
+        apiError2(res, "Enter a valid 6-digit Google Authenticator code.", 422);
+        return false;
+      }
+      let secret = "";
+      try {
+        secret = decryptTotpSecret(actor.totpSecretEncrypted, actor.userId);
+      } catch {
+        apiError2(res, "Unable to decrypt existing authenticator secret.", 500);
+        return false;
+      }
+      const totp = createTotpInstance(actor, secret);
+      const delta = totp.validate({ token: cleanTotp, window: 1 });
+      if (delta === null) {
+        apiError2(res, "Invalid 6-digit Google Authenticator code.", 401);
+        return false;
+      }
+      const step = Math.floor(Date.now() / 3e4) + delta;
+      if (typeof actor.lastTotpStepUsed === "number" && step <= actor.lastTotpStepUsed) {
+        apiError2(res, "This Google Authenticator code has already been used.", 401);
+        return false;
+      }
+      actor.lastTotpStepUsed = step;
+      return true;
+    }
+    apiError2(
+      res,
+      "Step-up re-authentication required before modifying Google Authenticator settings. Verify your password first.",
+      403,
+      { code: ["REAUTHENTICATION_REQUIRED"] }
+    );
+    return false;
+  };
   app.post("/api/auth/totp/setup", rateLimit("auth_sensitive"), requireAuth, async (req, res) => {
     try {
-      const actor = req.authUser;
+      const actorBase = req.authUser;
+      const actor = await refreshUserRecordFromFirebase(store, actorBase.userId).catch(() => void 0) || actorBase;
+      if (!await verifyTotpMutationStepUp(req, res, actor)) {
+        return;
+      }
       const newSecret = new Secret({ size: 20 });
       const base32Secret = newSecret.base32;
       const prevActorSnap = structuredClone(actor);
-      actor.totpSecretEncrypted = encryptTotpSecret(base32Secret);
-      actor.totpEnabled = false;
+      actor.pendingTotpSecretEncrypted = encryptTotpSecret(base32Secret);
       actor.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
       try {
         await assertRequiredAdminFirestoreWrite(
           `auth_users/${actor.userId} totp-setup`,
-          () => syncUserRecordToFirebase(actor, { allowTotpReset: true })
+          () => syncUserRecordToFirebase(actor)
         );
       } catch (err) {
         Object.assign(actor, prevActorSnap);
@@ -51963,18 +52148,20 @@ function registerAuthRoutes(deps) {
     }
   });
   const handleConfirmTotpSetup = async (req, res) => {
-    const actor = req.authUser;
+    const actorBase = req.authUser;
+    const actor = await refreshUserRecordFromFirebase(store, actorBase.userId).catch(() => void 0) || actorBase;
     const { secret, code } = req.body ?? {};
     const cleanCode = String(code || "").trim();
     if (!/^\d{6}$/.test(cleanCode)) {
       return apiError2(res, "Valid 6-digit Google Authenticator code is required.", 422);
     }
-    if (!actor.totpSecretEncrypted) {
+    const encryptedCandidate = actor.pendingTotpSecretEncrypted || (!actor.totpEnabled ? actor.totpSecretEncrypted : void 0);
+    if (!encryptedCandidate) {
       return apiError2(res, "No pending TOTP setup key found. Request /api/auth/totp/setup first.", 400);
     }
     let base32Secret = "";
     try {
-      base32Secret = decryptTotpSecret(actor.totpSecretEncrypted, actor.userId);
+      base32Secret = decryptTotpSecret(encryptedCandidate, actor.userId);
     } catch {
       return apiError2(res, "Unable to decrypt pending authenticator setup key.", 500);
     }
@@ -51991,6 +52178,7 @@ function registerAuthRoutes(deps) {
       }
       const recoveryCodes = generateRecoveryCodes(8);
       actor.totpSecretEncrypted = encryptTotpSecret(base32Secret);
+      actor.pendingTotpSecretEncrypted = void 0;
       actor.totpEnabled = true;
       actor.totpEnrolledAt = (/* @__PURE__ */ new Date()).toISOString();
       actor.lastTotpStepUsed = Math.floor(Date.now() / 3e4) + delta;
@@ -51999,7 +52187,7 @@ function registerAuthRoutes(deps) {
       try {
         await assertRequiredAdminFirestoreWrite(
           `auth_users/${actor.userId} totp-confirm`,
-          () => syncUserRecordToFirebase(actor)
+          () => syncUserRecordToFirebase(actor, { allowTotpReset: true })
         );
       } catch (err) {
         Object.assign(actor, prevActorSnap);
@@ -52083,7 +52271,8 @@ function registerAuthRoutes(deps) {
     }
   });
   app.post("/api/auth/totp/disable", rateLimit("auth_sensitive"), requireAuth, async (req, res) => {
-    const actor = req.authUser;
+    const actorBase = req.authUser;
+    const actor = await refreshUserRecordFromFirebase(store, actorBase.userId).catch(() => void 0) || actorBase;
     if (!store.isMasterAdminUser(actor)) {
       return apiError2(
         res,
@@ -52091,8 +52280,12 @@ function registerAuthRoutes(deps) {
         403
       );
     }
+    if (!await verifyTotpMutationStepUp(req, res, actor)) {
+      return;
+    }
     const prevActorSnap = structuredClone(actor);
     actor.totpSecretEncrypted = void 0;
+    actor.pendingTotpSecretEncrypted = void 0;
     actor.totpEnabled = false;
     actor.totpEnrolledAt = void 0;
     actor.lastTotpStepUsed = void 0;
@@ -52229,6 +52422,7 @@ function registerAuthRoutes(deps) {
         Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
       );
       target.totpSecretEncrypted = void 0;
+      target.pendingTotpSecretEncrypted = void 0;
       target.totpEnabled = false;
       target.totpEnrolledAt = void 0;
       target.lastTotpStepUsed = void 0;
@@ -53707,6 +53901,36 @@ var Phase03Store = class {
 
 // server/phase03Routes.ts
 var import_node_crypto9 = __toESM(require("node:crypto"), 1);
+
+// shared/paymentQr.ts
+var SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+function sanitizePaymentQrImageUrl(raw) {
+  const s2 = String(raw ?? "").trim();
+  if (!s2) return "";
+  if (/[\u0000-\u001F\u007F"'<>`\r\n]/.test(s2)) {
+    return "";
+  }
+  const lower = s2.toLowerCase();
+  if (lower.startsWith("javascript:") || lower.startsWith("vbscript:") || lower.startsWith("data:text/") || lower.startsWith("data:image/svg")) {
+    return "";
+  }
+  if (SAFE_RASTER_DATA_IMAGE_RE.test(s2)) {
+    return s2;
+  }
+  if (s2.startsWith("/") && !s2.startsWith("//") && !s2.startsWith("/\\")) {
+    return s2;
+  }
+  try {
+    const parsed = new URL(s2);
+    if (parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+  } catch {
+  }
+  return "";
+}
+
+// server/phase03Routes.ts
 function apiOk(res, data, message2 = "OK", status = 200) {
   return res.status(status).json({
     success: true,
@@ -53787,11 +54011,11 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       branches: p3.branches,
       counters: user.status === "ACTIVE" ? hasSettingsView ? p3.counters : p3.counters.filter((c) => c.assignedUserId === user.userId) : [],
       customerPrivacy: p3.customerPrivacy,
-      dashboardPreferences: user.role === "ADMIN" ? p3.dashboardPreferences.ADMIN : p3.dashboardPreferences.STAFF,
+      dashboardPreferences: p3.dashboardPreferences[user.role] ?? p3.dashboardPreferences.STAFF,
       reportSettings: p3.reportSettings,
       maintenanceSettings: p3.maintenanceSettings,
-      documentCounters: {},
-      pendingProposalsCount: 0
+      documentCounters: p3.docSequence.getCountersSnapshot(p3.globalConfig.prefixes),
+      pendingProposalsCount: p3.settingsProposals.filter((p) => p.approvalStatus === "Pending").length
     });
   });
   app.put("/api/master-settings/user-language", requireAuth, (req, res) => {
@@ -54016,16 +54240,49 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       counters: p3.docSequence.getCountersSnapshot(p3.globalConfig.prefixes)
     });
   });
+  const ALLOWED_NOTIFICATION_EVENT_KEYS = /* @__PURE__ */ new Set([
+    "PAYMENT_RECEIVED",
+    "PAYMENT_PENDING",
+    "APPLICATION_STATUS_UPDATE",
+    "SERVICE_COMPLETED",
+    "SECURE_LOGIN_OTP",
+    "PASSWORD_RESET_OTP",
+    "SERVICE_THANK_YOU",
+    "APPOINTMENT_CONFIRMED",
+    "APPOINTMENT_RESCHEDULED",
+    "APPOINTMENT_CANCELLED"
+  ]);
   app.put(
     "/api/master-settings/notifications",
     requireAuth,
     requireAdmin,
     (req, res) => {
       const actor = req.authUser;
-      if (!Array.isArray(req.body?.templates)) {
+      if (!Array.isArray(req.body?.templates) || req.body.templates.length === 0 || req.body.templates.length > 50) {
         return apiFail(res, "Notification templates array is required.", 422);
       }
-      p3.notificationTemplates = req.body.templates;
+      const sanitizedTemplates = [];
+      for (const rawTpl of req.body.templates) {
+        if (!rawTpl || typeof rawTpl !== "object" || Array.isArray(rawTpl)) {
+          return apiFail(res, "Each notification template entry must be a valid object.", 422);
+        }
+        const t = rawTpl;
+        const eventKey = String(t.eventKey ?? "").trim();
+        if (!ALLOWED_NOTIFICATION_EVENT_KEYS.has(eventKey)) {
+          return apiFail(res, `Invalid notification event key: ${sanitizeText(eventKey).slice(0, 64)}.`, 422);
+        }
+        sanitizedTemplates.push({
+          eventKey,
+          eventLabel: sanitizeText(String(t.eventLabel ?? eventKey)).slice(0, 120) || eventKey,
+          smsEnabled: Boolean(t.smsEnabled),
+          emailEnabled: Boolean(t.emailEnabled),
+          whatsappEnabled: Boolean(t.whatsappEnabled),
+          dashboardEnabled: Boolean(t.dashboardEnabled),
+          subject: sanitizeText(String(t.subject ?? "")).slice(0, 240),
+          body: sanitizeText(String(t.body ?? "")).slice(0, 2e3)
+        });
+      }
+      p3.notificationTemplates = sanitizedTemplates;
       p3.addHistory({
         settingModule: "Notification Settings",
         settingName: "Channels & Templates",
@@ -54108,6 +54365,25 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       const actor = req.authUser;
       const b = req.body ?? {};
       const validSource = b.qrAmountSource === "TOTAL_FEE" || b.qrAmountSource === "OPEN_AMOUNT" ? b.qrAmountSource : "BALANCE_DUE";
+      const rawStaticQr = b.staticQrPreviewUrl;
+      let nextStaticQrUrl = p3.paymentQrSettings.staticQrPreviewUrl;
+      if (typeof rawStaticQr === "string") {
+        const trimmedQr = rawStaticQr.trim();
+        if (!trimmedQr) {
+          nextStaticQrUrl = "";
+        } else {
+          const safeQr = sanitizePaymentQrImageUrl(trimmedQr);
+          if (!safeQr) {
+            return apiFail(
+              res,
+              "Invalid Static QR image URL. Only HTTPS URLs, internal /assets or /api paths, or PNG/JPEG/WEBP/GIF data URIs are permitted.",
+              422,
+              { staticQrPreviewUrl: ["Unsafe or unsupported image URL scheme."] }
+            );
+          }
+          nextStaticQrUrl = safeQr;
+        }
+      }
       p3.paymentQrSettings = {
         ...p3.paymentQrSettings,
         cashEnabled: Boolean(b.cashEnabled),
@@ -54120,7 +54396,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         manualVerificationRequired: Boolean(b.manualVerificationRequired),
         upiId: sanitizeText(String(b.upiId ?? "")).slice(0, 120),
         payeeName: sanitizeText(String(b.payeeName ?? "MUN COMPUTER")).slice(0, 120) || "MUN COMPUTER",
-        staticQrPreviewUrl: typeof b.staticQrPreviewUrl === "string" ? b.staticQrPreviewUrl : p3.paymentQrSettings.staticQrPreviewUrl,
+        staticQrPreviewUrl: nextStaticQrUrl,
         qrAmountSource: validSource,
         hideQrWhenZeroDue: Boolean(b.hideQrWhenZeroDue)
       };
@@ -54215,34 +54491,148 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         return apiFail(res, "Proposer cannot approve their own proposal.", 403);
       }
       const now = (/* @__PURE__ */ new Date()).toISOString();
+      const pv = proposal.proposedValue && typeof proposal.proposedValue === "object" && !Array.isArray(proposal.proposedValue) ? proposal.proposedValue : null;
+      if (proposal.settingModule === "Service Rate Management") {
+        if (!pv) {
+          return apiFail(res, "Invalid Service Rate proposal payload: expected an object.", 422);
+        }
+        const rate = p3.serviceRates.find((r) => r.serviceCode === String(pv.serviceCode ?? ""));
+        const charge = Number(pv.customerCharge);
+        const cost = Number(pv.serviceCost ?? rate?.serviceCost);
+        if (!rate || typeof pv.customerCharge !== "number" || !Number.isFinite(charge) || charge < 0 || !Number.isFinite(cost) || cost < 0) {
+          return apiFail(res, "Invalid Service Rate proposal: valid serviceCode and non-negative numeric charges are required.", 422);
+        }
+        rate.customerCharge = charge;
+        rate.serviceCost = cost;
+        rate.profitAmount = charge - cost;
+        rate.currentVersion += 1;
+        rate.effectiveDate = String(pv.effectiveDate || now.slice(0, 10));
+        rate.versions.unshift({
+          versionNo: rate.currentVersion,
+          customerCharge: charge,
+          serviceCost: cost,
+          profitAmount: rate.profitAmount,
+          effectiveDate: rate.effectiveDate,
+          changeReason: proposal.changeReason,
+          approvalStatus: "Approved",
+          proposedBy: proposal.proposedBy,
+          approvedBy: actor.userId,
+          createdAt: now
+        });
+      } else if (proposal.settingModule === "Notification Settings") {
+        if (!pv) {
+          return apiFail(res, "Invalid Notification Settings proposal payload.", 422);
+        }
+        const candidates = Array.isArray(pv.templates) ? pv.templates : [pv];
+        if (candidates.length === 0 || candidates.length > 50) {
+          return apiFail(res, "Notification proposal must contain between 1 and 50 template entries.", 422);
+        }
+        const validatedPatches = [];
+        for (const rawTpl of candidates) {
+          if (!rawTpl || typeof rawTpl !== "object" || Array.isArray(rawTpl)) {
+            return apiFail(res, "Each notification template patch must be an object.", 422);
+          }
+          const t = rawTpl;
+          const eventKey = String(t.eventKey ?? "").trim();
+          if (!ALLOWED_NOTIFICATION_EVENT_KEYS.has(eventKey)) {
+            return apiFail(res, `Invalid notification event key in proposal: ${sanitizeText(eventKey).slice(0, 64)}.`, 422);
+          }
+          validatedPatches.push({
+            eventKey,
+            eventLabel: t.eventLabel !== void 0 ? sanitizeText(String(t.eventLabel)).slice(0, 120) : void 0,
+            smsEnabled: typeof t.smsEnabled === "boolean" ? t.smsEnabled : void 0,
+            emailEnabled: typeof t.emailEnabled === "boolean" ? t.emailEnabled : void 0,
+            whatsappEnabled: typeof t.whatsappEnabled === "boolean" ? t.whatsappEnabled : void 0,
+            dashboardEnabled: typeof t.dashboardEnabled === "boolean" ? t.dashboardEnabled : void 0,
+            subject: t.subject !== void 0 ? sanitizeText(String(t.subject)).slice(0, 240) : void 0,
+            body: t.body !== void 0 ? sanitizeText(String(t.body)).slice(0, 2e3) : void 0
+          });
+        }
+        for (const patch of validatedPatches) {
+          const existing = p3.notificationTemplates.find((tpl) => tpl.eventKey === patch.eventKey);
+          if (existing) {
+            if (patch.eventLabel) existing.eventLabel = patch.eventLabel;
+            if (patch.smsEnabled !== void 0) existing.smsEnabled = patch.smsEnabled;
+            if (patch.emailEnabled !== void 0) existing.emailEnabled = patch.emailEnabled;
+            if (patch.whatsappEnabled !== void 0) existing.whatsappEnabled = patch.whatsappEnabled;
+            if (patch.dashboardEnabled !== void 0) existing.dashboardEnabled = patch.dashboardEnabled;
+            if (patch.subject !== void 0) existing.subject = patch.subject;
+            if (patch.body !== void 0) existing.body = patch.body;
+          } else {
+            p3.notificationTemplates.push({
+              eventKey: patch.eventKey,
+              eventLabel: patch.eventLabel || patch.eventKey,
+              smsEnabled: Boolean(patch.smsEnabled),
+              emailEnabled: Boolean(patch.emailEnabled),
+              whatsappEnabled: Boolean(patch.whatsappEnabled),
+              dashboardEnabled: patch.dashboardEnabled ?? true,
+              subject: patch.subject ?? "",
+              body: patch.body ?? ""
+            });
+          }
+        }
+      } else if (proposal.settingModule === "Print Settings") {
+        if (!pv) {
+          return apiFail(res, "Invalid Print Settings proposal payload.", 422);
+        }
+        const recognizedKeys = ["includeLogo", "includeDigitalSignature", "includeCompanyStamp", "defaultCopies", "paperSize", "printMode"];
+        if (!recognizedKeys.some((k) => pv[k] !== void 0)) {
+          return apiFail(res, "Print Settings proposal must specify at least one valid print setting.", 422);
+        }
+        if (pv.defaultCopies !== void 0) {
+          const copiesNum = Number(pv.defaultCopies);
+          if (!Number.isFinite(copiesNum) || copiesNum < 1 || copiesNum > 10) {
+            return apiFail(res, "Invalid defaultCopies in Print Settings proposal (must be between 1 and 10).", 422);
+          }
+        }
+        const curPrint = p3.printSettings;
+        p3.printSettings = {
+          paperSize: "A4",
+          printMode: "Print Preview then Print",
+          includeLogo: typeof pv.includeLogo === "boolean" ? pv.includeLogo : curPrint.includeLogo,
+          includeDigitalSignature: typeof pv.includeDigitalSignature === "boolean" ? pv.includeDigitalSignature : curPrint.includeDigitalSignature,
+          includeCompanyStamp: typeof pv.includeCompanyStamp === "boolean" ? pv.includeCompanyStamp : curPrint.includeCompanyStamp,
+          defaultCopies: pv.defaultCopies !== void 0 ? Math.max(1, Math.min(10, Math.round(Number(pv.defaultCopies)))) : curPrint.defaultCopies
+        };
+      } else if (proposal.settingModule === "Customer Settings") {
+        if (!pv) {
+          return apiFail(res, "Invalid Customer Settings proposal payload.", 422);
+        }
+        const recognizedKeys = [
+          "duplicateCheckMobile",
+          "duplicateCheckAadhaar",
+          "consentMandatory",
+          "maskAadhaarByDefault",
+          "dataExportAdminOnly",
+          "retentionPolicy",
+          "declarationModes",
+          "termsEditableByAdmin"
+        ];
+        if (!recognizedKeys.some((k) => pv[k] !== void 0)) {
+          return apiFail(res, "Customer Settings proposal must specify at least one valid privacy/customer field.", 422);
+        }
+        const curPriv = p3.customerPrivacy;
+        const declarationModes = Array.isArray(pv.declarationModes) ? pv.declarationModes.filter((m) => m === "Digital" || m === "Printed") : curPriv.declarationModes;
+        p3.customerPrivacy = {
+          duplicateCheckMobile: typeof pv.duplicateCheckMobile === "boolean" ? pv.duplicateCheckMobile : curPriv.duplicateCheckMobile,
+          duplicateCheckAadhaar: typeof pv.duplicateCheckAadhaar === "boolean" ? pv.duplicateCheckAadhaar : curPriv.duplicateCheckAadhaar,
+          consentMandatory: typeof pv.consentMandatory === "boolean" ? pv.consentMandatory : curPriv.consentMandatory,
+          maskAadhaarByDefault: typeof pv.maskAadhaarByDefault === "boolean" ? pv.maskAadhaarByDefault : curPriv.maskAadhaarByDefault,
+          dataExportAdminOnly: typeof pv.dataExportAdminOnly === "boolean" ? pv.dataExportAdminOnly : curPriv.dataExportAdminOnly,
+          retentionPolicy: typeof pv.retentionPolicy === "string" ? sanitizeText(pv.retentionPolicy).slice(0, 240) : curPriv.retentionPolicy,
+          declarationModes: declarationModes.length > 0 ? declarationModes : curPriv.declarationModes,
+          termsEditableByAdmin: typeof pv.termsEditableByAdmin === "string" ? sanitizeText(pv.termsEditableByAdmin).slice(0, 4e3) : curPriv.termsEditableByAdmin
+        };
+      } else {
+        return apiFail(
+          res,
+          `Proposal module "${proposal.settingModule}" does not have a supported server applicator and cannot be auto-applied.`,
+          422
+        );
+      }
       proposal.approvalStatus = "Approved";
       proposal.reviewedBy = actor.userId;
       proposal.approvalDate = now;
-      if (proposal.settingModule === "Service Rate Management" && proposal.proposedValue && typeof proposal.proposedValue === "object") {
-        const pv = proposal.proposedValue;
-        const rate = p3.serviceRates.find((r) => r.serviceCode === pv.serviceCode);
-        if (rate && typeof pv.customerCharge === "number") {
-          const charge = Number(pv.customerCharge);
-          const cost = Number(pv.serviceCost ?? rate.serviceCost);
-          rate.customerCharge = charge;
-          rate.serviceCost = cost;
-          rate.profitAmount = charge - cost;
-          rate.currentVersion += 1;
-          rate.effectiveDate = String(pv.effectiveDate || now.slice(0, 10));
-          rate.versions.unshift({
-            versionNo: rate.currentVersion,
-            customerCharge: charge,
-            serviceCost: cost,
-            profitAmount: rate.profitAmount,
-            effectiveDate: rate.effectiveDate,
-            changeReason: proposal.changeReason,
-            approvalStatus: "Approved",
-            proposedBy: proposal.proposedBy,
-            approvedBy: actor.userId,
-            createdAt: now
-          });
-        }
-      }
       p3.addHistory({
         settingModule: proposal.settingModule,
         settingName: proposal.settingName,
@@ -54260,6 +54650,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         details: `Admin approved ${proposal.proposalId} (${proposal.settingName}) proposed by ${proposal.proposedBy}.`,
         ipAddress: req.socket?.remoteAddress || "127.0.0.1"
       });
+      persistSecurityState?.();
       return apiOk(res, proposal, `Proposal ${proposal.proposalId} approved and applied.`);
     }
   );
@@ -54925,7 +55316,22 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       logUnauthorized(actor, req);
       return apiFail(res, "Forbidden: Missing documents.ADD permission.", 403);
     }
-    const { originalName, mimeType, fileSizeBytes, category } = req.body ?? {};
+    const { originalName, mimeType, fileSizeBytes, category, applicationNo, linkedApplicationNo } = req.body ?? {};
+    const linkedAppNo = String(applicationNo ?? linkedApplicationNo ?? "").trim();
+    if (linkedAppNo) {
+      const bundle = req.app?.locals?.storeBundle;
+      if (bundle?.erpStore) {
+        const linkedApp = bundle.erpStore.applications.find(
+          (a) => a.applicationNo === linkedAppNo && !bundle.erpStore.deletedApplicationNos?.has(a.applicationNo)
+        );
+        if (!linkedApp) {
+          return apiFail(res, `Linked application ${sanitizeText(linkedAppNo).slice(0, 64)} not found.`, 404);
+        }
+        if (actor.role === "STAFF" && !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "applications", "APPROVE") && !securityStore.hasPermission(actor, "applications", "ASSIGN") && linkedApp.assignedStaffId !== actor.userId && linkedApp.createdBy !== actor.userId) {
+          return apiFail(res, "Forbidden: cannot attach documents to another staff application.", 403);
+        }
+      }
+    }
     const allowedMimes = ["application/pdf", "image/jpeg", "image/png"];
     const allowedExtMap = {
       "application/pdf": ["pdf"],
@@ -54983,7 +55389,21 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     requireAuth,
     requireAdmin,
     (req, res) => {
-      p3.customerPrivacy = { ...p3.customerPrivacy, ...req.body ?? {} };
+      const b = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+      const cur = p3.customerPrivacy;
+      const declarationModes = Array.isArray(b.declarationModes) ? b.declarationModes.filter(
+        (m) => m === "Digital" || m === "Printed"
+      ) : cur.declarationModes;
+      p3.customerPrivacy = {
+        duplicateCheckMobile: typeof b.duplicateCheckMobile === "boolean" ? b.duplicateCheckMobile : cur.duplicateCheckMobile,
+        duplicateCheckAadhaar: typeof b.duplicateCheckAadhaar === "boolean" ? b.duplicateCheckAadhaar : cur.duplicateCheckAadhaar,
+        consentMandatory: typeof b.consentMandatory === "boolean" ? b.consentMandatory : cur.consentMandatory,
+        maskAadhaarByDefault: typeof b.maskAadhaarByDefault === "boolean" ? b.maskAadhaarByDefault : cur.maskAadhaarByDefault,
+        dataExportAdminOnly: typeof b.dataExportAdminOnly === "boolean" ? b.dataExportAdminOnly : cur.dataExportAdminOnly,
+        retentionPolicy: typeof b.retentionPolicy === "string" ? sanitizeText(b.retentionPolicy).slice(0, 240) : cur.retentionPolicy,
+        declarationModes: declarationModes.length > 0 ? declarationModes : cur.declarationModes,
+        termsEditableByAdmin: typeof b.termsEditableByAdmin === "string" ? sanitizeText(b.termsEditableByAdmin).slice(0, 4e3) : cur.termsEditableByAdmin
+      };
       p3.addHistory({
         settingModule: "Customer & Privacy Settings",
         settingName: "Privacy & Duplicate Checks",
@@ -55002,11 +55422,16 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     requireAdmin,
     (req, res) => {
       const role = String(req.body?.role ?? "ADMIN");
-      if (!p3.dashboardPreferences[role]) return apiFail(res, "Invalid role.", 422);
+      if (role !== "ADMIN" && role !== "MANAGER" && role !== "STAFF") {
+        return apiFail(res, "Invalid role.", 422);
+      }
+      const rawPeriod = String(req.body?.defaultPeriod ?? "");
+      const defaultPeriod = rawPeriod === "This Week" || rawPeriod === "This Month" ? rawPeriod : "Today";
+      const enabledWidgets = Array.isArray(req.body?.enabledWidgets) ? req.body.enabledWidgets.slice(0, 50).map((w) => sanitizeText(String(w ?? "")).slice(0, 100)).filter(Boolean) : p3.dashboardPreferences[role].enabledWidgets;
       p3.dashboardPreferences[role] = {
         role,
-        defaultPeriod: req.body?.defaultPeriod || "Today",
-        enabledWidgets: Array.isArray(req.body?.enabledWidgets) ? req.body.enabledWidgets : p3.dashboardPreferences[role].enabledWidgets
+        defaultPeriod,
+        enabledWidgets
       };
       return apiOk(res, p3.dashboardPreferences[role], `Dashboard widgets updated for ${role}.`);
     }
@@ -55016,7 +55441,16 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     requireAuth,
     requireAdmin,
     (req, res) => {
-      p3.reportSettings = { ...p3.reportSettings, ...req.body ?? {} };
+      const b = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+      const cur = p3.reportSettings;
+      const defaultExportFormat = b.defaultExportFormat === "PDF" || b.defaultExportFormat === "Excel" || b.defaultExportFormat === "CSV" ? b.defaultExportFormat : cur.defaultExportFormat;
+      const rawTime = typeof b.autoReportTime === "string" ? b.autoReportTime.trim() : "";
+      const autoReportTime = /^\d{2}:\d{2}$/.test(rawTime) ? rawTime : cur.autoReportTime;
+      p3.reportSettings = {
+        defaultExportFormat,
+        autoDailyReportEnabled: typeof b.autoDailyReportEnabled === "boolean" ? b.autoDailyReportEnabled : cur.autoDailyReportEnabled,
+        autoReportTime
+      };
       return apiOk(res, p3.reportSettings, "Report & Export settings saved.");
     }
   );
@@ -55030,9 +55464,14 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     requireAuth,
     requireMasterAdmin,
     (req, res) => {
+      const b = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+      const cur = p3.maintenanceSettings;
       p3.maintenanceSettings = {
-        ...p3.maintenanceSettings,
-        ...req.body ?? {},
+        maintenanceMode: typeof b.maintenanceMode === "boolean" ? b.maintenanceMode : cur.maintenanceMode,
+        maintenanceMessage: typeof b.maintenanceMessage === "string" ? sanitizeText(b.maintenanceMessage).slice(0, 500) : cur.maintenanceMessage,
+        debugMode: typeof b.debugMode === "boolean" ? b.debugMode : cur.debugMode,
+        errorAlertAdmin: typeof b.errorAlertAdmin === "boolean" ? b.errorAlertAdmin : cur.errorAlertAdmin,
+        errorAlertManager: typeof b.errorAlertManager === "boolean" ? b.errorAlertManager : cur.errorAlertManager,
         lastHealthCheckAt: (/* @__PURE__ */ new Date()).toISOString()
       };
       return apiOk(res, p3.maintenanceSettings, "Maintenance settings saved.");
@@ -57226,9 +57665,35 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         return fail(res, "Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.", 403);
       }
     }
-    const minSequence = Math.max(0, Math.floor(Number(b.minSequence) || 0));
-    if (minSequence > 0) {
-      p3.docSequence.seed("CUSTOMER", "MCC", p3.docSequence.getCurrentFinancialYear(), minSequence);
+    const currentFy = p3.docSequence.getCurrentFinancialYear();
+    const calcServerCustomerFloor = () => {
+      let maxSeq = 0;
+      const prefixRe = new RegExp(`^MCC-${currentFy}-(\\d+)$`);
+      for (const c of erp.customers) {
+        const m = prefixRe.exec(c.customerId || "");
+        if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
+      }
+      for (const rid of reservedCustomerIds) {
+        const m = prefixRe.exec(rid);
+        if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
+      }
+      return maxSeq;
+    };
+    const serverFloor = calcServerCustomerFloor();
+    if (serverFloor > 0) {
+      p3.docSequence.seed("CUSTOMER", "MCC", currentFy, serverFloor);
+    }
+    if (b.minSequence !== void 0 && b.minSequence !== null && b.minSequence !== "") {
+      const rawMinSeq = Number(b.minSequence);
+      if (!Number.isFinite(rawMinSeq) || !Number.isInteger(rawMinSeq) || rawMinSeq < 0 || rawMinSeq > 999999) {
+        return fail(res, "Invalid minSequence: must be an integer between 0 and 999999.", 422);
+      }
+      if (rawMinSeq > serverFloor) {
+        if (actor.role !== "ADMIN" && !securityStore.isMasterAdminUser(actor)) {
+          return fail(res, "Forbidden: only Admin can override customer sequence floor.", 403);
+        }
+        p3.docSequence.seed("CUSTOMER", "MCC", currentFy, rawMinSeq);
+      }
     }
     const customerId = await p3.docSequence.allocateNext("CUSTOMER", "MCC");
     reservedCustomerIds.add(customerId);
@@ -57353,16 +57818,42 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           if (!referralCheck.valid) {
             throw new HttpValidationError(referralCheck.error || "Invalid referral code.", 422);
           }
-          const isWellFormedCustomerId = /^MCC-\d{4}-\d{2}-\d{6}$/.test(requestedReservedId);
+          const currentFy = p3.docSequence.getCurrentFinancialYear();
+          const fyRe = new RegExp(`^MCC-${currentFy}-(\\d+)$`);
+          let serverFloor = 0;
+          for (const c of erp.customers) {
+            const m = fyRe.exec(c.customerId || "");
+            if (m) serverFloor = Math.max(serverFloor, Number(m[1]));
+          }
+          for (const rid of reservedCustomerIds) {
+            const m = fyRe.exec(rid);
+            if (m) serverFloor = Math.max(serverFloor, Number(m[1]));
+          }
+          if (serverFloor > 0) {
+            p3.docSequence.seed("CUSTOMER", "MCC", currentFy, serverFloor);
+          }
           let customerId;
-          if (requestedReservedId && (reservedCustomerIds.has(requestedReservedId) || isWellFormedCustomerId) && !erp.customers.some((c) => c.customerId === requestedReservedId)) {
-            reservedCustomerIds.delete(requestedReservedId);
-            allocatedReserved = true;
-            customerId = requestedReservedId;
-            const seqMatch = /^MCC-(\d{4}-\d{2})-(\d{6})$/.exec(customerId);
-            if (seqMatch) {
-              p3.docSequence.seed("CUSTOMER", "MCC", seqMatch[1], Number(seqMatch[2]));
+          if (requestedReservedId) {
+            const seqMatch = /^MCC-(\d{4}-\d{2})-(\d{6})$/.exec(requestedReservedId);
+            if (!seqMatch) {
+              throw new HttpValidationError("Invalid reservedCustomerId format.", 422);
             }
+            if (erp.customers.some((c) => c.customerId === requestedReservedId)) {
+              throw new HttpValidationError(`Customer ID ${requestedReservedId} is already assigned.`, 409);
+            }
+            const isReserved = reservedCustomerIds.has(requestedReservedId);
+            if (!isReserved && actor.role !== "ADMIN" && !securityStore.isMasterAdminUser(actor)) {
+              throw new HttpValidationError(
+                "Forbidden: Customer ID must be reserved through /api/erp/customers/reserve-id first.",
+                403
+              );
+            }
+            if (isReserved) {
+              reservedCustomerIds.delete(requestedReservedId);
+              allocatedReserved = true;
+            }
+            customerId = requestedReservedId;
+            p3.docSequence.seed("CUSTOMER", "MCC", seqMatch[1], Number(seqMatch[2]));
           } else {
             customerId = await p3.docSequence.allocateNext("CUSTOMER", "MCC");
           }
@@ -57708,6 +58199,55 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       }
       if (!challenge || !challenge.verified || challenge.purpose !== "MOBILE_VERIFICATION" || challenge.expiresAt <= Date.now()) {
         return fail(res, "Mobile verification OTP token is invalid or not verified.", 422);
+      }
+      const verifiedTargetNorm = normalizePhone(challenge.target);
+      if (!verifiedTargetNorm) {
+        return fail(res, "Mobile verification OTP target is invalid.", 422);
+      }
+      const hasNewMobile = typeof newMobile === "string" && newMobile.trim().length > 0;
+      const hasNewWhatsapp = typeof newWhatsapp === "string" && newWhatsapp.trim().length > 0;
+      const newMobileNorm = hasNewMobile ? normalizePhone(newMobile) : "";
+      const newWhatsappNorm = hasNewWhatsapp ? normalizePhone(newWhatsapp) : "";
+      const existingMobileNorm = normalizePhone(customer.mobile);
+      const existingWhatsappNorm = normalizePhone(customer.whatsapp);
+      const mobileChanging = hasNewMobile && newMobileNorm !== existingMobileNorm;
+      const whatsappChanging = hasNewWhatsapp && newWhatsappNorm !== existingWhatsappNorm;
+      if (mobileChanging && newMobileNorm !== verifiedTargetNorm) {
+        return fail(
+          res,
+          "Mobile verification OTP token does not match the submitted new mobile number.",
+          422
+        );
+      }
+      if (whatsappChanging && newWhatsappNorm !== verifiedTargetNorm) {
+        return fail(
+          res,
+          "Mobile verification OTP token does not match the submitted new WhatsApp number.",
+          422
+        );
+      }
+      if (!mobileChanging && !whatsappChanging) {
+        if (hasNewMobile && newMobileNorm !== verifiedTargetNorm) {
+          return fail(
+            res,
+            "Mobile verification OTP token does not match the customer mobile number.",
+            422
+          );
+        }
+        if (!hasNewMobile && hasNewWhatsapp && newWhatsappNorm !== verifiedTargetNorm) {
+          return fail(
+            res,
+            "Mobile verification OTP token does not match the customer WhatsApp number.",
+            422
+          );
+        }
+        if (!hasNewMobile && !hasNewWhatsapp && verifiedTargetNorm !== existingMobileNorm && verifiedTargetNorm !== existingWhatsappNorm) {
+          return fail(
+            res,
+            "Mobile verification OTP token does not match this customer contact number.",
+            422
+          );
+        }
       }
       consumedVerificationToken = tokenId;
       prevOtpChallengeSnap = structuredClone(challenge);
@@ -60126,7 +60666,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.get("/api/erp/applications/:appNo", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "applications", "VIEW");
     if (!actor) return;
-    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    const application = erp.applications.find(
+      (a) => a.applicationNo === req.params.appNo && !a.archivedAt && !a.deletedAt && !erp.deletedApplicationNos.has(a.applicationNo)
+    );
     if (!application) return fail(res, "Application not found.", 404);
     if (!canAccessApplication(actor, application)) {
       securityStore.addSecurityLog({
@@ -61193,7 +61735,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.post("/api/erp/applications/:appNo/documents", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "documents", "ADD");
     if (!actor) return;
-    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    const application = erp.applications.find(
+      (a) => a.applicationNo === req.params.appNo && !a.archivedAt && !a.deletedAt && !erp.deletedApplicationNos.has(a.applicationNo)
+    );
     if (!application) return fail(res, "Application not found.", 404);
     if (!canAccessApplication(actor, application)) {
       return fail(res, "Forbidden: cannot upload documents to another staff application.", 403);
@@ -63228,8 +63772,25 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       }
       return { ok: true, rootFolder, ownerSeg };
     }
-    if (rootFolder === "applications" && ownerSeg) {
-      const linkedApp = erp.applications.find((a) => a.applicationNo === ownerSeg);
+    if (rootFolder === "applications") {
+      const candidateAppNo = segments[2] && ownerSeg && /^MCC-/i.test(ownerSeg) ? segments[2] : ownerSeg;
+      const linkedApp = candidateAppNo ? erp.applications.find(
+        (a) => a.applicationNo === candidateAppNo && !a.archivedAt && !a.deletedAt && !erp.deletedApplicationNos.has(a.applicationNo)
+      ) : void 0;
+      if (action === "UPLOAD" && !linkedApp) {
+        return {
+          ok: false,
+          status: 404,
+          message: "Application not found for storage upload."
+        };
+      }
+      if (linkedApp && segments[2] && ownerSeg && /^MCC-/i.test(ownerSeg) && linkedApp.customerId !== ownerSeg) {
+        return {
+          ok: false,
+          status: 403,
+          message: "Forbidden: application storage customer folder mismatch."
+        };
+      }
       if (linkedApp && !canAccessApplication(actor, linkedApp)) {
         return {
           ok: false,
@@ -70481,6 +71042,17 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
   const publicOtpChallenges = /* @__PURE__ */ new Map();
   const verifiedBookingTokens = /* @__PURE__ */ new Map();
   const mobileSendTimestamps = /* @__PURE__ */ new Map();
+  const APPOINTMENT_OTP_CHALLENGES_COL = "appointment_otp_challenges";
+  const APPOINTMENT_BOOKING_TOKENS_COL = "appointment_booking_tokens";
+  const APPOINTMENT_OTP_RATE_LIMITS_COL = "appointment_otp_rate_limits";
+  const getAppointmentOtpFirestore = () => {
+    if (isTestRuntimeWithoutEmulator()) return null;
+    const db = getFirebaseAdminFirestore();
+    if (!db && isAuthoritativeFirestoreRequired()) {
+      throw buildAuthoritativeAuthPersistenceError("appointment OTP verification");
+    }
+    return db;
+  };
   const pruneEphemMaps = () => {
     const now = Date.now();
     for (const [id, ch] of publicOtpChallenges.entries()) {
@@ -70492,6 +71064,35 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       if (now > rec.expiresAtMs + 6e4) {
         verifiedBookingTokens.delete(tokHash);
       }
+    }
+  };
+  const cleanupExpiredAppointmentOtpDocs = async (db) => {
+    const cutoff = Date.now() - 6e4;
+    try {
+      const [chSnap, tokSnap] = await Promise.all([
+        db.collection(APPOINTMENT_OTP_CHALLENGES_COL).get(),
+        db.collection(APPOINTMENT_BOOKING_TOKENS_COL).get()
+      ]);
+      const batch = db.batch();
+      let deletions = 0;
+      chSnap.docs.forEach((d) => {
+        const data = d.data();
+        if (typeof data?.expiresAtMs === "number" && data.expiresAtMs < cutoff && deletions < 200) {
+          batch.delete(db.collection(APPOINTMENT_OTP_CHALLENGES_COL).doc(d.id));
+          deletions += 1;
+        }
+      });
+      tokSnap.docs.forEach((d) => {
+        const data = d.data();
+        if (typeof data?.expiresAtMs === "number" && data.expiresAtMs < cutoff && deletions < 400) {
+          batch.delete(db.collection(APPOINTMENT_BOOKING_TOKENS_COL).doc(d.id));
+          deletions += 1;
+        }
+      });
+      if (deletions > 0) {
+        await batch.commit();
+      }
+    } catch {
     }
   };
   const requireAppointmentPerm = (perm) => (req, res, next) => {
@@ -70518,65 +71119,31 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
   const dispatchAppointmentNotifications = async (params) => {
     const { record, eventKey, actorUserId, messagePreview } = params;
     const matchedCust = record.existingCustomerId ? erp.customers.find((c) => c.customerId === record.existingCustomerId && !c.deletedAt) : erp.customers.find((c) => c.mobile.slice(-10) === record.mobile && !c.deletedAt);
-    const dashNotifId = erp.nextNumericId("notif");
-    const dashNotificationId = `NOTIF-${dashNotifId}`;
-    const dashNotif = {
-      id: dashNotifId,
-      notificationId: dashNotificationId,
-      applicationNo: record.appointmentId,
-      customerId: matchedCust?.customerId || record.appointmentId,
-      channel: "DASHBOARD",
-      eventKey,
-      recipient: record.mobile,
-      recipientUserId: matchedCust?.portalUid || "",
-      recipientUid: matchedCust?.portalUid || "",
-      messagePreview: sanitizeText(messagePreview),
-      consentChecked: true,
-      consentGranted: true,
-      status: "Delivered (Internal)",
-      statusReason: `Recorded inside MUN COMPUTER Appointments desk (${record.bookingSource}).`,
-      isRead: false,
-      readAt: null,
-      createdBy: actorUserId,
-      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    const addedNotifIds = [];
+    const prevDispatched = record.notificationDispatched;
+    const prevSummary = record.notificationChannelSummary;
+    const rollbackAddedNotifs = () => {
+      if (addedNotifIds.length > 0) {
+        const addedSet = new Set(addedNotifIds);
+        for (let i = erp.notifications.length - 1; i >= 0; i -= 1) {
+          const nid = erp.notifications[i].notificationId || `NOTIF-${erp.notifications[i].id}`;
+          if (addedSet.has(nid)) {
+            erp.notifications.splice(i, 1);
+          }
+        }
+      }
+      record.notificationDispatched = prevDispatched;
+      record.notificationChannelSummary = prevSummary;
     };
-    erp.notifications.unshift(dashNotif);
-    await assertRequiredAdminFirestoreWrite(
-      `notifications/${dashNotificationId}`,
-      () => syncNotificationToFirebase(dashNotif)
-    );
-    let smsDispatched = false;
-    let smsSummary = "Dashboard alert recorded";
-    const smsCfg = p3.getSmsGatewayConfig();
-    if (isFast2SmsConfigured(smsCfg)) {
-      const smsRes = await sendFast2SmsTemplateMessage({
-        mobile: record.mobile,
-        purpose: "SERVICE_REQUEST",
-        variables: [record.customerName, record.appointmentId, record.tokenNumber],
-        fallbackText: messagePreview,
-        runtimeConfig: smsCfg
-      }).catch((err) => {
-        console.warn(
-          "[Fast2SMS Warning] appointment notification SMS:",
-          err instanceof Error ? err.message : "SMS dispatch failed"
-        );
-        return {
-          sent: false,
-          providerConfigured: true,
-          sandboxMode: false,
-          detail: "SMS dispatch failed"
-        };
-      });
-      smsDispatched = Boolean(smsRes.sent && !smsRes.sandboxMode);
-      smsSummary = smsDispatched ? "Dashboard + Fast2SMS SMS sent" : `Dashboard (${smsRes.detail})`;
-      const smsNotifId = erp.nextNumericId("notif");
-      const smsNotificationId = `NOTIF-${smsNotifId}`;
-      const smsNotif = {
-        id: smsNotifId,
-        notificationId: smsNotificationId,
+    try {
+      const dashNotifId = erp.nextNumericId("notif");
+      const dashNotificationId = `NOTIF-${dashNotifId}`;
+      const dashNotif = {
+        id: dashNotifId,
+        notificationId: dashNotificationId,
         applicationNo: record.appointmentId,
         customerId: matchedCust?.customerId || record.appointmentId,
-        channel: "SMS",
+        channel: "DASHBOARD",
         eventKey,
         recipient: record.mobile,
         recipientUserId: matchedCust?.portalUid || "",
@@ -70584,21 +71151,78 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         messagePreview: sanitizeText(messagePreview),
         consentChecked: true,
         consentGranted: true,
-        status: smsDispatched ? "Pending Provider" : "Failed",
-        statusReason: smsRes.detail,
+        status: "Delivered (Internal)",
+        statusReason: `Recorded inside MUN COMPUTER Appointments desk (${record.bookingSource}).`,
         isRead: false,
         readAt: null,
         createdBy: actorUserId,
         createdAt: (/* @__PURE__ */ new Date()).toISOString()
       };
-      erp.notifications.unshift(smsNotif);
+      erp.notifications.unshift(dashNotif);
+      addedNotifIds.push(dashNotificationId);
       await assertRequiredAdminFirestoreWrite(
-        `notifications/${smsNotificationId}`,
-        () => syncNotificationToFirebase(smsNotif)
+        `notifications/${dashNotificationId}`,
+        () => syncNotificationToFirebase(dashNotif)
       );
+      let smsDispatched = false;
+      let smsSummary = "Dashboard alert recorded";
+      const smsCfg = p3.getSmsGatewayConfig();
+      if (isFast2SmsConfigured(smsCfg)) {
+        const smsRes = await sendFast2SmsTemplateMessage({
+          mobile: record.mobile,
+          purpose: "SERVICE_REQUEST",
+          variables: [record.customerName, record.appointmentId, record.tokenNumber],
+          fallbackText: messagePreview,
+          runtimeConfig: smsCfg
+        }).catch((err) => {
+          console.warn(
+            "[Fast2SMS Warning] appointment notification SMS:",
+            err instanceof Error ? err.message : "SMS dispatch failed"
+          );
+          return {
+            sent: false,
+            providerConfigured: true,
+            sandboxMode: false,
+            detail: "SMS dispatch failed"
+          };
+        });
+        smsDispatched = Boolean(smsRes.sent && !smsRes.sandboxMode);
+        smsSummary = smsDispatched ? "Dashboard + Fast2SMS SMS sent" : `Dashboard (${smsRes.detail})`;
+        const smsNotifId = erp.nextNumericId("notif");
+        const smsNotificationId = `NOTIF-${smsNotifId}`;
+        const smsNotif = {
+          id: smsNotifId,
+          notificationId: smsNotificationId,
+          applicationNo: record.appointmentId,
+          customerId: matchedCust?.customerId || record.appointmentId,
+          channel: "SMS",
+          eventKey,
+          recipient: record.mobile,
+          recipientUserId: matchedCust?.portalUid || "",
+          recipientUid: matchedCust?.portalUid || "",
+          messagePreview: sanitizeText(messagePreview),
+          consentChecked: true,
+          consentGranted: true,
+          status: smsDispatched ? "Pending Provider" : "Failed",
+          statusReason: smsRes.detail,
+          isRead: false,
+          readAt: null,
+          createdBy: actorUserId,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+        erp.notifications.unshift(smsNotif);
+        addedNotifIds.push(smsNotificationId);
+        await assertRequiredAdminFirestoreWrite(
+          `notifications/${smsNotificationId}`,
+          () => syncNotificationToFirebase(smsNotif)
+        );
+      }
+      record.notificationDispatched = true;
+      record.notificationChannelSummary = smsSummary;
+    } catch (err) {
+      rollbackAddedNotifs();
+      throw err;
     }
-    record.notificationDispatched = true;
-    record.notificationChannelSummary = smsSummary;
   };
   app.get("/api/public/appointments/config", (_req, res) => {
     const cp = p3.companyProfile;
@@ -70708,20 +71332,54 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     }
     const now = Date.now();
     const mobile = mobCheck.mobile;
-    for (const ch of publicOtpChallenges.values()) {
-      if (ch.mobile === mobile && !ch.consumed && now - ch.createdAtMs < OTP_RESEND_COOLDOWN_MS) {
-        const retryAfter = Math.ceil((OTP_RESEND_COOLDOWN_MS - (now - ch.createdAtMs)) / 1e3);
+    let otpDb = null;
+    try {
+      otpDb = getAppointmentOtpFirestore();
+    } catch (err) {
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Appointment OTP persistence unavailable.", status);
+    }
+    let mobRecent = [];
+    if (otpDb) {
+      try {
+        const rateSnap = await otpDb.collection(APPOINTMENT_OTP_RATE_LIMITS_COL).doc(mobile).get();
+        if (rateSnap.exists) {
+          const data = rateSnap.data();
+          if (typeof data?.lastSentAtMs === "number" && now - data.lastSentAtMs < OTP_RESEND_COOLDOWN_MS) {
+            const retryAfter = Math.ceil((OTP_RESEND_COOLDOWN_MS - (now - data.lastSentAtMs)) / 1e3);
+            return fail3(
+              res,
+              `Please wait ${retryAfter} seconds before requesting another OTP.`,
+              429,
+              { retryAfterSeconds: retryAfter }
+            );
+          }
+          mobRecent = Array.isArray(data?.timestamps) ? data.timestamps.filter((t) => typeof t === "number" && now - t < MOBILE_SEND_WINDOW_MS) : [];
+        }
+      } catch (err) {
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         return fail3(
           res,
-          `Please wait ${retryAfter} seconds before requesting another OTP.`,
-          429,
-          { retryAfterSeconds: retryAfter }
+          err instanceof Error ? err.message : "Unable to read appointment OTP rate-limit state.",
+          status
         );
       }
+    } else {
+      for (const ch of publicOtpChallenges.values()) {
+        if (ch.mobile === mobile && !ch.consumed && now - ch.createdAtMs < OTP_RESEND_COOLDOWN_MS) {
+          const retryAfter = Math.ceil((OTP_RESEND_COOLDOWN_MS - (now - ch.createdAtMs)) / 1e3);
+          return fail3(
+            res,
+            `Please wait ${retryAfter} seconds before requesting another OTP.`,
+            429,
+            { retryAfterSeconds: retryAfter }
+          );
+        }
+      }
+      mobRecent = (mobileSendTimestamps.get(mobile) || []).filter(
+        (t) => now - t < MOBILE_SEND_WINDOW_MS
+      );
     }
-    const mobRecent = (mobileSendTimestamps.get(mobile) || []).filter(
-      (t) => now - t < MOBILE_SEND_WINDOW_MS
-    );
     if (mobRecent.length >= MOBILE_MAX_SENDS_PER_WINDOW) {
       return fail3(
         res,
@@ -70776,8 +71434,38 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         smsResult.providerConfigured ? 502 : 503
       );
     }
-    publicOtpChallenges.set(challengeId, challenge);
-    mobileSendTimestamps.set(mobile, [...mobRecent, now]);
+    if (otpDb) {
+      try {
+        await assertRequiredAdminFirestoreWrite(`${APPOINTMENT_OTP_CHALLENGES_COL}/${challengeId}`, async () => {
+          const batch = otpDb.batch();
+          batch.set(
+            otpDb.collection(APPOINTMENT_OTP_CHALLENGES_COL).doc(challengeId),
+            challenge
+          );
+          batch.set(
+            otpDb.collection(APPOINTMENT_OTP_RATE_LIMITS_COL).doc(mobile),
+            {
+              mobile,
+              lastSentAtMs: now,
+              timestamps: [...mobRecent, now],
+              updatedAtMs: now
+            }
+          );
+          await batch.commit();
+        });
+        void cleanupExpiredAppointmentOtpDocs(otpDb);
+      } catch (err) {
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return fail3(
+          res,
+          err instanceof Error ? err.message : "Unable to persist appointment OTP challenge.",
+          status
+        );
+      }
+    } else {
+      publicOtpChallenges.set(challengeId, challenge);
+      mobileSendTimestamps.set(mobile, [...mobRecent, now]);
+    }
     return ok3(
       res,
       {
@@ -70823,11 +71511,90 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     if (!challengeId || !mobCheck.valid || !/^\d{6}$/.test(rawOtp)) {
       return fail3(res, "Challenge ID, valid 10-digit mobile, and 6-digit OTP are required.", 400);
     }
+    let otpDb = null;
+    try {
+      otpDb = getAppointmentOtpFirestore();
+    } catch (err) {
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Appointment OTP persistence unavailable.", status);
+    }
+    const now = Date.now();
+    if (otpDb) {
+      try {
+        const challengeRef = otpDb.collection(APPOINTMENT_OTP_CHALLENGES_COL).doc(challengeId);
+        const txResult = await otpDb.runTransaction(async (tx) => {
+          const snap = await tx.get(challengeRef);
+          if (!snap.exists) {
+            return { ok: false, status: 400, message: "OTP challenge is invalid or has expired. Please request a new OTP." };
+          }
+          const ch2 = snap.data();
+          if (now > ch2.expiresAtMs) {
+            tx.delete(challengeRef);
+            return { ok: false, status: 410, message: "OTP has expired. Please request a new 6-digit OTP." };
+          }
+          if (ch2.consumed || ch2.verified) {
+            return { ok: false, status: 400, message: "This OTP has already been used. Please request a new OTP if needed." };
+          }
+          if (ch2.mobile !== mobCheck.mobile || ch2.bookingSessionId !== bookingSessionId) {
+            return { ok: false, status: 403, message: "Mobile number or booking session does not match the OTP request." };
+          }
+          if (ch2.attempts >= ch2.maxAttempts) {
+            return { ok: false, status: 429, message: "Maximum OTP verification attempts exceeded. Request a new OTP." };
+          }
+          const candidateHash2 = hmacOtp(rawOtp, `${ch2.challengeId}:${ch2.salt}`);
+          if (!verifyTimingSafeHex(ch2.otpHash, candidateHash2)) {
+            const nextAttempts = ch2.attempts + 1;
+            tx.set(challengeRef, { ...ch2, attempts: nextAttempts });
+            const remaining = Math.max(0, ch2.maxAttempts - nextAttempts);
+            if (remaining === 0) {
+              return { ok: false, status: 429, message: "Maximum OTP verification attempts exceeded. Request a new OTP." };
+            }
+            return { ok: false, status: 400, message: `Incorrect OTP. ${remaining} attempt${remaining === 1 ? "" : "s"} remaining.` };
+          }
+          const bookingToken2 = `apt_tok_${generateToken(24)}`;
+          const tokenHash2 = sha256(bookingToken2);
+          const tokenRecord = {
+            tokenHash: tokenHash2,
+            mobile: ch2.mobile,
+            bookingSessionId: ch2.bookingSessionId,
+            challengeId: ch2.challengeId,
+            verifiedAt: new Date(now).toISOString(),
+            expiresAtMs: now + BOOKING_TOKEN_TTL_MS,
+            consumed: false
+          };
+          tx.set(challengeRef, { ...ch2, verified: true, consumed: true });
+          tx.set(
+            otpDb.collection(APPOINTMENT_BOOKING_TOKENS_COL).doc(tokenHash2),
+            tokenRecord
+          );
+          return { ok: true, bookingToken: bookingToken2, mobile: ch2.mobile };
+        });
+        if (!txResult.ok) {
+          return fail3(res, txResult.message, txResult.status);
+        }
+        return ok3(
+          res,
+          {
+            verified: true,
+            bookingToken: txResult.bookingToken,
+            expiresInSeconds: Math.round(BOOKING_TOKEN_TTL_MS / 1e3),
+            mobile: txResult.mobile
+          },
+          "Mobile number verified. Select an available slot to confirm your appointment."
+        );
+      } catch (err) {
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return fail3(
+          res,
+          err instanceof Error ? err.message : "Unable to verify appointment OTP against Cloud Firestore.",
+          status
+        );
+      }
+    }
     const ch = publicOtpChallenges.get(challengeId);
     if (!ch) {
       return fail3(res, "OTP challenge is invalid or has expired. Please request a new OTP.", 400);
     }
-    const now = Date.now();
     if (now > ch.expiresAtMs) {
       publicOtpChallenges.delete(challengeId);
       return fail3(res, "OTP has expired. Please request a new 6-digit OTP.", 410);
@@ -70925,18 +71692,42 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     if (parseHhMmToMinutes(slotStartTime) < 0) {
       return fail3(res, "Valid slot start time (HH:mm) is required.", 400);
     }
+    let otpDb = null;
+    try {
+      otpDb = getAppointmentOtpFirestore();
+    } catch (err) {
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Appointment OTP persistence unavailable.", status);
+    }
     let tokenRecord;
+    const tokenHash = bookingToken ? sha256(bookingToken) : "";
     if (settings.otpRequired) {
       if (!bookingToken || !bookingSessionId) {
         return fail3(res, "Mandatory mobile OTP verification is required before booking.", 401);
       }
-      const tokenHash = sha256(bookingToken);
-      tokenRecord = verifiedBookingTokens.get(tokenHash);
+      if (otpDb) {
+        try {
+          const tokSnap = await otpDb.collection(APPOINTMENT_BOOKING_TOKENS_COL).doc(tokenHash).get();
+          if (tokSnap.exists) {
+            tokenRecord = tokSnap.data();
+          }
+        } catch (err) {
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return fail3(res, err instanceof Error ? err.message : "Unable to verify booking token in Cloud Firestore.", status);
+        }
+      } else {
+        tokenRecord = verifiedBookingTokens.get(tokenHash);
+      }
       if (!tokenRecord || tokenRecord.consumed) {
         return fail3(res, "OTP verification token is missing, invalid, or already used.", 401);
       }
       if (Date.now() > tokenRecord.expiresAtMs) {
-        verifiedBookingTokens.delete(tokenHash);
+        if (otpDb) {
+          await otpDb.collection(APPOINTMENT_BOOKING_TOKENS_COL).doc(tokenHash).delete().catch(() => {
+          });
+        } else {
+          verifiedBookingTokens.delete(tokenHash);
+        }
         return fail3(res, "OTP verification session expired. Please verify mobile OTP again.", 401);
       }
       if (tokenRecord.mobile !== mobCheck.mobile || tokenRecord.bookingSessionId !== bookingSessionId) {
@@ -71030,9 +71821,10 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
           errorMessage: `Duplicate booking prevented: Mobile ${mobCheck.mobile} already has an active appointment (${duplicateBooking.appointmentId} \xB7 Token ${duplicateBooking.tokenNumber}) for ${service.name} on ${formatDateDdMmYyyy(appointmentDate)}.`
         };
       }
-      if (tokenRecord) {
+      if (tokenRecord && !otpDb) {
         tokenRecord.consumed = true;
       }
+      const prevDocSeq = structuredClone(p3.docSequence.exportState());
       const prefix = p3.globalConfig.prefixes.APPOINTMENT || "MAP";
       const formattedAppointmentId = await p3.docSequence.allocateNext("APPOINTMENT", prefix);
       const financialYear = p3.docSequence.getCurrentFinancialYear();
@@ -71098,23 +71890,70 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       };
       erp.appointments.unshift(record2);
       try {
-        await assertRequiredAdminFirestoreWrite(
-          `appointments/${record2.appointmentId}`,
-          () => syncAppointmentToFirebase(record2)
-        );
+        if (otpDb && settings.otpRequired && tokenHash) {
+          const safeAppId = sanitizeKey(record2.appointmentId);
+          const { trackingTokenHash: _omitHash, ...safeAppointmentPayload } = record2;
+          await assertRequiredAdminFirestoreWrite(
+            `appointments/${record2.appointmentId}`,
+            () => otpDb.runTransaction(async (tx) => {
+              const tokenRef = otpDb.collection(APPOINTMENT_BOOKING_TOKENS_COL).doc(tokenHash);
+              const tSnap = await tx.get(tokenRef);
+              if (!tSnap.exists) {
+                throw new FirestorePersistenceError("OTP verification token is missing or expired.", 401, "OTP_TOKEN_INVALID");
+              }
+              const liveTok = tSnap.data();
+              if (liveTok.consumed || Date.now() > liveTok.expiresAtMs || liveTok.mobile !== mobCheck.mobile || liveTok.bookingSessionId !== bookingSessionId) {
+                throw new FirestorePersistenceError("OTP verification token was already consumed or mismatched.", 401, "OTP_TOKEN_CONSUMED");
+              }
+              tx.set(tokenRef, { ...liveTok, consumed: true });
+              tx.set(
+                otpDb.collection("appointments").doc(safeAppId),
+                stripUndefinedDeep(safeAppointmentPayload)
+              );
+            })
+          );
+          if (tokenRecord) tokenRecord.consumed = true;
+        } else {
+          await assertRequiredAdminFirestoreWrite(
+            `appointments/${record2.appointmentId}`,
+            () => syncAppointmentToFirebase(record2)
+          );
+        }
       } catch (err) {
         const idx = erp.appointments.indexOf(record2);
         if (idx >= 0) erp.appointments.splice(idx, 1);
-        if (tokenRecord) tokenRecord.consumed = false;
+        p3.docSequence.hydrateState(prevDocSeq);
+        if (tokenRecord && !otpDb) tokenRecord.consumed = false;
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment booking to Cloud Firestore.";
-        return { errorStatus: 503, errorMessage: msg };
+        return { errorStatus: status, errorMessage: msg };
       }
-      await dispatchAppointmentNotifications({
-        record: record2,
-        eventKey: "APPOINTMENT_CONFIRMED",
-        actorUserId: "PUBLIC_PORTAL",
-        messagePreview: `Appointment ${record2.appointmentId} (${record2.tokenNumber}) confirmed for ${record2.customerName} on ${formatDateDdMmYyyy(record2.appointmentDate)} ${requestedSlot.label}.`
-      });
+      try {
+        await dispatchAppointmentNotifications({
+          record: record2,
+          eventKey: "APPOINTMENT_CONFIRMED",
+          actorUserId: "PUBLIC_PORTAL",
+          messagePreview: `Appointment ${record2.appointmentId} (${record2.tokenNumber}) confirmed for ${record2.customerName} on ${formatDateDdMmYyyy(record2.appointmentDate)} ${requestedSlot.label}.`
+        });
+      } catch (err) {
+        const idx = erp.appointments.indexOf(record2);
+        if (idx >= 0) erp.appointments.splice(idx, 1);
+        p3.docSequence.hydrateState(prevDocSeq);
+        if (otpDb) {
+          const rollbackDb = otpDb;
+          await rollbackDb.collection("appointments").doc(sanitizeKey(record2.appointmentId)).delete().catch(() => {
+          });
+          if (settings.otpRequired && tokenHash && tokenRecord) {
+            await rollbackDb.collection(APPOINTMENT_BOOKING_TOKENS_COL).doc(tokenHash).set({ ...tokenRecord, consumed: false }).catch(() => {
+            });
+          }
+        } else if (tokenRecord) {
+          tokenRecord.consumed = false;
+        }
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment notification to Cloud Firestore; booking rolled back.";
+        return { errorStatus: status, errorMessage: msg };
+      }
       onPersistRuntime?.();
       return {
         record: record2,
@@ -71451,23 +72290,14 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     );
     erp.appointmentSettings.holidays.push(record);
     erp.appointmentSettings.holidays.sort((a, b) => a.date.localeCompare(b.date));
-    try {
-      await assertRequiredAdminFirestoreWrite(
-        `appointmentSettings/holiday/${record.holidayId}`,
-        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
-      );
-    } catch (err) {
-      erp.appointmentSettings.holidays = prevHolidays;
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return fail3(res, err instanceof Error ? err.message : "Unable to persist holiday record to Cloud Firestore.", status);
-    }
     const affectedAppointments = erp.appointments.filter(
       (a) => a.appointmentDate === date && !INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== "Completed" && a.status !== "No Show"
     ).map(sanitizeAppointmentForResponse);
+    let holNotif = null;
     if (isClosed && affectedAppointments.length > 0) {
       const holNotifId = erp.nextNumericId("notif");
       const holNotificationId = `NOTIF-${holNotifId}`;
-      const holNotif = {
+      holNotif = {
         id: holNotifId,
         notificationId: holNotificationId,
         applicationNo: record.holidayId,
@@ -71488,10 +72318,77 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         createdAt: nowIso
       };
       erp.notifications.unshift(holNotif);
-      await assertRequiredAdminFirestoreWrite(
-        `notifications/${holNotificationId}`,
-        () => syncNotificationToFirebase(holNotif)
-      );
+    }
+    try {
+      const db = !isTestRuntimeWithoutEmulator() ? getFirebaseAdminFirestore() : null;
+      if (db) {
+        await assertRequiredAdminFirestoreWrite(`appointmentSettings/holiday/${record.holidayId}`, async () => {
+          const batch = db.batch();
+          const settingsNow = erp.appointmentSettings.updatedAt || nowIso;
+          batch.set(
+            db.collection("settings").doc("appointmentSettings"),
+            stripUndefinedDeep({
+              ...erp.appointmentSettings,
+              settingKey: "appointmentSettings",
+              updatedByUid: "SYSTEM",
+              createdAt: settingsNow,
+              updatedAt: settingsNow
+            }),
+            { merge: true }
+          );
+          if (holNotif) {
+            batch.set(
+              db.collection("notifications").doc(sanitizeKey(holNotif.notificationId)),
+              {
+                notificationId: holNotif.notificationId,
+                id: holNotif.id,
+                applicationNo: holNotif.applicationNo,
+                customerId: holNotif.customerId,
+                channel: holNotif.channel,
+                eventKey: holNotif.eventKey,
+                recipient: holNotif.recipient,
+                messagePreview: holNotif.messagePreview,
+                consentChecked: holNotif.consentChecked,
+                consentGranted: holNotif.consentGranted,
+                status: holNotif.status,
+                statusReason: holNotif.statusReason,
+                recipientUid: holNotif.recipientUid,
+                recipientUserId: holNotif.recipientUserId,
+                isRead: false,
+                readAt: null,
+                createdBy: holNotif.createdBy,
+                createdByUid: holNotif.createdBy,
+                createdAt: holNotif.createdAt,
+                updatedAt: holNotif.createdAt
+              },
+              { merge: true }
+            );
+          }
+          await batch.commit();
+        });
+      } else {
+        await assertRequiredAdminFirestoreWrite(
+          `appointmentSettings/holiday/${record.holidayId}`,
+          () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+        );
+        if (holNotif) {
+          await assertRequiredAdminFirestoreWrite(
+            `notifications/${holNotif.notificationId}`,
+            () => syncNotificationToFirebase(holNotif)
+          );
+        }
+      }
+    } catch (err) {
+      erp.appointmentSettings.holidays = prevHolidays;
+      if (holNotif) {
+        const targetHolNotifId = holNotif.notificationId || `NOTIF-${holNotif.id}`;
+        const notifIdx = erp.notifications.findIndex(
+          (n) => (n.notificationId || `NOTIF-${n.id}`) === targetHolNotifId
+        );
+        if (notifIdx >= 0) erp.notifications.splice(notifIdx, 1);
+      }
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Unable to persist holiday record to Cloud Firestore.", status);
     }
     onPersistRuntime?.();
     return ok3(
@@ -71875,12 +72772,25 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment to Cloud Firestore.";
         return { errorStatus: 503, errorMessage: msg };
       }
-      await dispatchAppointmentNotifications({
-        record: record2,
-        eventKey: "APPOINTMENT_CONFIRMED",
-        actorUserId: actor.userId,
-        messagePreview: `Appointment ${record2.appointmentId} (${record2.tokenNumber}) confirmed for ${record2.customerName} on ${formatDateDdMmYyyy(record2.appointmentDate)} ${formatSlotLabel(record2.slotStartTime, record2.slotEndTime)}.`
-      });
+      try {
+        await dispatchAppointmentNotifications({
+          record: record2,
+          eventKey: "APPOINTMENT_CONFIRMED",
+          actorUserId: actor.userId,
+          messagePreview: `Appointment ${record2.appointmentId} (${record2.tokenNumber}) confirmed for ${record2.customerName} on ${formatDateDdMmYyyy(record2.appointmentDate)} ${formatSlotLabel(record2.slotStartTime, record2.slotEndTime)}.`
+        });
+      } catch (err) {
+        const idx = erp.appointments.indexOf(record2);
+        if (idx >= 0) erp.appointments.splice(idx, 1);
+        const db = !isTestRuntimeWithoutEmulator() ? getFirebaseAdminFirestore() : null;
+        if (db) {
+          await db.collection("appointments").doc(sanitizeKey(record2.appointmentId)).delete().catch(() => {
+          });
+        }
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment notification to Cloud Firestore.";
+        return { errorStatus: status, errorMessage: msg };
+      }
       onPersistRuntime?.();
       return { record: record2, trackingToken: trackingToken2 };
     });
@@ -72227,12 +73137,31 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist reschedule to Cloud Firestore.";
         return { errorStatus: 503, errorMessage: msg };
       }
-      await dispatchAppointmentNotifications({
-        record: record2,
-        eventKey: "APPOINTMENT_RESCHEDULED",
-        actorUserId: actor.userId,
-        messagePreview: `Appointment ${record2.appointmentId} rescheduled to ${formatDateDdMmYyyy(record2.appointmentDate)} ${formatSlotLabel(record2.slotStartTime, record2.slotEndTime)} (Token ${record2.tokenNumber}).`
-      });
+      try {
+        await dispatchAppointmentNotifications({
+          record: record2,
+          eventKey: "APPOINTMENT_RESCHEDULED",
+          actorUserId: actor.userId,
+          messagePreview: `Appointment ${record2.appointmentId} rescheduled to ${formatDateDdMmYyyy(record2.appointmentDate)} ${formatSlotLabel(record2.slotStartTime, record2.slotEndTime)} (Token ${record2.tokenNumber}).`
+        });
+      } catch (err) {
+        record2.appointmentDate = prevDateVal;
+        record2.slotStartTime = prevSlotVal;
+        record2.slotEndTime = prevEndVal;
+        record2.slotDurationMinutes = prevDurVal;
+        record2.tokenNumber = prevTokenNum;
+        record2.tokenSequence = prevTokenSeq;
+        record2.rescheduledFromDate = prevReschDate;
+        record2.rescheduledFromSlot = prevReschSlot;
+        record2.status = prevStatusVal;
+        record2.updatedAt = prevUpdatedVal;
+        record2.auditHistory.length = prevAuditLen;
+        await syncAppointmentToFirebase(record2).catch(() => {
+        });
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist reschedule notification to Cloud Firestore.";
+        return { errorStatus: status, errorMessage: msg };
+      }
       onPersistRuntime?.();
       return { record: record2 };
     });
@@ -72319,12 +73248,24 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         return { errorStatus: 503, errorMessage: msg };
       }
       if (targetStatus === "Cancelled") {
-        await dispatchAppointmentNotifications({
-          record: record2,
-          eventKey: "APPOINTMENT_CANCELLED",
-          actorUserId: actor.userId,
-          messagePreview: `Appointment ${record2.appointmentId} for ${formatDateDdMmYyyy(record2.appointmentDate)} has been cancelled. Reason: ${reason}.`
-        });
+        try {
+          await dispatchAppointmentNotifications({
+            record: record2,
+            eventKey: "APPOINTMENT_CANCELLED",
+            actorUserId: actor.userId,
+            messagePreview: `Appointment ${record2.appointmentId} for ${formatDateDdMmYyyy(record2.appointmentDate)} has been cancelled. Reason: ${reason}.`
+          });
+        } catch (err) {
+          record2.status = prevStatus;
+          record2.cancelReason = prevCancelReason;
+          record2.updatedAt = prevUpdatedAt;
+          record2.auditHistory.length = prevAuditLen;
+          await syncAppointmentToFirebase(record2).catch(() => {
+          });
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist cancellation notification to Cloud Firestore.";
+          return { errorStatus: status, errorMessage: msg };
+        }
       }
       onPersistRuntime?.();
       return { record: record2 };
@@ -72345,57 +73286,70 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     const assignedStaffId = sanitizeText(String(req.body?.assignedStaffId || "")) || null;
     const assignedCounterCode = sanitizeText(String(req.body?.assignedCounterCode || "")) || null;
     const notes = sanitizeText(String(req.body?.notes || ""));
-    const record = erp.appointments.find(
-      (a) => a.appointmentId.toUpperCase() === appointmentId
-    );
-    if (!record) {
-      return fail3(res, "Appointment not found.", 404);
-    }
-    if (!canModifyAppointmentRecord(actor, record)) {
-      return fail3(res, "Forbidden: Appointment is assigned to another staff member.", 403);
-    }
-    const canAssignOthers = securityStore.isMasterAdminUser(actor) || actor.role === "ADMIN" || actor.role === "MANAGER" || securityStore.hasPermission(actor, "appointments", "ASSIGN");
-    if (!canAssignOthers && assignedStaffId && assignedStaffId.toUpperCase() !== actor.userId.toUpperCase()) {
-      return fail3(res, "Forbidden: Missing appointments.ASSIGN permission to assign appointments to other staff.", 403);
-    }
-    const staffUser = assignedStaffId ? securityStore.findUserByUserId(assignedStaffId) : void 0;
-    if (assignedStaffId && !staffUser) {
-      return fail3(res, "Selected staff user not found.", 404);
-    }
-    const prevStaffId = record.assignedStaffId;
-    const prevStaffName = record.assignedStaffName;
-    const prevCounter = record.assignedCounterCode;
-    const prevUpdatedAt = record.updatedAt;
-    const prevAuditLen = record.auditHistory.length;
-    const prevAssign = `${record.assignedStaffId || "Unassigned"} / ${record.assignedCounterCode || "No Counter"}`;
-    record.assignedStaffId = staffUser?.userId || null;
-    record.assignedStaffName = staffUser?.fullName || null;
-    record.assignedCounterCode = assignedCounterCode;
-    record.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    record.auditHistory.push({
-      at: record.updatedAt,
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "STAFF_ASSIGNED",
-      previousValue: prevAssign,
-      newValue: `${record.assignedStaffId || "Unassigned"} / ${record.assignedCounterCode || "No Counter"}`,
-      notes: notes || void 0
-    });
-    try {
-      await assertRequiredAdminFirestoreWrite(
-        `appointments/${record.appointmentId}`,
-        () => syncAppointmentToFirebase(record)
+    const result = await erp.runAppointmentAtomic(async () => {
+      const record2 = erp.appointments.find(
+        (a) => a.appointmentId.toUpperCase() === appointmentId
       );
-    } catch (err) {
-      record.assignedStaffId = prevStaffId;
-      record.assignedStaffName = prevStaffName;
-      record.assignedCounterCode = prevCounter;
-      record.updatedAt = prevUpdatedAt;
-      record.auditHistory.length = prevAuditLen;
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return fail3(res, err instanceof Error ? err.message : "Unable to persist assignment to Cloud Firestore.", status);
+      if (!record2) {
+        return { errorStatus: 404, errorMessage: "Appointment not found." };
+      }
+      if (!canModifyAppointmentRecord(actor, record2)) {
+        return { errorStatus: 403, errorMessage: "Forbidden: Appointment is assigned to another staff member." };
+      }
+      const canAssignOthers = securityStore.isMasterAdminUser(actor) || actor.role === "ADMIN" || actor.role === "MANAGER" || securityStore.hasPermission(actor, "appointments", "ASSIGN");
+      if (!canAssignOthers && assignedStaffId && assignedStaffId.toUpperCase() !== actor.userId.toUpperCase()) {
+        return {
+          errorStatus: 403,
+          errorMessage: "Forbidden: Missing appointments.ASSIGN permission to assign appointments to other staff."
+        };
+      }
+      const staffUser = assignedStaffId ? securityStore.findUserByUserId(assignedStaffId) : void 0;
+      if (assignedStaffId && !staffUser) {
+        return { errorStatus: 404, errorMessage: "Selected staff user not found." };
+      }
+      const prevStaffId = record2.assignedStaffId;
+      const prevStaffName = record2.assignedStaffName;
+      const prevCounter = record2.assignedCounterCode;
+      const prevUpdatedAt = record2.updatedAt;
+      const prevAuditLen = record2.auditHistory.length;
+      const prevAssign = `${record2.assignedStaffId || "Unassigned"} / ${record2.assignedCounterCode || "No Counter"}`;
+      record2.assignedStaffId = staffUser?.userId || null;
+      record2.assignedStaffName = staffUser?.fullName || null;
+      record2.assignedCounterCode = assignedCounterCode;
+      record2.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      record2.auditHistory.push({
+        at: record2.updatedAt,
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "STAFF_ASSIGNED",
+        previousValue: prevAssign,
+        newValue: `${record2.assignedStaffId || "Unassigned"} / ${record2.assignedCounterCode || "No Counter"}`,
+        notes: notes || void 0
+      });
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        record2.assignedStaffId = prevStaffId;
+        record2.assignedStaffName = prevStaffName;
+        record2.assignedCounterCode = prevCounter;
+        record2.updatedAt = prevUpdatedAt;
+        record2.auditHistory.length = prevAuditLen;
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return {
+          errorStatus: status,
+          errorMessage: err instanceof Error ? err.message : "Unable to persist assignment to Cloud Firestore."
+        };
+      }
+      onPersistRuntime?.();
+      return { record: record2 };
+    });
+    if ("errorStatus" in result && result.errorStatus) {
+      return fail3(res, result.errorMessage, result.errorStatus);
     }
-    onPersistRuntime?.();
+    const { record } = result;
     return ok3(
       res,
       { appointment: sanitizeAppointmentForResponse(record) },
@@ -73477,11 +74431,17 @@ var FinanceStore = class {
       detail: lockedPeriod ? `Closed period ${lockedPeriod.periodCode} actively rejected unapproved journal posting.` : "No closed period configured for probe.",
       metricValue: lockedPeriod ? `${lockedPeriod.periodCode} Locked` : "N/A"
     });
-    const sampleBak = this.phase03Store.createEncryptedBackup("Hosting Server", actorUserId);
-    const checksumValid = Boolean(sampleBak.encryptedPayload) && sha256(sampleBak.encryptedPayload) === sampleBak.checksumSha256;
+    const probePayloadJson = JSON.stringify({
+      probeAt: (/* @__PURE__ */ new Date()).toISOString(),
+      auditBy: actorUserId,
+      companyProfile: this.phase03Store.companyProfile
+    });
+    const probeCiphertext = encryptSensitiveField(probePayloadJson);
+    const probeChecksum = sha256(probeCiphertext);
+    const checksumValid = Boolean(probeCiphertext) && sha256(probeCiphertext) === probeChecksum;
     let roundtripOk = false;
-    if (checksumValid && sampleBak.encryptedPayload) {
-      const dec = JSON.parse(decryptSensitiveField(sampleBak.encryptedPayload));
+    if (checksumValid && probeCiphertext) {
+      const dec = JSON.parse(decryptSensitiveField(probeCiphertext));
       roundtripOk = Boolean(dec.companyProfile?.companyName);
     }
     checks.push({
@@ -73489,7 +74449,7 @@ var FinanceStore = class {
       moduleRange: "Modules 28, 62",
       title: "AES-256-GCM Backup Encryption & SHA-256 Integrity",
       passed: checksumValid && roundtripOk,
-      detail: `Backup ${sampleBak.backupCode} verified via SHA-256 & AES-256-GCM decrypt roundtrip.`,
+      detail: "Read-only AES-256-GCM & SHA-256 encryption/decryption roundtrip verified without mutating backup archives.",
       metricValue: "AES-256-GCM OK"
     });
     const checksPassed = checks.filter((c) => c.passed).length;
@@ -76269,9 +77229,24 @@ var ReportStore = class {
 };
 
 // server/reports/excelExportService.ts
+function neutralizeSpreadsheetString(value) {
+  return /^[\s\u0000-\u001F]*[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+}
+function sanitizeExcelCell(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : String(value);
+  }
+  if (typeof value === "boolean") {
+    return value;
+  }
+  if (value === null || value === void 0) {
+    return "";
+  }
+  return neutralizeSpreadsheetString(String(value));
+}
 function sanitizeCsvCell(value) {
   const raw = value === null || value === void 0 ? "" : String(value);
-  const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  const neutralized = neutralizeSpreadsheetString(raw);
   if (/[",\n\r]/.test(neutralized)) {
     return `"${neutralized.replace(/"/g, '""')}"`;
   }
@@ -76356,7 +77331,11 @@ async function generateExcelBuffer(dataset, company, options = {}) {
       });
     }
     metaRows.forEach(([f, v, n]) => {
-      const row = summaryWs.addRow({ field: f, value: v, notes: n });
+      const row = summaryWs.addRow({
+        field: sanitizeExcelCell(f),
+        value: sanitizeExcelCell(v),
+        notes: sanitizeExcelCell(n)
+      });
       row.getCell(1).font = { bold: true };
     });
   }
@@ -76365,18 +77344,24 @@ async function generateExcelBuffer(dataset, company, options = {}) {
   });
   dataWs.mergeCells(1, 1, 1, Math.max(dataset.columns.length, 1));
   const banner = dataWs.getCell(1, 1);
-  banner.value = `${company.companyName} | ${dataset.title} | ${dataset.dateRangeLabel} | ${formatDateTimeISTServer(/* @__PURE__ */ new Date())}`;
+  banner.value = neutralizeSpreadsheetString(
+    `${company.companyName} | ${dataset.title} | ${dataset.dateRangeLabel} | ${formatDateTimeISTServer(/* @__PURE__ */ new Date())}`
+  );
   banner.font = { bold: true, size: 11, color: { argb: "FF0F172A" } };
   banner.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF1F5F9" } };
   dataWs.getRow(1).height = 22;
-  dataWs.getRow(2).values = [`Subtitle: ${dataset.subtitle} | FY: ${dataset.financialYear}`];
+  dataWs.getRow(2).values = [
+    neutralizeSpreadsheetString(`Subtitle: ${dataset.subtitle} | FY: ${dataset.financialYear}`)
+  ];
   dataWs.getRow(2).font = { italic: true, size: 9, color: { argb: "FF475569" } };
   const headerRowIdx = 4;
   const headerRow = dataWs.getRow(headerRowIdx);
   headerRow.height = 24;
   dataset.columns.forEach((col, idx) => {
     const cell = headerRow.getCell(idx + 1);
-    cell.value = isBn && col.labelBn ? `${col.labelBn} (${col.label})` : col.label;
+    cell.value = neutralizeSpreadsheetString(
+      isBn && col.labelBn ? `${col.labelBn} (${col.label})` : col.label
+    );
     cell.font = { bold: true, size: 10, color: { argb: "FFFFFFFF" } };
     cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF0F172A" } };
     cell.alignment = { vertical: "middle", horizontal: col.align ?? "left" };
@@ -76394,7 +77379,7 @@ async function generateExcelBuffer(dataset, company, options = {}) {
       const raw = rowObj[col.key];
       if ((col.type === "currency" || col.type === "number") && raw !== null && raw !== void 0 && raw !== "") {
         const num = Number(raw);
-        cell.value = Number.isFinite(num) ? num : String(raw);
+        cell.value = Number.isFinite(num) ? num : neutralizeSpreadsheetString(String(raw));
         if (col.type === "currency") {
           cell.numFmt = '\u20B9#,##,##0.00;[Red]-\u20B9#,##,##0.00;"-"';
         } else {
@@ -76403,7 +77388,7 @@ async function generateExcelBuffer(dataset, company, options = {}) {
         cell.alignment = { horizontal: "right", vertical: "middle" };
       } else {
         const text = raw === null || raw === void 0 ? "" : String(raw);
-        cell.value = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+        cell.value = neutralizeSpreadsheetString(text);
         cell.alignment = { horizontal: col.align ?? "left", vertical: "middle" };
       }
       if (isSubtotal) {
@@ -76501,16 +77486,20 @@ async function generateExcelBuffer(dataset, company, options = {}) {
   }
   if (options.includePivotSheet !== false) {
     const pivotWs = wb.addWorksheet("Pivot Ready Data");
-    const pivotHeaders = ["Report Key", "Financial Year", ...dataset.columns.map((c) => c.label)];
+    const pivotHeaders = [
+      "Report Key",
+      "Financial Year",
+      ...dataset.columns.map((c) => neutralizeSpreadsheetString(c.label))
+    ];
     pivotWs.addRow(pivotHeaders).font = { bold: true };
     dataset.rows.forEach((r) => {
       if (typeof r[dataset.columns[0]?.key] === "string" && String(r[dataset.columns[0].key]).startsWith("Subtotal")) {
         return;
       }
       pivotWs.addRow([
-        dataset.reportKey,
-        dataset.financialYear,
-        ...dataset.columns.map((c) => r[c.key] ?? "")
+        neutralizeSpreadsheetString(dataset.reportKey),
+        neutralizeSpreadsheetString(dataset.financialYear),
+        ...dataset.columns.map((c) => sanitizeExcelCell(r[c.key] ?? ""))
       ]);
     });
     pivotHeaders.forEach((_, idx) => {
@@ -76524,7 +77513,7 @@ async function generateExcelBuffer(dataset, company, options = {}) {
     numericCols.forEach((col, idx) => {
       const val = Number(dataset.totals[col.key] ?? 0);
       const avg = dataset.rows.length > 0 ? Number((val / dataset.rows.length).toFixed(2)) : 0;
-      const r = chartWs.addRow([col.label, val, avg]);
+      const r = chartWs.addRow([neutralizeSpreadsheetString(col.label), val, avg]);
       if (col.type === "currency") {
         r.getCell(2).numFmt = "\u20B9#,##,##0.00";
         r.getCell(3).numFmt = "\u20B9#,##,##0.00";
@@ -82209,11 +83198,14 @@ var BackupMetadataStore = class {
     });
     import_node_fs6.default.writeFileSync(this.persistencePath, JSON.stringify(snapshot, null, 2), "utf8");
   }
+  requiresAuthoritativeFirestore() {
+    return this.useAdminFirestore && (isFirebaseAdminActive() || isAuthoritativeFirestoreRequired() && !isTestRuntimeWithoutEmulator());
+  }
   async writeFirestoreDoc(collectionName, docId, data) {
     if (!this.useAdminFirestore) return;
     const db = getFirebaseAdminFirestore();
     if (!db) {
-      if (isFirebaseAdminActive()) {
+      if (this.requiresAuthoritativeFirestore()) {
         throw new FirestorePersistenceError(
           `Firestore unavailable for ${collectionName}/${docId}.`,
           503,
@@ -82236,7 +83228,7 @@ var BackupMetadataStore = class {
   }
   async ensureHydrated(forceRefresh = false) {
     if (!this.useAdminFirestore) return;
-    if (!isFirebaseAdminActive()) return;
+    if (!isFirebaseAdminActive() && !this.requiresAuthoritativeFirestore()) return;
     if (this.hydratedFromCloud && !forceRefresh) return;
     if (this.hydrationPromise && !forceRefresh) return this.hydrationPromise;
     this.hydrationPromise = this.hydrateFromFirestore().catch((err) => {
@@ -82250,7 +83242,7 @@ var BackupMetadataStore = class {
     if (!this.useAdminFirestore) return;
     const db = getFirebaseAdminFirestore();
     if (!db) {
-      if (isFirebaseAdminActive()) {
+      if (this.requiresAuthoritativeFirestore()) {
         throw new FirestorePersistenceError(
           "Firestore unavailable during backup metadata hydration.",
           503,
@@ -82288,6 +83280,7 @@ var BackupMetadataStore = class {
           this.locks.set(lock.lockId, lock);
         }
       });
+      this.restorePreviews.clear();
       previewSnap.docs.forEach((d) => {
         const prev = d.data();
         if (prev?.previewId && Date.parse(prev.expiresAt) > nowMs) {
@@ -82308,25 +83301,42 @@ var BackupMetadataStore = class {
     }
   }
   async saveConfig(nextConfig) {
+    const prevConfig = this.config;
     this.config = {
       ...nextConfig,
       id: "default",
       timezone: "Asia/Kolkata"
     };
-    this.persistToDisk();
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.config, "default", this.config);
-    return this.config;
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.config, "default", this.config);
+      this.persistToDisk();
+      return this.config;
+    } catch (err) {
+      this.config = prevConfig;
+      throw err;
+    }
   }
   async upsertJob(job) {
     const idx = this.jobs.findIndex((j) => j.jobId === job.jobId);
+    const prev = idx >= 0 ? this.jobs[idx] : void 0;
     if (idx >= 0) {
       this.jobs[idx] = job;
     } else {
       this.jobs.unshift(job);
     }
-    this.persistToDisk();
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.jobs, job.jobId, job);
-    return job;
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.jobs, job.jobId, job);
+      this.persistToDisk();
+      return job;
+    } catch (err) {
+      if (idx >= 0 && prev) {
+        this.jobs[idx] = prev;
+      } else {
+        const remIdx = this.jobs.indexOf(job);
+        if (remIdx >= 0) this.jobs.splice(remIdx, 1);
+      }
+      throw err;
+    }
   }
   findJobByIdempotencyKey(key) {
     return this.jobs.find((j) => j.idempotencyKey === key);
@@ -82336,25 +83346,47 @@ var BackupMetadataStore = class {
   }
   async upsertHistory(record) {
     const idx = this.history.findIndex((h) => h.backupId === record.backupId);
+    const prev = idx >= 0 ? this.history[idx] : void 0;
     if (idx >= 0) {
       this.history[idx] = record;
     } else {
       this.history.unshift(record);
     }
-    this.persistToDisk();
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.history, record.backupId, record);
-    return record;
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.history, record.backupId, record);
+      this.persistToDisk();
+      return record;
+    } catch (err) {
+      if (idx >= 0 && prev) {
+        this.history[idx] = prev;
+      } else {
+        const remIdx = this.history.indexOf(record);
+        if (remIdx >= 0) this.history.splice(remIdx, 1);
+      }
+      throw err;
+    }
   }
   async saveManifest(manifest) {
     const idx = this.manifests.findIndex((m) => m.manifestId === manifest.manifestId);
+    const prev = idx >= 0 ? this.manifests[idx] : void 0;
     if (idx >= 0) {
       this.manifests[idx] = manifest;
     } else {
       this.manifests.unshift(manifest);
     }
-    this.persistToDisk();
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.manifests, manifest.manifestId, manifest);
-    return manifest;
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.manifests, manifest.manifestId, manifest);
+      this.persistToDisk();
+      return manifest;
+    } catch (err) {
+      if (idx >= 0 && prev) {
+        this.manifests[idx] = prev;
+      } else {
+        const remIdx = this.manifests.indexOf(manifest);
+        if (remIdx >= 0) this.manifests.splice(remIdx, 1);
+      }
+      throw err;
+    }
   }
   getLatestSuccessfulManifest() {
     const latestStorageSuccess = this.history.find(
@@ -82370,29 +83402,43 @@ var BackupMetadataStore = class {
   }
   async addRestoreHistory(record) {
     this.restoreHistory.unshift(record);
-    this.persistToDisk();
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.restoreHistory, record.restoreId, record);
-    return record;
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.restoreHistory, record.restoreId, record);
+      this.persistToDisk();
+      return record;
+    } catch (err) {
+      const remIdx = this.restoreHistory.indexOf(record);
+      if (remIdx >= 0) this.restoreHistory.splice(remIdx, 1);
+      throw err;
+    }
   }
   async addAlert(alert) {
     this.alerts.unshift(alert);
-    this.persistToDisk();
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.alerts, alert.alertId, alert);
-    return alert;
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.alerts, alert.alertId, alert);
+      this.persistToDisk();
+      return alert;
+    } catch (err) {
+      const remIdx = this.alerts.indexOf(alert);
+      if (remIdx >= 0) this.alerts.splice(remIdx, 1);
+      throw err;
+    }
   }
   async addAuditLog(log) {
     const cleanLog = stripSensitiveBackupFields(log);
     this.auditLogs.unshift(cleanLog);
-    this.persistToDisk();
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.auditLogs, cleanLog.logId, cleanLog);
-    return cleanLog;
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.auditLogs, cleanLog.logId, cleanLog);
+      this.persistToDisk();
+      return cleanLog;
+    } catch (err) {
+      const remIdx = this.auditLogs.indexOf(cleanLog);
+      if (remIdx >= 0) this.auditLogs.splice(remIdx, 1);
+      throw err;
+    }
   }
   async tryAcquireFirestoreLock(lockId, ownerJobId, ttlMs) {
     const now = Date.now();
-    const existing = this.locks.get(lockId);
-    if (existing && Date.parse(existing.expiresAt) > now && existing.ownerJobId !== ownerJobId) {
-      return false;
-    }
     const nextLock = {
       lockId,
       ownerJobId,
@@ -82401,7 +83447,15 @@ var BackupMetadataStore = class {
     };
     if (this.useAdminFirestore) {
       const db = getFirebaseAdminFirestore();
-      if (db) {
+      if (!db) {
+        if (this.requiresAuthoritativeFirestore()) {
+          throw new FirestorePersistenceError(
+            `Unable to acquire Firestore distributed backup lock (${lockId}): Firestore unavailable.`,
+            503,
+            "FIRESTORE_LOCK_FAILED"
+          );
+        }
+      } else {
         try {
           const ref = db.collection(BACKUP_COLLECTIONS.locks).doc(lockId);
           const acquired = await db.runTransaction(async (tx) => {
@@ -82416,29 +83470,55 @@ var BackupMetadataStore = class {
             return true;
           });
           if (!acquired) return false;
+          this.locks.set(lockId, nextLock);
+          return true;
         } catch (err) {
           logSafeFirestoreSyncError(`BackupMetadataStore.tryAcquireFirestoreLock(${lockId})`, err);
-          if (isFirebaseAdminActive()) {
+          if (this.requiresAuthoritativeFirestore() || isFirebaseAdminActive()) {
             throw new FirestorePersistenceError(
               `Unable to acquire Firestore distributed backup lock (${lockId}).`,
               503,
               "FIRESTORE_LOCK_FAILED"
             );
           }
+          return false;
         }
       }
+    }
+    const existing = this.locks.get(lockId);
+    if (existing && Date.parse(existing.expiresAt) > now && existing.ownerJobId !== ownerJobId) {
+      return false;
     }
     this.locks.set(lockId, nextLock);
     return true;
   }
   async saveRestorePreview(preview) {
+    const hadPrev = this.restorePreviews.has(preview.previewId);
+    const prevVal = this.restorePreviews.get(preview.previewId);
     this.restorePreviews.set(preview.previewId, preview);
-    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.restorePreviews, preview.previewId, preview);
+    try {
+      await this.writeFirestoreDoc(BACKUP_COLLECTIONS.restorePreviews, preview.previewId, preview);
+    } catch (err) {
+      if (hadPrev && prevVal) {
+        this.restorePreviews.set(preview.previewId, prevVal);
+      } else {
+        this.restorePreviews.delete(preview.previewId);
+      }
+      throw err;
+    }
   }
   async getRestorePreview(previewId) {
-    if (this.useAdminFirestore && isFirebaseAdminActive()) {
+    if (this.useAdminFirestore) {
       const db = getFirebaseAdminFirestore();
-      if (db) {
+      if (!db) {
+        if (this.requiresAuthoritativeFirestore()) {
+          throw new FirestorePersistenceError(
+            "Unable to verify restore preview in Firestore: Firestore unavailable.",
+            503,
+            "FIRESTORE_READ_FAILED"
+          );
+        }
+      } else {
         try {
           const snap = await db.collection(BACKUP_COLLECTIONS.restorePreviews).doc(previewId).get();
           if (snap.exists) {
@@ -82446,7 +83526,8 @@ var BackupMetadataStore = class {
             this.restorePreviews.set(previewId, data);
             return data;
           }
-          return this.restorePreviews.get(previewId);
+          this.restorePreviews.delete(previewId);
+          return void 0;
         } catch (err) {
           logSafeFirestoreSyncError(`BackupMetadataStore.getRestorePreview(${previewId})`, err);
           throw new FirestorePersistenceError(
@@ -82461,22 +83542,45 @@ var BackupMetadataStore = class {
   }
   async deleteRestorePreview(previewId) {
     this.restorePreviews.delete(previewId);
-    if (this.useAdminFirestore && isFirebaseAdminActive()) {
+    if (this.useAdminFirestore) {
       const db = getFirebaseAdminFirestore();
-      if (db) {
-        try {
-          await db.collection(BACKUP_COLLECTIONS.restorePreviews).doc(previewId).delete();
-        } catch (err) {
-          logSafeFirestoreSyncError(`BackupMetadataStore.deleteRestorePreview(${previewId})`, err);
+      if (!db) {
+        if (this.requiresAuthoritativeFirestore()) {
+          throw new FirestorePersistenceError(
+            "Unable to delete restore preview in Firestore: Firestore unavailable.",
+            503,
+            "FIRESTORE_WRITE_FAILED"
+          );
+        }
+        return;
+      }
+      try {
+        await db.collection(BACKUP_COLLECTIONS.restorePreviews).doc(previewId).delete();
+      } catch (err) {
+        logSafeFirestoreSyncError(`BackupMetadataStore.deleteRestorePreview(${previewId})`, err);
+        if (this.requiresAuthoritativeFirestore()) {
+          throw new FirestorePersistenceError(
+            `Unable to delete restore preview (${previewId}) in Firestore.`,
+            503,
+            "FIRESTORE_WRITE_FAILED"
+          );
         }
       }
     }
   }
   async getActiveLocksFromFirestore() {
     const nowMs = Date.now();
-    if (this.useAdminFirestore && isFirebaseAdminActive()) {
+    if (this.useAdminFirestore) {
       const db = getFirebaseAdminFirestore();
-      if (db) {
+      if (!db) {
+        if (this.requiresAuthoritativeFirestore()) {
+          throw new FirestorePersistenceError(
+            "Unable to read active backup locks from Firestore: Firestore unavailable.",
+            503,
+            "FIRESTORE_READ_FAILED"
+          );
+        }
+      } else {
         try {
           const snap = await db.collection(BACKUP_COLLECTIONS.locks).get();
           this.locks.clear();
@@ -82502,13 +83606,17 @@ var BackupMetadataStore = class {
     return Array.from(this.locks.values()).filter((l) => Date.parse(l.expiresAt) > nowMs);
   }
   async releaseLock(lockId, ownerJobId) {
-    const current = this.locks.get(lockId);
-    if (current && current.ownerJobId === ownerJobId) {
-      this.locks.delete(lockId);
-    }
     if (this.useAdminFirestore) {
       const db = getFirebaseAdminFirestore();
-      if (db) {
+      if (!db) {
+        if (this.requiresAuthoritativeFirestore()) {
+          throw new FirestorePersistenceError(
+            `Unable to release Firestore distributed backup lock (${lockId}): Firestore unavailable.`,
+            503,
+            "FIRESTORE_LOCK_FAILED"
+          );
+        }
+      } else {
         try {
           const ref = db.collection(BACKUP_COLLECTIONS.locks).doc(lockId);
           await db.runTransaction(async (tx) => {
@@ -82517,10 +83625,26 @@ var BackupMetadataStore = class {
               tx.delete(ref);
             }
           });
+          const current2 = this.locks.get(lockId);
+          if (current2 && current2.ownerJobId === ownerJobId) {
+            this.locks.delete(lockId);
+          }
+          return;
         } catch (err) {
           logSafeFirestoreSyncError(`BackupMetadataStore.releaseLock(${lockId})`, err);
+          if (this.requiresAuthoritativeFirestore()) {
+            throw new FirestorePersistenceError(
+              `Unable to release Firestore distributed backup lock (${lockId}).`,
+              503,
+              "FIRESTORE_LOCK_FAILED"
+            );
+          }
         }
       }
+    }
+    const current = this.locks.get(lockId);
+    if (current && current.ownerJobId === ownerJobId) {
+      this.locks.delete(lockId);
     }
   }
 };
@@ -89519,6 +90643,7 @@ var BROWSER_BLOCKED_EXACT_KEYS = /* @__PURE__ */ new Set([
   "aadhaarEncrypted",
   "passwordHash",
   "totpSecretEncrypted",
+  "pendingTotpSecretEncrypted",
   "lastTotpStepUsed",
   "recoveryCodeHashes",
   "cloudCredentialSealed",
@@ -89666,7 +90791,10 @@ function createApp(store = new SecurityStore(), options = {}) {
   let persistAndCommitDomainFn = async () => {
   };
   const reportScheduler = new ReportSchedulerService(store, phase03Store, reportStore, reportDataEngine, {
-    onBeforeTick: () => ensureColdHydratedFn(),
+    onBeforeTick: async () => {
+      await ensureColdHydratedFn();
+      await ensureLazyGroupHydrated("report_blobs");
+    },
     onAfterCommit: () => persistAndCommitDomainFn("reports")
   });
   const phase08Store = options.phase08Store ?? new Phase08Store(store, phase03Store, erpStore, financeStore, reportStore, {
@@ -89806,8 +90934,16 @@ function createApp(store = new SecurityStore(), options = {}) {
     if (domain === "phase08") {
       persistSecurityState();
     }
-    if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator() && coldHydrationStatus === "ready") {
-      await commitDomainToFirestore(domain, storeBundle);
+    if (!isTestRuntimeWithoutEmulator()) {
+      await preloadFirebaseAdminModules();
+      if (isFirebaseAdminActive()) {
+        if (coldHydrationStatus !== "ready") {
+          await ensureColdHydratedFn();
+        }
+        await commitDomainToFirestore(domain, storeBundle);
+      } else if (isAuthoritativeFirestoreRequired()) {
+        throw buildAuthoritativeAuthPersistenceError(`scheduler/${domain}`);
+      }
     }
   };
   const backupScheduler = new BackupSchedulerService(phase08Store, {
@@ -89925,8 +91061,9 @@ function createApp(store = new SecurityStore(), options = {}) {
       const domains = isPurgeRoute ? [] : resolveDomainsForApiPath(req.method, req.path);
       const isSecurityMutation = isWriteMethod && !isPurgeRoute && domains.includes("security");
       const isRuntimeMutation = isWriteMethod && !isSystemRoute && !isPurgeRoute && !isAuthOrIdentityRoute && domains.some((d) => d !== "security");
+      const authoritativeWriteRequired = isWriteMethod && domains.length > 0 && isAuthoritativeFirestoreRequired() && !isTestRuntimeWithoutEmulator();
       const shouldCommitFirestore = domains.length > 0 && isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator();
-      const preSnap = shouldCommitFirestore ? captureDomainSnapshots(domains, storeBundle) : null;
+      const preSnap = shouldCommitFirestore || authoritativeWriteRequired ? captureDomainSnapshots(domains, storeBundle) : null;
       const preRevision = runtimeRevision;
       const preWarm = runtimeWarm;
       const preSavedAt = runtimeSavedAt;
@@ -89972,6 +91109,37 @@ function createApp(store = new SecurityStore(), options = {}) {
           return sendFn();
         }
         if (!shouldCommitFirestore) {
+          if (authoritativeWriteRequired) {
+            void (async () => {
+              restoreDomainSnapshots(storeBundle, preSnap);
+              runtimeRevision = preRevision;
+              runtimeWarm = preWarm;
+              runtimeSavedAt = preSavedAt;
+              const locals = res.locals;
+              if (Array.isArray(locals.onFirestoreRollback)) {
+                for (const hook of locals.onFirestoreRollback) {
+                  await hook().catch(() => {
+                  });
+                }
+              }
+              const err = buildAuthoritativeAuthPersistenceError(`${req.method} ${req.path}`);
+              if (!res.headersSent) {
+                res.removeHeader("Set-Cookie");
+                res.status(err.statusCode);
+                applyHeaders();
+                origJson({
+                  success: false,
+                  message: err.message,
+                  data: {
+                    code: err.code,
+                    rolledBack: true
+                  },
+                  meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+                });
+              }
+            })();
+            return res;
+          }
           if (isRuntimeMutation || isSecurityMutation) {
             applySyncMetadata();
           }
@@ -89986,11 +91154,18 @@ function createApp(store = new SecurityStore(), options = {}) {
         void (async () => {
           const locals = res.locals;
           try {
-            const commitDomains = domains.filter(
-              (dom) => dom === "security" || dom === "phase08" || coldHydrationStatus === "ready"
+            const requiresFullColdHydration = domains.some(
+              (dom) => dom !== "security" && dom !== "phase08"
             );
+            if (requiresFullColdHydration && coldHydrationStatus !== "ready") {
+              throw new FirestorePersistenceError(
+                "Required Cloud Firestore cold hydration is incomplete; mutation rolled back to prevent unpersisted state.",
+                503,
+                "FIRESTORE_HYDRATION_INCOMPLETE"
+              );
+            }
             await Promise.all(
-              commitDomains.map((dom) => commitDomainToFirestore(dom, storeBundle))
+              domains.map((dom) => commitDomainToFirestore(dom, storeBundle))
             );
             if (Array.isArray(locals.onFirestoreCommit)) {
               for (const hook of locals.onFirestoreCommit) {
@@ -92313,6 +93488,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       if (!store.isMasterAdminUser(actor)) {
         return apiError(res, "Only Root Master Admin can approve onboarding registration requests.", 403);
       }
+      const prevSeqState = structuredClone(store.sequenceService.exportState());
       const issuedUserId = await store.sequenceService.allocateNext(
         reqRecord.requestedRole,
         void 0,
@@ -92372,9 +93548,22 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           `auth_users/${newUser.userId} approve`,
           () => syncUserRecordToFirebase(newUser)
         );
+        const locals = res.locals;
+        locals.onFirestoreRollback = locals.onFirestoreRollback ?? [];
+        locals.onFirestoreRollback.push(async () => {
+          const db = getFirebaseAdminFirestore();
+          if (!db || isTestRuntimeWithoutEmulator()) return;
+          const userDocId = newUser.userId.trim().toUpperCase();
+          await Promise.allSettled([
+            db.collection("auth_users").doc(userDocId).delete(),
+            db.collection("sequences").doc("userSequence").set({ ...prevSeqState, kind: "userSequence" }, { merge: false }),
+            db.collection("auth_audit_logs").doc(`REG-${String(prevReqRecord.requestId || prevReqRecord.id)}`).set(prevReqRecord, { merge: false })
+          ]);
+        });
       } catch (err) {
         const idx = store.users.findIndex((u) => u.userId === newUser.userId);
         if (idx !== -1) store.users.splice(idx, 1);
+        store.sequenceService.hydrateState(prevSeqState);
         if (prevHistory.length > 0) {
           phase08Store.passwordHistory.set(newUser.userId, prevHistory);
         } else {
@@ -93036,12 +94225,14 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       "/api/reports/export/pdf",
       "/api/reports/export/excel",
       "/api/reports/schedules/:scheduleCode/run",
+      "/api/reports/schedule-runs/:runCode/retry",
       "/api/v1/reports/archives/:archiveCode/download",
       "/api/v1/reports/archives/:archiveCode/reprint",
       "/api/v1/reports/generate",
       "/api/v1/reports/export/pdf",
       "/api/v1/reports/export/excel",
       "/api/v1/reports/schedules/:scheduleCode/run",
+      "/api/v1/reports/schedule-runs/:runCode/retry",
       "/api/csc/reports/generate"
     ],
     createLazyHydrationMiddleware("report_blobs")

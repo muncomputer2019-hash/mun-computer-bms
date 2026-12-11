@@ -5893,7 +5893,13 @@ export function registerErpRoutes(
     const actor = checkPerm(req, res, 'documents', 'ADD');
     if (!actor) return;
 
-    const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
+    const application = erp.applications.find(
+      (a) =>
+        a.applicationNo === req.params.appNo &&
+        !a.archivedAt &&
+        !(a as { deletedAt?: string | null }).deletedAt &&
+        !erp.deletedApplicationNos.has(a.applicationNo)
+    );
     if (!application) return fail(res, 'Application not found.', 404);
     if (!canAccessApplication(actor, application)) {
       return fail(res, 'Forbidden: cannot upload documents to another staff application.', 403);
