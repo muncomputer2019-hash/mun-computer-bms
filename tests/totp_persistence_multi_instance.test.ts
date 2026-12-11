@@ -215,6 +215,13 @@ function buildCookieHeader(cookies: Record<string, string>): Record<string, stri
   };
 }
 
+async function ensureFreshTotpWindow(minRemainingMs = 8_000): Promise<void> {
+  const mod = Date.now() % 30_000;
+  if (30_000 - mod < minRemainingMs) {
+    await new Promise((r) => setTimeout(r, 30_050 - mod));
+  }
+}
+
 describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', () => {
   test('Instance A enrollment persists across Instance B security commits, logout, refresh, and succeeds on subsequent second login with the same authenticator secret', async () => {
     const mockDb = new InMemoryMockFirestore();
@@ -309,6 +316,7 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
         period: 30,
         secret: OTPAuth.Secret.fromBase32(enrolledBase32Secret),
       });
+      await ensureFreshTotpWindow();
       const firstStep = Math.floor(Date.now() / 30_000) - 1;
       const firstCode = totp.generate({ timestamp: firstStep * 30_000 });
 
@@ -884,6 +892,7 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
         period: 30,
         secret: OTPAuth.Secret.fromBase32(enrolledSecret),
       });
+      await ensureFreshTotpWindow();
       const stepV1 = Math.floor(Date.now() / 30_000) - 1;
       const e4 = await postJson(
         urlV1,
@@ -1017,6 +1026,7 @@ describe('TOTP Persistence & Multi-Instance Stale Overwrite Regression Suite', (
         period: 30,
         secret: OTPAuth.Secret.fromBase32(base32Secret),
       });
+      await ensureFreshTotpWindow();
       const stepMinus1 = Math.floor(Date.now() / 30_000) - 1;
       const codeStepMinus1 = totp.generate({ timestamp: stepMinus1 * 30_000 });
       const a4 = await postJson(baseUrl, '/api/auth/verify-totp', { challengeId: a3.body.data.challengeId, code: codeStepMinus1 }, dev1Headers);

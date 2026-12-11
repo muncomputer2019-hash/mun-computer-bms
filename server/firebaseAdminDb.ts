@@ -27,6 +27,11 @@ import {
 import { AuthChallenge, OtpChallenge, SecurityLogRecord, ServerSession, ServerUser } from './types.js';
 import { redactSensitiveErrorText } from './captchaCrypto.js';
 import {
+  isSeededDefaultPasswordHash,
+  SINGLE_DESIGNATED_ADMIN_UID,
+  SINGLE_DESIGNATED_MANAGER_UID,
+} from './seededAuthConstants.js';
+import {
   getRuntimeEnvironment,
   isEphemeralDevAuthAllowed,
   isLocalDevEnv,
@@ -2210,11 +2215,7 @@ function applyFirestoreUserRecord(
   }
   const existing = target.users.find((u) => normalizeAuthUserId(u.userId) === upperId);
   if (existing) {
-    const seededHashes = new Set<string>([
-      '$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS',
-      '$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe',
-    ]);
-    const existingIsSeed = seededHashes.has(existing.passwordHash);
+    const existingIsSeed = isSeededDefaultPasswordHash(existing.passwordHash);
     const existingChanged =
       !existingIsSeed &&
       (existing.passwordChanged === true ||
@@ -2223,21 +2224,34 @@ function applyFirestoreUserRecord(
           !existing.isFirstLogin));
     const recHashPresent =
       typeof rec.passwordHash === 'string' && rec.passwordHash.trim().length > 0;
-    const recHashIsSeed = !recHashPresent || seededHashes.has(rec.passwordHash as string);
+    const recHashIsSeed = !recHashPresent || isSeededDefaultPasswordHash(rec.passwordHash);
 
     const recPwdTime = Date.parse(String(rec.passwordChangedAt || ''));
     const curPwdTime = Date.parse(String(existing.passwordChangedAt || ''));
+    const recUpdatedTime = Date.parse(String(rec.updatedAt || ''));
+    const curUpdatedTime = Date.parse(String(existing.updatedAt || ''));
+    const recUpdatedNewer =
+      Number.isFinite(recUpdatedTime) &&
+      (!Number.isFinite(curUpdatedTime) || recUpdatedTime > curUpdatedTime);
+    const recUpdatedMatchesOrNewer =
+      !Number.isFinite(curUpdatedTime) ||
+      (Number.isFinite(recUpdatedTime) && recUpdatedTime >= curUpdatedTime);
+    const recDifferentNonSeedHash =
+      recHashPresent && !recHashIsSeed && rec.passwordHash !== existing.passwordHash;
+    const sameMsChangedHash =
+      recDifferentNonSeedHash &&
+      ((Number.isFinite(recPwdTime) && Number.isFinite(curPwdTime) && recPwdTime === curPwdTime) ||
+        (!Number.isFinite(recPwdTime) && recUpdatedNewer));
     const recIsStrictlyNewer =
-      Number.isFinite(recPwdTime) && (!Number.isFinite(curPwdTime) || recPwdTime > curPwdTime);
+      (Number.isFinite(recPwdTime) && (!Number.isFinite(curPwdTime) || recPwdTime > curPwdTime)) ||
+      (!Number.isFinite(recPwdTime) && recDifferentNonSeedHash && recUpdatedNewer);
     const pwdTimestampMatchesOrNewer =
       !Number.isFinite(curPwdTime) ||
       (Number.isFinite(recPwdTime) && recPwdTime > curPwdTime) ||
-      (Number.isFinite(recPwdTime) &&
-        recPwdTime === curPwdTime &&
-        recHashPresent &&
-        rec.passwordHash !== existing.passwordHash);
+      sameMsChangedHash ||
+      (!Number.isFinite(recPwdTime) && recDifferentNonSeedHash && recUpdatedMatchesOrNewer);
 
-    // Preserve intentional Admin password resets (non-seed hash + strictly newer passwordChangedAt
+    // Preserve intentional Admin password resets (non-seed hash + >= passwordChangedAt
     // even when mustChangePassword=true / passwordChanged=false) while blocking stale seed hashes.
     const recIsSeed =
       recHashIsSeed ||
@@ -2245,7 +2259,8 @@ function applyFirestoreUserRecord(
         Boolean(rec.passwordMigrationRequired) ||
         Boolean(rec.isFirstLogin)) &&
         rec.passwordChanged !== true) &&
-        !recIsStrictlyNewer);
+        !recIsStrictlyNewer &&
+        !sameMsChangedHash);
     const recHasChangedPwd =
       !recHashIsSeed ||
       rec.passwordChanged === true ||
@@ -2573,12 +2588,48 @@ function findLocalUserByIdentifier(users: ServerUser[], cleanIdentifier: string)
   return users.find((u) => doesUserMatchIdentifier(u, cleanIdentifier));
 }
 
-export async function refreshUserRecordFromFirebase(
+function sortFirestoreUserEntries(
+  entries: Array<{ id: string; data: Partial<ServerUser> }>
+): Array<{ id: string; data: Partial<ServerUser> }> {
+  return [...entries].sort((a, b) => {
+    const aNorm = a.data?.userId ? normalizeAuthUserId(a.data.userId) : '';
+    const bNorm = b.data?.userId ? normalizeAuthUserId(b.data.userId) : '';
+    const aCanon = Boolean(aNorm && a.id === aNorm) ? 1 : 0;
+    const bCanon = Boolean(bNorm && b.id === bNorm) ? 1 : 0;
+    if (aCanon !== bCanon) return aCanon - bCanon;
+    const aPwd = Date.parse(String(a.data?.passwordChangedAt || '')) || 0;
+    const bPwd = Date.parse(String(b.data?.passwordChangedAt || '')) || 0;
+    if (aPwd !== bPwd) return aPwd - bPwd;
+    const aUpd = Date.parse(String(a.data?.updatedAt || '')) || 0;
+    const bUpd = Date.parse(String(b.data?.updatedAt || '')) || 0;
+    if (aUpd !== bUpd) return aUpd - bUpd;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+type AuthUsersCollectionLike = {
+  doc: (id: string) => {
+    get: () => Promise<{ exists: boolean; id?: string; data: () => unknown }>;
+  };
+  get: () => Promise<{ forEach: (cb: (doc: { id?: string; data: () => unknown }) => void) => void }>;
+  where?: (
+    field: string,
+    op: string,
+    val: unknown
+  ) => {
+    limit?: (n: number) => {
+      get: () => Promise<{ forEach: (cb: (doc: { id?: string; data: () => unknown }) => void) => void }>;
+    };
+    get: () => Promise<{ forEach: (cb: (doc: { id?: string; data: () => unknown }) => void) => void }>;
+  };
+};
+
+async function refreshUserRecordFromFirebaseDetailed(
   target: { users: ServerUser[] },
   userId: string
-): Promise<ServerUser | undefined> {
+): Promise<{ user: ServerUser | undefined; foundInFirestore: boolean }> {
   const cleanId = String(userId || '').trim();
-  if (!cleanId) return undefined;
+  if (!cleanId) return { user: undefined, foundInFirestore: false };
   const upperId = normalizeAuthUserId(cleanId);
   const localMatch = target.users.find((u) => normalizeAuthUserId(u.userId) === upperId);
   if (!getFirestoreTestAdapter()) {
@@ -2588,7 +2639,7 @@ export async function refreshUserRecordFromFirebase(
     if (isAuthoritativeFirestoreRequired()) {
       throw buildAuthoritativeAuthPersistenceError('auth user lookup');
     }
-    return localMatch;
+    return { user: localMatch, foundInFirestore: false };
   }
   const activeTestAdapter = getFirestoreTestAdapter();
   const firestore = activeTestAdapter ?? ensureFirebaseAdminInitialized().firestore;
@@ -2596,20 +2647,85 @@ export async function refreshUserRecordFromFirebase(
     if (isAuthoritativeFirestoreRequired()) {
       throw buildAuthoritativeAuthPersistenceError('auth user lookup');
     }
-    return localMatch;
+    return { user: localMatch, foundInFirestore: false };
   }
 
   try {
-    let snap = await firestore.collection('auth_users').doc(sanitizeKey(upperId)).get();
-    if (!snap.exists && cleanId !== upperId) {
-      snap = await firestore.collection('auth_users').doc(sanitizeKey(cleanId)).get();
+    const colRef = firestore.collection('auth_users') as unknown as AuthUsersCollectionLike;
+    const candidateDocIds = new Set<string>([sanitizeKey(upperId)]);
+    if (cleanId !== upperId) {
+      candidateDocIds.add(sanitizeKey(cleanId));
     }
-    if (!snap.exists) return localMatch;
-    return applyFirestoreUserRecord(target, snap.data() as Partial<ServerUser>) ?? localMatch;
+    if (upperId === 'MC2627110001') {
+      candidateDocIds.add('MC262711001');
+      candidateDocIds.add(SINGLE_DESIGNATED_ADMIN_UID);
+    } else if (upperId === 'MC2627110002') {
+      candidateDocIds.add(SINGLE_DESIGNATED_MANAGER_UID);
+    }
+    if (localMatch?.firebaseUid) {
+      candidateDocIds.add(sanitizeKey(localMatch.firebaseUid));
+    }
+
+    const foundDocs: Array<{ id: string; data: Partial<ServerUser> }> = [];
+    const seenDocIds = new Set<string>();
+    const docIdList = Array.from(candidateDocIds).filter(Boolean);
+    // Probe canonical doc ID first, then legacy/UID fallback doc IDs if not found
+    const canonicalDocSnap = await colRef.doc(docIdList[0]).get();
+    if (canonicalDocSnap.exists) {
+      const data = canonicalDocSnap.data() as Partial<ServerUser>;
+      seenDocIds.add(docIdList[0]);
+      foundDocs.push({ id: canonicalDocSnap.id || docIdList[0], data });
+    } else {
+      for (const fallbackDocId of docIdList.slice(1)) {
+        const snap = await colRef.doc(fallbackDocId).get();
+        if (snap.exists && !seenDocIds.has(fallbackDocId)) {
+          seenDocIds.add(fallbackDocId);
+          foundDocs.push({ id: snap.id || fallbackDocId, data: snap.data() as Partial<ServerUser> });
+        }
+      }
+      if (foundDocs.length === 0 && typeof colRef.where === 'function') {
+        const userIdQueries = upperId === 'MC2627110001' ? [upperId, 'MC262711001'] : [upperId];
+        for (const qId of userIdQueries) {
+          const q = colRef.where('userId', '==', qId);
+          const qSnap = await (typeof q.limit === 'function' ? q.limit(5).get() : q.get());
+          qSnap.forEach((docSnap) => {
+            const docId = docSnap.id || '';
+            if (!docId || !seenDocIds.has(docId)) {
+              if (docId) seenDocIds.add(docId);
+              foundDocs.push({ id: docId, data: docSnap.data() as Partial<ServerUser> });
+            }
+          });
+          if (foundDocs.length > 0) break;
+        }
+      }
+    }
+
+    if (foundDocs.length === 0) {
+      return { user: localMatch, foundInFirestore: false };
+    }
+    let appliedUser: ServerUser | undefined;
+    for (const entry of sortFirestoreUserEntries(foundDocs)) {
+      const applied = applyFirestoreUserRecord(target, entry.data);
+      if (applied) {
+        appliedUser = applied;
+      }
+    }
+    return {
+      user: appliedUser ?? localMatch,
+      foundInFirestore: true,
+    };
   } catch (err) {
     logSafeFirestoreSyncError(`auth_users refresh ${upperId}`, err);
     throw formatAdminFirestoreError(`auth_users/${sanitizeKey(upperId)}`, err);
   }
+}
+
+export async function refreshUserRecordFromFirebase(
+  target: { users: ServerUser[] },
+  userId: string
+): Promise<ServerUser | undefined> {
+  const res = await refreshUserRecordFromFirebaseDetailed(target, userId);
+  return res.user;
 }
 
 export async function findAndRefreshUserByIdentifierFromFirebase(
@@ -2630,9 +2746,9 @@ export async function findAndRefreshUserByIdentifierFromFirebase(
   }
 
   if (localMatch) {
-    const refreshed = await refreshUserRecordFromFirebase(target, localMatch.userId);
-    if (refreshed && doesUserMatchIdentifier(refreshed, clean)) {
-      return refreshed;
+    const refreshed = await refreshUserRecordFromFirebaseDetailed(target, localMatch.userId);
+    if (refreshed.foundInFirestore && refreshed.user && doesUserMatchIdentifier(refreshed.user, clean)) {
+      return refreshed.user;
     }
   }
 
@@ -2647,60 +2763,65 @@ export async function findAndRefreshUserByIdentifierFromFirebase(
     const isLikelyUserId = !clean.includes('@') && cleanDigits.length < 10;
     if (isLikelyUserId || /^mc/i.test(clean)) {
       const upperId = normalizeAuthUserId(clean);
-      let snap = await firestore.collection('auth_users').doc(sanitizeKey(upperId)).get();
-      if (!snap.exists && clean !== upperId) {
-        snap = await firestore.collection('auth_users').doc(sanitizeKey(clean)).get();
+      const idCandidates = [sanitizeKey(upperId)];
+      if (clean !== upperId) idCandidates.push(sanitizeKey(clean));
+      if (upperId === 'MC2627110001') {
+        idCandidates.push('MC262711001', SINGLE_DESIGNATED_ADMIN_UID);
+      } else if (upperId === 'MC2627110002') {
+        idCandidates.push(SINGLE_DESIGNATED_MANAGER_UID);
       }
-      if (snap.exists) {
-        const applied = applyFirestoreUserRecord(target, snap.data() as Partial<ServerUser>);
-        if (applied && doesUserMatchIdentifier(applied, clean)) {
-          return applied;
+      for (const candidateDocId of idCandidates) {
+        const snap = await firestore.collection('auth_users').doc(candidateDocId).get();
+        if (snap.exists) {
+          const applied = applyFirestoreUserRecord(target, snap.data() as Partial<ServerUser>);
+          if (applied && doesUserMatchIdentifier(applied, clean)) {
+            return applied;
+          }
         }
       }
     }
 
-    const colRef = firestore.collection('auth_users') as unknown as {
-      get: () => Promise<{ forEach: (cb: (doc: { data: () => unknown }) => void) => void }>;
-      where?: (
-        field: string,
-        op: string,
-        val: unknown
-      ) => {
-        limit?: (n: number) => { get: () => Promise<{ forEach: (cb: (doc: { data: () => unknown }) => void) => void }> };
-        get: () => Promise<{ forEach: (cb: (doc: { data: () => unknown }) => void) => void }>;
-      };
-    };
+    const colRef = firestore.collection('auth_users') as unknown as AuthUsersCollectionLike;
 
     if (typeof colRef.where === 'function') {
       const queryField = async (field: string, value: string): Promise<ServerUser | undefined> => {
         const q = colRef.where!(field, '==', value);
         const snap = await (typeof q.limit === 'function' ? q.limit(5).get() : q.get());
-        let found: ServerUser | undefined;
+        const matchedEntries: Array<{ id: string; data: Partial<ServerUser> }> = [];
         snap.forEach((docSnap) => {
-          if (found) return;
-          const rec = docSnap.data() as Partial<ServerUser>;
-          const applied = applyFirestoreUserRecord(target, rec);
+          matchedEntries.push({
+            id: docSnap.id || '',
+            data: docSnap.data() as Partial<ServerUser>,
+          });
+        });
+        let found: ServerUser | undefined;
+        for (const entry of sortFirestoreUserEntries(matchedEntries)) {
+          const applied = applyFirestoreUserRecord(target, entry.data);
           if (applied && doesUserMatchIdentifier(applied, clean)) {
             found = applied;
           }
-        });
+        }
         return found;
       };
 
       if (clean.includes('@')) {
         const lowerEmail = clean.toLowerCase();
         if (lowerEmail === SINGLE_DESIGNATED_ADMIN_EMAIL) {
-          const adminSnap = await firestore.collection('auth_users').doc('MC2627110001').get();
-          if (adminSnap.exists) {
-            const applied = applyFirestoreUserRecord(target, adminSnap.data() as Partial<ServerUser>);
-            if (applied && doesUserMatchIdentifier(applied, clean)) return applied;
+          for (const adminDocId of ['MC2627110001', 'MC262711001', SINGLE_DESIGNATED_ADMIN_UID]) {
+            const adminSnap = await firestore.collection('auth_users').doc(adminDocId).get();
+            if (adminSnap.exists) {
+              const applied = applyFirestoreUserRecord(target, adminSnap.data() as Partial<ServerUser>);
+              if (applied && doesUserMatchIdentifier(applied, clean)) return applied;
+            }
           }
         }
         if (lowerEmail === SINGLE_DESIGNATED_MANAGER_EMAIL) {
-          const mgrSnap = await firestore.collection('auth_users').doc('MC2627110002').get();
-          if (mgrSnap.exists) {
-            const applied = applyFirestoreUserRecord(target, mgrSnap.data() as Partial<ServerUser>);
-            if (applied && doesUserMatchIdentifier(applied, clean)) return applied;
+          for (const mgrDocId of ['MC2627110002', SINGLE_DESIGNATED_MANAGER_UID]) {
+            const mgrSnap = await firestore.collection('auth_users').doc(mgrDocId).get();
+            if (mgrSnap.exists) {
+              const applied = applyFirestoreUserRecord(target, mgrSnap.data() as Partial<ServerUser>);
+              if (applied && doesUserMatchIdentifier(applied, clean)) return applied;
+            }
           }
         }
         const byEmailLower = await queryField('emailLower', lowerEmail);
@@ -2726,9 +2847,9 @@ export async function findAndRefreshUserByIdentifierFromFirebase(
         if (clean !== last10) {
           const byRawMobile = await queryField('mobile', clean);
           if (byRawMobile) return byRawMobile;
-          const byPrefixed = await queryField('mobile', `+91${last10}`);
-          if (byPrefixed) return byPrefixed;
         }
+        const byPrefixed = await queryField('mobile', `+91${last10}`);
+        if (byPrefixed) return byPrefixed;
         return findLocalUserByIdentifier(target.users, clean);
       }
 
@@ -2739,16 +2860,22 @@ export async function findAndRefreshUserByIdentifierFromFirebase(
     }
 
     const colSnap = await colRef.get();
-    const matchedUsers: ServerUser[] = [];
+    const matchedEntries: Array<{ id: string; data: Partial<ServerUser> }> = [];
     colSnap.forEach((docSnap) => {
-      const rec = docSnap.data() as Partial<ServerUser>;
-      const applied = applyFirestoreUserRecord(target, rec);
+      matchedEntries.push({
+        id: docSnap.id || '',
+        data: docSnap.data() as Partial<ServerUser>,
+      });
+    });
+    const matchedUsers: ServerUser[] = [];
+    for (const entry of sortFirestoreUserEntries(matchedEntries)) {
+      const applied = applyFirestoreUserRecord(target, entry.data);
       if (applied && doesUserMatchIdentifier(applied, clean)) {
         matchedUsers.push(applied);
       }
-    });
+    }
     if (matchedUsers.length > 0) {
-      return matchedUsers[0];
+      return matchedUsers[matchedUsers.length - 1];
     }
 
     // Re-check local target in case a refreshed designated account matched
@@ -2854,8 +2981,11 @@ export async function hydrateAuthStateFromFirebase(
         rawChallenges[d.id] = d.data() as AuthChallenge;
       });
 
-      for (const rec of Object.values(rawUsers)) {
-        applyFirestoreUserRecord(target, rec);
+      const sortedUsers = sortFirestoreUserEntries(
+        Object.entries(rawUsers).map(([id, data]) => ({ id, data }))
+      );
+      for (const entry of sortedUsers) {
+        applyFirestoreUserRecord(target, entry.data);
       }
 
       const now = Date.now();

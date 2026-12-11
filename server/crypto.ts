@@ -394,7 +394,8 @@ export function verifyStoragePathSignature(storagePath: string, sig: string): bo
 }
 
 export const TOTP_CIPHER_VERSION = 'v2-aes-256-gcm';
-export const TOTP_KEY_PRECEDENCE_POLICY = 'TOTP_ENCRYPTION_KEY -> DATA_ENCRYPTION_KEY -> SERVER_SECRET';
+export const TOTP_KEY_PRECEDENCE_POLICY =
+  'TOTP_ENCRYPTION_KEY -> SERVER_SECRET (decryption fallback includes DATA_ENCRYPTION_KEY & *_PREVIOUS)';
 
 export function validateEncryptionConfiguration(opts?: { strict?: boolean }): {
   valid: boolean;

@@ -1146,6 +1146,7 @@ test('FAST2SMS_TPL_* env vars (SERVICE_REG=232328, TASK_DONE=232254, PAYMENT_REC
   const f2sCalls: Array<{ url: string; body: any }> = [];
 
   process.env.NODE_ENV = 'production';
+  process.env.SESSION_SECRET = 'fast2sms-tpl-alias-test-secret-0123456789';
   process.env.ALLOW_SANDBOX_OTP = 'false';
   process.env.FAST2SMS_API_KEY = 'dummy-tpl-alias-test-key';
   process.env.FAST2SMS_TPL_SERVICE_REG = '232328';

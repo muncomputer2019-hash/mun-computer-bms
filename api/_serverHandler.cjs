@@ -34872,7 +34872,7 @@ function sanitizeText(value) {
   return value.replace(/[<>]/g, "").trim();
 }
 var TOTP_CIPHER_VERSION = "v2-aes-256-gcm";
-var TOTP_KEY_PRECEDENCE_POLICY = "TOTP_ENCRYPTION_KEY -> DATA_ENCRYPTION_KEY -> SERVER_SECRET";
+var TOTP_KEY_PRECEDENCE_POLICY = "TOTP_ENCRYPTION_KEY -> SERVER_SECRET (decryption fallback includes DATA_ENCRYPTION_KEY & *_PREVIOUS)";
 function validateEncryptionConfiguration(opts) {
   const sessionSecret = (process.env.SESSION_SECRET || process.env.JWT_SECRET || "").trim();
   const totpKey = (process.env.TOTP_ENCRYPTION_KEY || "").trim();
@@ -39364,6 +39364,17 @@ var ErpStore = class {
   }
 };
 
+// server/seededAuthConstants.ts
+var SINGLE_DESIGNATED_ADMIN_UID = "Tdzhlv7hycUNYItrcI9G0nAWf112";
+var SINGLE_DESIGNATED_MANAGER_UID = "fVhllWK74PaSS8Hr6ZzSltsx0Az2";
+var SEEDED_HASHES = {
+  admin: "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
+  manager: "$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe"
+};
+function isSeededDefaultPasswordHash(hash2) {
+  return hash2 === SEEDED_HASHES.admin || hash2 === SEEDED_HASHES.manager;
+}
+
 // server/firebaseAdminDb.ts
 var PRODUCTION_FIREBASE_PROJECT_ID = "appmuncomputerorg";
 var ENABLE_FIREBASE_STORAGE = false;
@@ -40944,19 +40955,21 @@ function applyFirestoreUserRecord(target, rec) {
   }
   const existing = target.users.find((u) => normalizeAuthUserId(u.userId) === upperId);
   if (existing) {
-    const seededHashes = /* @__PURE__ */ new Set([
-      "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
-      "$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe"
-    ]);
-    const existingIsSeed = seededHashes.has(existing.passwordHash);
+    const existingIsSeed = isSeededDefaultPasswordHash(existing.passwordHash);
     const existingChanged = !existingIsSeed && (existing.passwordChanged === true || !existing.mustChangePassword && !existing.passwordMigrationRequired && !existing.isFirstLogin);
     const recHashPresent = typeof rec.passwordHash === "string" && rec.passwordHash.trim().length > 0;
-    const recHashIsSeed = !recHashPresent || seededHashes.has(rec.passwordHash);
+    const recHashIsSeed = !recHashPresent || isSeededDefaultPasswordHash(rec.passwordHash);
     const recPwdTime = Date.parse(String(rec.passwordChangedAt || ""));
     const curPwdTime = Date.parse(String(existing.passwordChangedAt || ""));
-    const recIsStrictlyNewer = Number.isFinite(recPwdTime) && (!Number.isFinite(curPwdTime) || recPwdTime > curPwdTime);
-    const pwdTimestampMatchesOrNewer = !Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime || Number.isFinite(recPwdTime) && recPwdTime === curPwdTime && recHashPresent && rec.passwordHash !== existing.passwordHash;
-    const recIsSeed = recHashIsSeed || (Boolean(rec.mustChangePassword) || Boolean(rec.passwordMigrationRequired) || Boolean(rec.isFirstLogin)) && rec.passwordChanged !== true && !recIsStrictlyNewer;
+    const recUpdatedTime = Date.parse(String(rec.updatedAt || ""));
+    const curUpdatedTime = Date.parse(String(existing.updatedAt || ""));
+    const recUpdatedNewer = Number.isFinite(recUpdatedTime) && (!Number.isFinite(curUpdatedTime) || recUpdatedTime > curUpdatedTime);
+    const recUpdatedMatchesOrNewer = !Number.isFinite(curUpdatedTime) || Number.isFinite(recUpdatedTime) && recUpdatedTime >= curUpdatedTime;
+    const recDifferentNonSeedHash = recHashPresent && !recHashIsSeed && rec.passwordHash !== existing.passwordHash;
+    const sameMsChangedHash = recDifferentNonSeedHash && (Number.isFinite(recPwdTime) && Number.isFinite(curPwdTime) && recPwdTime === curPwdTime || !Number.isFinite(recPwdTime) && recUpdatedNewer);
+    const recIsStrictlyNewer = Number.isFinite(recPwdTime) && (!Number.isFinite(curPwdTime) || recPwdTime > curPwdTime) || !Number.isFinite(recPwdTime) && recDifferentNonSeedHash && recUpdatedNewer;
+    const pwdTimestampMatchesOrNewer = !Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime || sameMsChangedHash || !Number.isFinite(recPwdTime) && recDifferentNonSeedHash && recUpdatedMatchesOrNewer;
+    const recIsSeed = recHashIsSeed || (Boolean(rec.mustChangePassword) || Boolean(rec.passwordMigrationRequired) || Boolean(rec.isFirstLogin)) && rec.passwordChanged !== true && !recIsStrictlyNewer && !sameMsChangedHash;
     const recHasChangedPwd = !recHashIsSeed || rec.passwordChanged === true || rec.mustChangePassword === false && rec.isFirstLogin === false;
     const canOverwritePassword = existingChanged ? !recIsSeed && pwdTimestampMatchesOrNewer : (!recHashIsSeed || existingIsSeed) && (recHasChangedPwd || pwdTimestampMatchesOrNewer);
     if (canOverwritePassword) {
@@ -41175,9 +41188,25 @@ function doesUserMatchIdentifier(user, cleanIdentifier) {
 function findLocalUserByIdentifier(users, cleanIdentifier) {
   return users.find((u) => doesUserMatchIdentifier(u, cleanIdentifier));
 }
-async function refreshUserRecordFromFirebase(target, userId) {
+function sortFirestoreUserEntries(entries) {
+  return [...entries].sort((a, b) => {
+    const aNorm = a.data?.userId ? normalizeAuthUserId(a.data.userId) : "";
+    const bNorm = b.data?.userId ? normalizeAuthUserId(b.data.userId) : "";
+    const aCanon = Boolean(aNorm && a.id === aNorm) ? 1 : 0;
+    const bCanon = Boolean(bNorm && b.id === bNorm) ? 1 : 0;
+    if (aCanon !== bCanon) return aCanon - bCanon;
+    const aPwd = Date.parse(String(a.data?.passwordChangedAt || "")) || 0;
+    const bPwd = Date.parse(String(b.data?.passwordChangedAt || "")) || 0;
+    if (aPwd !== bPwd) return aPwd - bPwd;
+    const aUpd = Date.parse(String(a.data?.updatedAt || "")) || 0;
+    const bUpd = Date.parse(String(b.data?.updatedAt || "")) || 0;
+    if (aUpd !== bUpd) return aUpd - bUpd;
+    return a.id.localeCompare(b.id);
+  });
+}
+async function refreshUserRecordFromFirebaseDetailed(target, userId) {
   const cleanId = String(userId || "").trim();
-  if (!cleanId) return void 0;
+  if (!cleanId) return { user: void 0, foundInFirestore: false };
   const upperId = normalizeAuthUserId(cleanId);
   const localMatch = target.users.find((u) => normalizeAuthUserId(u.userId) === upperId);
   if (!getFirestoreTestAdapter()) {
@@ -41187,7 +41216,7 @@ async function refreshUserRecordFromFirebase(target, userId) {
     if (isAuthoritativeFirestoreRequired()) {
       throw buildAuthoritativeAuthPersistenceError("auth user lookup");
     }
-    return localMatch;
+    return { user: localMatch, foundInFirestore: false };
   }
   const activeTestAdapter = getFirestoreTestAdapter();
   const firestore = activeTestAdapter ?? ensureFirebaseAdminInitialized().firestore;
@@ -41195,19 +41224,77 @@ async function refreshUserRecordFromFirebase(target, userId) {
     if (isAuthoritativeFirestoreRequired()) {
       throw buildAuthoritativeAuthPersistenceError("auth user lookup");
     }
-    return localMatch;
+    return { user: localMatch, foundInFirestore: false };
   }
   try {
-    let snap = await firestore.collection("auth_users").doc(sanitizeKey(upperId)).get();
-    if (!snap.exists && cleanId !== upperId) {
-      snap = await firestore.collection("auth_users").doc(sanitizeKey(cleanId)).get();
+    const colRef = firestore.collection("auth_users");
+    const candidateDocIds = /* @__PURE__ */ new Set([sanitizeKey(upperId)]);
+    if (cleanId !== upperId) {
+      candidateDocIds.add(sanitizeKey(cleanId));
     }
-    if (!snap.exists) return localMatch;
-    return applyFirestoreUserRecord(target, snap.data()) ?? localMatch;
+    if (upperId === "MC2627110001") {
+      candidateDocIds.add("MC262711001");
+      candidateDocIds.add(SINGLE_DESIGNATED_ADMIN_UID);
+    } else if (upperId === "MC2627110002") {
+      candidateDocIds.add(SINGLE_DESIGNATED_MANAGER_UID);
+    }
+    if (localMatch?.firebaseUid) {
+      candidateDocIds.add(sanitizeKey(localMatch.firebaseUid));
+    }
+    const foundDocs = [];
+    const seenDocIds = /* @__PURE__ */ new Set();
+    const docIdList = Array.from(candidateDocIds).filter(Boolean);
+    const canonicalDocSnap = await colRef.doc(docIdList[0]).get();
+    if (canonicalDocSnap.exists) {
+      const data = canonicalDocSnap.data();
+      seenDocIds.add(docIdList[0]);
+      foundDocs.push({ id: canonicalDocSnap.id || docIdList[0], data });
+    } else {
+      for (const fallbackDocId of docIdList.slice(1)) {
+        const snap = await colRef.doc(fallbackDocId).get();
+        if (snap.exists && !seenDocIds.has(fallbackDocId)) {
+          seenDocIds.add(fallbackDocId);
+          foundDocs.push({ id: snap.id || fallbackDocId, data: snap.data() });
+        }
+      }
+      if (foundDocs.length === 0 && typeof colRef.where === "function") {
+        const userIdQueries = upperId === "MC2627110001" ? [upperId, "MC262711001"] : [upperId];
+        for (const qId of userIdQueries) {
+          const q = colRef.where("userId", "==", qId);
+          const qSnap = await (typeof q.limit === "function" ? q.limit(5).get() : q.get());
+          qSnap.forEach((docSnap) => {
+            const docId = docSnap.id || "";
+            if (!docId || !seenDocIds.has(docId)) {
+              if (docId) seenDocIds.add(docId);
+              foundDocs.push({ id: docId, data: docSnap.data() });
+            }
+          });
+          if (foundDocs.length > 0) break;
+        }
+      }
+    }
+    if (foundDocs.length === 0) {
+      return { user: localMatch, foundInFirestore: false };
+    }
+    let appliedUser;
+    for (const entry of sortFirestoreUserEntries(foundDocs)) {
+      const applied = applyFirestoreUserRecord(target, entry.data);
+      if (applied) {
+        appliedUser = applied;
+      }
+    }
+    return {
+      user: appliedUser ?? localMatch,
+      foundInFirestore: true
+    };
   } catch (err) {
     logSafeFirestoreSyncError(`auth_users refresh ${upperId}`, err);
     throw formatAdminFirestoreError(`auth_users/${sanitizeKey(upperId)}`, err);
   }
+}
+async function refreshUserRecordFromFirebase(target, userId) {
+  const res = await refreshUserRecordFromFirebaseDetailed(target, userId);
+  return res.user;
 }
 async function findAndRefreshUserByIdentifierFromFirebase(target, rawIdentifier) {
   const clean = String(rawIdentifier || "").trim();
@@ -41223,9 +41310,9 @@ async function findAndRefreshUserByIdentifierFromFirebase(target, rawIdentifier)
     return localMatch;
   }
   if (localMatch) {
-    const refreshed = await refreshUserRecordFromFirebase(target, localMatch.userId);
-    if (refreshed && doesUserMatchIdentifier(refreshed, clean)) {
-      return refreshed;
+    const refreshed = await refreshUserRecordFromFirebaseDetailed(target, localMatch.userId);
+    if (refreshed.foundInFirestore && refreshed.user && doesUserMatchIdentifier(refreshed.user, clean)) {
+      return refreshed.user;
     }
   }
   const activeTestAdapter = getFirestoreTestAdapter();
@@ -41238,14 +41325,20 @@ async function findAndRefreshUserByIdentifierFromFirebase(target, rawIdentifier)
     const isLikelyUserId = !clean.includes("@") && cleanDigits.length < 10;
     if (isLikelyUserId || /^mc/i.test(clean)) {
       const upperId = normalizeAuthUserId(clean);
-      let snap = await firestore.collection("auth_users").doc(sanitizeKey(upperId)).get();
-      if (!snap.exists && clean !== upperId) {
-        snap = await firestore.collection("auth_users").doc(sanitizeKey(clean)).get();
+      const idCandidates = [sanitizeKey(upperId)];
+      if (clean !== upperId) idCandidates.push(sanitizeKey(clean));
+      if (upperId === "MC2627110001") {
+        idCandidates.push("MC262711001", SINGLE_DESIGNATED_ADMIN_UID);
+      } else if (upperId === "MC2627110002") {
+        idCandidates.push(SINGLE_DESIGNATED_MANAGER_UID);
       }
-      if (snap.exists) {
-        const applied = applyFirestoreUserRecord(target, snap.data());
-        if (applied && doesUserMatchIdentifier(applied, clean)) {
-          return applied;
+      for (const candidateDocId of idCandidates) {
+        const snap = await firestore.collection("auth_users").doc(candidateDocId).get();
+        if (snap.exists) {
+          const applied = applyFirestoreUserRecord(target, snap.data());
+          if (applied && doesUserMatchIdentifier(applied, clean)) {
+            return applied;
+          }
         }
       }
     }
@@ -41254,31 +41347,40 @@ async function findAndRefreshUserByIdentifierFromFirebase(target, rawIdentifier)
       const queryField = async (field, value) => {
         const q = colRef.where(field, "==", value);
         const snap = await (typeof q.limit === "function" ? q.limit(5).get() : q.get());
-        let found;
+        const matchedEntries2 = [];
         snap.forEach((docSnap) => {
-          if (found) return;
-          const rec = docSnap.data();
-          const applied = applyFirestoreUserRecord(target, rec);
+          matchedEntries2.push({
+            id: docSnap.id || "",
+            data: docSnap.data()
+          });
+        });
+        let found;
+        for (const entry of sortFirestoreUserEntries(matchedEntries2)) {
+          const applied = applyFirestoreUserRecord(target, entry.data);
           if (applied && doesUserMatchIdentifier(applied, clean)) {
             found = applied;
           }
-        });
+        }
         return found;
       };
       if (clean.includes("@")) {
         const lowerEmail = clean.toLowerCase();
         if (lowerEmail === SINGLE_DESIGNATED_ADMIN_EMAIL) {
-          const adminSnap = await firestore.collection("auth_users").doc("MC2627110001").get();
-          if (adminSnap.exists) {
-            const applied = applyFirestoreUserRecord(target, adminSnap.data());
-            if (applied && doesUserMatchIdentifier(applied, clean)) return applied;
+          for (const adminDocId of ["MC2627110001", "MC262711001", SINGLE_DESIGNATED_ADMIN_UID]) {
+            const adminSnap = await firestore.collection("auth_users").doc(adminDocId).get();
+            if (adminSnap.exists) {
+              const applied = applyFirestoreUserRecord(target, adminSnap.data());
+              if (applied && doesUserMatchIdentifier(applied, clean)) return applied;
+            }
           }
         }
         if (lowerEmail === SINGLE_DESIGNATED_MANAGER_EMAIL) {
-          const mgrSnap = await firestore.collection("auth_users").doc("MC2627110002").get();
-          if (mgrSnap.exists) {
-            const applied = applyFirestoreUserRecord(target, mgrSnap.data());
-            if (applied && doesUserMatchIdentifier(applied, clean)) return applied;
+          for (const mgrDocId of ["MC2627110002", SINGLE_DESIGNATED_MANAGER_UID]) {
+            const mgrSnap = await firestore.collection("auth_users").doc(mgrDocId).get();
+            if (mgrSnap.exists) {
+              const applied = applyFirestoreUserRecord(target, mgrSnap.data());
+              if (applied && doesUserMatchIdentifier(applied, clean)) return applied;
+            }
           }
         }
         const byEmailLower = await queryField("emailLower", lowerEmail);
@@ -41303,9 +41405,9 @@ async function findAndRefreshUserByIdentifierFromFirebase(target, rawIdentifier)
         if (clean !== last10) {
           const byRawMobile = await queryField("mobile", clean);
           if (byRawMobile) return byRawMobile;
-          const byPrefixed = await queryField("mobile", `+91${last10}`);
-          if (byPrefixed) return byPrefixed;
         }
+        const byPrefixed = await queryField("mobile", `+91${last10}`);
+        if (byPrefixed) return byPrefixed;
         return findLocalUserByIdentifier(target.users, clean);
       }
       const upperId = normalizeAuthUserId(clean);
@@ -41314,16 +41416,22 @@ async function findAndRefreshUserByIdentifierFromFirebase(target, rawIdentifier)
       return findLocalUserByIdentifier(target.users, clean);
     }
     const colSnap = await colRef.get();
-    const matchedUsers = [];
+    const matchedEntries = [];
     colSnap.forEach((docSnap) => {
-      const rec = docSnap.data();
-      const applied = applyFirestoreUserRecord(target, rec);
+      matchedEntries.push({
+        id: docSnap.id || "",
+        data: docSnap.data()
+      });
+    });
+    const matchedUsers = [];
+    for (const entry of sortFirestoreUserEntries(matchedEntries)) {
+      const applied = applyFirestoreUserRecord(target, entry.data);
       if (applied && doesUserMatchIdentifier(applied, clean)) {
         matchedUsers.push(applied);
       }
-    });
+    }
     if (matchedUsers.length > 0) {
-      return matchedUsers[0];
+      return matchedUsers[matchedUsers.length - 1];
     }
     return findLocalUserByIdentifier(target.users, clean);
   } catch (err) {
@@ -41398,8 +41506,11 @@ async function hydrateAuthStateFromFirebase(target, opts) {
       cSnap.forEach((d) => {
         rawChallenges[d.id] = d.data();
       });
-      for (const rec of Object.values(rawUsers)) {
-        applyFirestoreUserRecord(target, rec);
+      const sortedUsers = sortFirestoreUserEntries(
+        Object.entries(rawUsers).map(([id, data]) => ({ id, data }))
+      );
+      for (const entry of sortedUsers) {
+        applyFirestoreUserRecord(target, entry.data);
       }
       const now = Date.now();
       for (const sess of Object.values(rawSessions)) {
@@ -42506,13 +42617,6 @@ var UserIdSequenceService = class {
 };
 
 // server/securityStore.ts
-var SEEDED_HASHES = {
-  admin: "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
-  manager: "$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe"
-};
-function isSeededDefaultPasswordHash(hash2) {
-  return hash2 === SEEDED_HASHES.admin || hash2 === SEEDED_HASHES.manager;
-}
 var MAX_REMEMBER_ME_MS = 4 * 60 * 60 * 1e3;
 var ALL_MODULES = [
   "dashboard",
@@ -43007,7 +43111,7 @@ var SecurityStore = class {
     const adminUser = this.findUserByUserId("MC2627110001");
     if (adminUser) {
       adminUser.userId = "MC2627110001";
-      adminUser.firebaseUid = "Tdzhlv7hycUNYItrcI9G0nAWf112";
+      adminUser.firebaseUid = SINGLE_DESIGNATED_ADMIN_UID;
       adminUser.isMasterAdmin = true;
       adminUser.fullName = "SARMINA KHATUN";
       adminUser.role = "ADMIN";
@@ -43023,11 +43127,43 @@ var SecurityStore = class {
         adminUser.aadhaarLast4 = adminAadhaar.aadhaarLast4;
         adminUser.aadhaarConsentAt = adminAadhaar.aadhaarConsentAt;
       }
+    } else {
+      this.users.unshift({
+        id: this.nextUserNumericId++,
+        userId: "MC2627110001",
+        firebaseUid: SINGLE_DESIGNATED_ADMIN_UID,
+        isMasterAdmin: true,
+        fullName: "SARMINA KHATUN",
+        role: "ADMIN",
+        mobile: "+919735407045",
+        email: "SARMINAKHATUN482@GMAIL.COM",
+        address: "Vill Mamudpur, PO Juginda, PS Domkal, Dist Murshidabad, State West Bengal, Pin Code 742406",
+        designation: "Managing Director & System Owner",
+        departmentCode: "DEPT-ADMIN",
+        joiningDate: "2026-01-01",
+        emergencyContact: "+919830000099",
+        ...adminAadhaar,
+        passwordHash: SEEDED_HASHES.admin,
+        passwordAlgo: "bcrypt-12",
+        mustChangePassword: true,
+        passwordMigrationRequired: true,
+        branch: "Main Service Center",
+        status: "ACTIVE",
+        mobileVerified: true,
+        emailVerified: true,
+        failedLoginAttempts: 0,
+        lockedUntil: null,
+        createdBy: null,
+        createdAt: "2026-01-01T09:00:00.000Z",
+        updatedAt: now,
+        passwordChangedAt: "2026-01-01T09:00:00.000Z",
+        customPermissions: {}
+      });
     }
     const managerUser = this.findUserByUserId("MC2627110002");
     if (managerUser) {
       managerUser.userId = "MC2627110002";
-      managerUser.firebaseUid = "fVhllWK74PaSS8Hr6ZzSltsx0Az2";
+      managerUser.firebaseUid = SINGLE_DESIGNATED_MANAGER_UID;
       managerUser.isMasterAdmin = false;
       managerUser.fullName = "MAMUN REJA";
       managerUser.role = "MANAGER";
@@ -43048,7 +43184,7 @@ var SecurityStore = class {
       this.users.push({
         id: this.nextUserNumericId++,
         userId: "MC2627110002",
-        firebaseUid: "fVhllWK74PaSS8Hr6ZzSltsx0Az2",
+        firebaseUid: SINGLE_DESIGNATED_MANAGER_UID,
         isMasterAdmin: false,
         fullName: "MAMUN REJA",
         role: "MANAGER",
@@ -43137,6 +43273,7 @@ var SecurityStore = class {
     const adminUser = {
       id: this.nextUserNumericId++,
       userId: "MC2627110001",
+      firebaseUid: SINGLE_DESIGNATED_ADMIN_UID,
       isMasterAdmin: true,
       fullName: "SARMINA KHATUN",
       role: "ADMIN",
@@ -43167,6 +43304,7 @@ var SecurityStore = class {
     const managerUser = {
       id: this.nextUserNumericId++,
       userId: "MC2627110002",
+      firebaseUid: SINGLE_DESIGNATED_MANAGER_UID,
       isMasterAdmin: false,
       fullName: "MAMUN REJA",
       role: "MANAGER",
@@ -44043,7 +44181,8 @@ var SecurityStore = class {
           const existingIsSeed = isSeededDefaultPasswordHash(existing.passwordHash);
           const existingChanged = !existingIsSeed && (existing.passwordChanged === true || !existing.mustChangePassword && !existing.passwordMigrationRequired && !existing.isFirstLogin);
           const candHashIsSeed = !candidate.passwordHash || isSeededDefaultPasswordHash(candidate.passwordHash);
-          const candIsStaleSeed = candHashIsSeed || (candidate.mustChangePassword || candidate.passwordMigrationRequired || candidate.isFirstLogin) && candidate.passwordChanged !== true && !(existingChanged && candIsStrictlyNewer);
+          const sameMsChangedHash = !candHashIsSeed && candidate.passwordHash !== existing.passwordHash && Number.isFinite(candPwdTime) && Number.isFinite(curPwdTime) && candPwdTime === curPwdTime;
+          const candIsStaleSeed = candHashIsSeed || (candidate.mustChangePassword || candidate.passwordMigrationRequired || candidate.isFirstLogin) && candidate.passwordChanged !== true && !(existingChanged && (candIsStrictlyNewer || sameMsChangedHash));
           const candHasRealChange = !candHashIsSeed || candidate.passwordChanged === true;
           const keepExistingPassword = existingChanged ? candIsStaleSeed || Number.isFinite(curPwdTime) && (!Number.isFinite(candPwdTime) || curPwdTime > candPwdTime) : !existingIsSeed && candHashIsSeed || !candHasRealChange && Number.isFinite(curPwdTime) && (!Number.isFinite(candPwdTime) || curPwdTime > candPwdTime);
           if (keepExistingPassword) {
@@ -92820,7 +92959,18 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           ).toString("base64url");
           refreshedRawToken = `sess1.${refreshedSealed}`;
           const nextTokenHash = sha256(refreshedRawToken);
+          const oldTokenHash = currentSess.tokenHash;
+          if (oldTokenHash && oldTokenHash !== nextTokenHash) {
+            store.sessions.delete(oldTokenHash);
+            store.revokedTokenHashes.add(oldTokenHash);
+            sessionsToSync.push({
+              ...currentSess,
+              tokenHash: oldTokenHash,
+              status: "REVOKED"
+            });
+          }
           currentSess.tokenHash = nextTokenHash;
+          currentSess.lastActiveAt = (/* @__PURE__ */ new Date()).toISOString();
           store.sessions.set(nextTokenHash, currentSess);
           if (!sessionsToSync.includes(currentSess)) {
             sessionsToSync.push(currentSess);

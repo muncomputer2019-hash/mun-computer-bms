@@ -28,15 +28,14 @@ import {
   syncSecurityLogToFirebase,
 } from './firebaseAdminDb.js';
 
-// Precomputed bcrypt-12 hashes avoid 3.5s+ synchronous hashing during serverless cold starts
-export const SEEDED_HASHES = {
-  admin: '$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS',
-  manager: '$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe',
-} as const;
+import {
+  isSeededDefaultPasswordHash,
+  SEEDED_HASHES,
+  SINGLE_DESIGNATED_ADMIN_UID,
+  SINGLE_DESIGNATED_MANAGER_UID,
+} from './seededAuthConstants.js';
 
-export function isSeededDefaultPasswordHash(hash: unknown): boolean {
-  return hash === SEEDED_HASHES.admin || hash === SEEDED_HASHES.manager;
-}
+export { isSeededDefaultPasswordHash, SEEDED_HASHES };
 
 export const MAX_REMEMBER_ME_MS = 4 * 60 * 60 * 1000; // Exactly 240 minutes (4 hours)
 
@@ -590,7 +589,7 @@ export class SecurityStore {
     const adminUser = this.findUserByUserId('MC2627110001');
     if (adminUser) {
       adminUser.userId = 'MC2627110001';
-      adminUser.firebaseUid = 'Tdzhlv7hycUNYItrcI9G0nAWf112';
+      adminUser.firebaseUid = SINGLE_DESIGNATED_ADMIN_UID;
       adminUser.isMasterAdmin = true;
       adminUser.fullName = 'SARMINA KHATUN';
       adminUser.role = 'ADMIN';
@@ -606,12 +605,44 @@ export class SecurityStore {
         adminUser.aadhaarLast4 = adminAadhaar.aadhaarLast4;
         adminUser.aadhaarConsentAt = adminAadhaar.aadhaarConsentAt;
       }
+    } else {
+      this.users.unshift({
+        id: this.nextUserNumericId++,
+        userId: 'MC2627110001',
+        firebaseUid: SINGLE_DESIGNATED_ADMIN_UID,
+        isMasterAdmin: true,
+        fullName: 'SARMINA KHATUN',
+        role: 'ADMIN',
+        mobile: '+919735407045',
+        email: 'SARMINAKHATUN482@GMAIL.COM',
+        address: 'Vill Mamudpur, PO Juginda, PS Domkal, Dist Murshidabad, State West Bengal, Pin Code 742406',
+        designation: 'Managing Director & System Owner',
+        departmentCode: 'DEPT-ADMIN',
+        joiningDate: '2026-01-01',
+        emergencyContact: '+919830000099',
+        ...adminAadhaar,
+        passwordHash: SEEDED_HASHES.admin,
+        passwordAlgo: 'bcrypt-12',
+        mustChangePassword: true,
+        passwordMigrationRequired: true,
+        branch: 'Main Service Center',
+        status: 'ACTIVE',
+        mobileVerified: true,
+        emailVerified: true,
+        failedLoginAttempts: 0,
+        lockedUntil: null,
+        createdBy: null,
+        createdAt: '2026-01-01T09:00:00.000Z',
+        updatedAt: now,
+        passwordChangedAt: '2026-01-01T09:00:00.000Z',
+        customPermissions: {},
+      });
     }
 
     const managerUser = this.findUserByUserId('MC2627110002');
     if (managerUser) {
       managerUser.userId = 'MC2627110002';
-      managerUser.firebaseUid = 'fVhllWK74PaSS8Hr6ZzSltsx0Az2';
+      managerUser.firebaseUid = SINGLE_DESIGNATED_MANAGER_UID;
       managerUser.isMasterAdmin = false;
       managerUser.fullName = 'MAMUN REJA';
       managerUser.role = 'MANAGER';
@@ -632,7 +663,7 @@ export class SecurityStore {
       this.users.push({
         id: this.nextUserNumericId++,
         userId: 'MC2627110002',
-        firebaseUid: 'fVhllWK74PaSS8Hr6ZzSltsx0Az2',
+        firebaseUid: SINGLE_DESIGNATED_MANAGER_UID,
         isMasterAdmin: false,
         fullName: 'MAMUN REJA',
         role: 'MANAGER',
@@ -726,6 +757,7 @@ export class SecurityStore {
     const adminUser: ServerUser = {
       id: this.nextUserNumericId++,
       userId: 'MC2627110001',
+      firebaseUid: SINGLE_DESIGNATED_ADMIN_UID,
       isMasterAdmin: true,
       fullName: 'SARMINA KHATUN',
       role: 'ADMIN',
@@ -757,6 +789,7 @@ export class SecurityStore {
     const managerUser: ServerUser = {
       id: this.nextUserNumericId++,
       userId: 'MC2627110002',
+      firebaseUid: SINGLE_DESIGNATED_MANAGER_UID,
       isMasterAdmin: false,
       fullName: 'MAMUN REJA',
       role: 'MANAGER',
@@ -1878,13 +1911,19 @@ export class SecurityStore {
                   !existing.isFirstLogin));
             const candHashIsSeed =
               !candidate.passwordHash || isSeededDefaultPasswordHash(candidate.passwordHash);
+            const sameMsChangedHash =
+              !candHashIsSeed &&
+              candidate.passwordHash !== existing.passwordHash &&
+              Number.isFinite(candPwdTime) &&
+              Number.isFinite(curPwdTime) &&
+              candPwdTime === curPwdTime;
             const candIsStaleSeed =
               candHashIsSeed ||
               (((candidate.mustChangePassword ||
                 candidate.passwordMigrationRequired ||
                 candidate.isFirstLogin) &&
                 candidate.passwordChanged !== true) &&
-                !(existingChanged && candIsStrictlyNewer));
+                !(existingChanged && (candIsStrictlyNewer || sameMsChangedHash)));
             const candHasRealChange = !candHashIsSeed || candidate.passwordChanged === true;
 
             const keepExistingPassword = existingChanged

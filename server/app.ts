@@ -2615,7 +2615,18 @@ export function createApp(
       ).toString('base64url');
       refreshedRawToken = `sess1.${refreshedSealed}`;
       const nextTokenHash = sha256(refreshedRawToken);
+      const oldTokenHash = currentSess.tokenHash;
+      if (oldTokenHash && oldTokenHash !== nextTokenHash) {
+        store.sessions.delete(oldTokenHash);
+        store.revokedTokenHashes.add(oldTokenHash);
+        sessionsToSync.push({
+          ...currentSess,
+          tokenHash: oldTokenHash,
+          status: 'REVOKED',
+        });
+      }
       currentSess.tokenHash = nextTokenHash;
+      currentSess.lastActiveAt = new Date().toISOString();
       store.sessions.set(nextTokenHash, currentSess);
       if (!sessionsToSync.includes(currentSess)) {
         sessionsToSync.push(currentSess);
