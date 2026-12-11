@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Eye, Lock, Plus, Search, ShieldAlert, UserCheck, UserX } from 'lucide-react';
+import { CheckCircle2, Eye, Lock, Plus, Search, ShieldAlert, Unlock, UserCheck, UserX } from 'lucide-react';
 import { AccountStatus, PageKey, RoleName, UserProfile } from '../modules/types';
 import { securityRequest } from '../services/securityApi';
 import { paginateArray } from '../services/apiClient';
@@ -45,6 +45,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({
   const [statusTarget, setStatusTarget] = useState<{
     user: UserProfile;
     nextStatus: AccountStatus;
+    actionLabel?: 'Unlock' | 'Suspend' | 'Activate' | 'Deactivate';
   } | null>(null);
 
   useEffect(() => {
@@ -88,8 +89,10 @@ export const UsersPage: React.FC<UsersPageProps> = ({
       await updateUserStatusInFirestore(statusTarget.user.userId, statusTarget.nextStatus);
       onShowToast(
         'success',
-        'Account Status Updated',
-        `${statusTarget.user.userId} is now ${statusTarget.nextStatus}.`
+        statusTarget.actionLabel === 'Unlock' ? 'Account Unlocked' : 'Account Status Updated',
+        statusTarget.actionLabel === 'Unlock'
+          ? `${statusTarget.user.userId} login lockout cleared and failed attempts reset.`
+          : `${statusTarget.user.userId} is now ${statusTarget.nextStatus}.`
       );
       setStatusTarget(null);
     } catch (err) {
@@ -147,7 +150,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({
     {
       key: 'status',
       header: 'Status',
-      render: (r) => <StatusText status={r.isLocked ? 'SUSPENDED' : r.status} />,
+      render: (r) => <StatusText status={r.isLocked && r.status === 'ACTIVE' ? 'LOCKED' : r.status} />,
     },
     {
       key: 'actions',
@@ -162,11 +165,25 @@ export const UsersPage: React.FC<UsersPageProps> = ({
             !r.isMasterAdmin &&
             (currentUser.role === 'ADMIN' || r.role === 'STAFF') && (
               <>
+                {r.status === 'ACTIVE' && r.isLocked && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      setStatusTarget({ user: r, nextStatus: 'ACTIVE', actionLabel: 'Unlock' })
+                    }
+                    icon={<Unlock className="h-3.5 w-3.5 text-emerald-700" />}
+                  >
+                    Unlock
+                  </Button>
+                )}
                 {r.status === 'ACTIVE' ? (
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => setStatusTarget({ user: r, nextStatus: 'SUSPENDED' })}
+                    onClick={() =>
+                      setStatusTarget({ user: r, nextStatus: 'SUSPENDED', actionLabel: 'Suspend' })
+                    }
                     icon={<ShieldAlert className="h-3.5 w-3.5 text-red-600" />}
                   >
                     Suspend
@@ -175,7 +192,9 @@ export const UsersPage: React.FC<UsersPageProps> = ({
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => setStatusTarget({ user: r, nextStatus: 'ACTIVE' })}
+                    onClick={() =>
+                      setStatusTarget({ user: r, nextStatus: 'ACTIVE', actionLabel: 'Activate' })
+                    }
                     icon={<UserCheck className="h-3.5 w-3.5 text-emerald-700" />}
                   >
                     Activate
@@ -269,9 +288,21 @@ export const UsersPage: React.FC<UsersPageProps> = ({
         isOpen={Boolean(statusTarget)}
         onClose={() => setStatusTarget(null)}
         onConfirm={handleConfirmStatusChange}
-        title={`Change Status to ${statusTarget?.nextStatus ?? ''}?`}
-        description={`Confirm updating ${statusTarget?.user.fullName} (${statusTarget?.user.userId}) to ${statusTarget?.nextStatus}. Suspending or deactivating immediately revokes active sessions.`}
-        confirmLabel={`Set ${statusTarget?.nextStatus ?? ''}`}
+        title={
+          statusTarget?.actionLabel === 'Unlock'
+            ? `Unlock ${statusTarget.user.userId}?`
+            : `Change Status to ${statusTarget?.nextStatus ?? ''}?`
+        }
+        description={
+          statusTarget?.actionLabel === 'Unlock'
+            ? `Reset failed login attempts and clear temporary lockout for ${statusTarget.user.fullName} (${statusTarget.user.userId}).`
+            : `Confirm updating ${statusTarget?.user.fullName} (${statusTarget?.user.userId}) to ${statusTarget?.nextStatus}. Suspending or deactivating immediately revokes active sessions.`
+        }
+        confirmLabel={
+          statusTarget?.actionLabel === 'Unlock'
+            ? 'Unlock Account'
+            : `Set ${statusTarget?.nextStatus ?? ''}`
+        }
         variant={statusTarget?.nextStatus === 'ACTIVE' ? 'primary' : 'danger'}
       />
     </div>
@@ -650,6 +681,10 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
   onShowToast,
 }) => {
   const isSelf = viewer.userId === targetUser.userId;
+  const canManageStatus =
+    !isSelf &&
+    !targetUser.isMasterAdmin &&
+    (viewer.role === 'ADMIN' || targetUser.role === 'STAFF');
   const canAdminSetPassword =
     !isSelf &&
     viewer.role === 'ADMIN' &&
@@ -671,6 +706,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPassword, setSavingPassword] = useState(false);
   const [savingAdminPassword, setSavingAdminPassword] = useState(false);
+  const [unlockingAccount, setUnlockingAccount] = useState(false);
   const [passwordFeedback, setPasswordFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -860,6 +896,29 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
     }
   };
 
+  const handleUnlockAccount = async () => {
+    setUnlockingAccount(true);
+    try {
+      const updated = await updateUserStatusInFirestore(targetUser.userId, 'ACTIVE');
+      onProfileUpdated({
+        ...updated,
+        isLocked: false,
+        failedLoginAttempts: 0,
+        avatarInitials: updated.avatarInitials || targetUser.avatarInitials,
+        permissions: targetUser.permissions,
+      });
+      onShowToast(
+        'success',
+        'Account Unlocked',
+        `Login lockout cleared and failed attempts reset for ${targetUser.userId}.`
+      );
+    } catch (err) {
+      onShowToast('error', 'Unlock Failed', extractFriendlyErrorMessage(err));
+    } finally {
+      setUnlockingAccount(false);
+    }
+  };
+
   return (
     <div className="max-w-4xl space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -869,7 +928,22 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
             {targetUser.userId} · {targetUser.role} · {targetUser.branch}
           </p>
         </div>
-        <StatusText status={targetUser.status} />
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusText
+            status={targetUser.isLocked && targetUser.status === 'ACTIVE' ? 'LOCKED' : targetUser.status}
+          />
+          {targetUser.isLocked && canManageStatus && (
+            <Button
+              variant="outline"
+              size="sm"
+              loading={unlockingAccount}
+              onClick={handleUnlockAccount}
+              icon={<Unlock className="h-3.5 w-3.5 text-emerald-700" />}
+            >
+              Unlock Account
+            </Button>
+          )}
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

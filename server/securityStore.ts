@@ -1866,29 +1866,35 @@ export class SecurityStore {
           if (existing) {
             const curPwdTime = Date.parse(String(existing.passwordChangedAt || ''));
             const candPwdTime = Date.parse(String(candidate.passwordChangedAt || ''));
+            const candIsStrictlyNewer =
+              Number.isFinite(candPwdTime) &&
+              (!Number.isFinite(curPwdTime) || candPwdTime > curPwdTime);
+            const existingIsSeed = isSeededDefaultPasswordHash(existing.passwordHash);
             const existingChanged =
-              !isSeededDefaultPasswordHash(existing.passwordHash) &&
+              !existingIsSeed &&
               (existing.passwordChanged === true ||
                 (!existing.mustChangePassword &&
                   !existing.passwordMigrationRequired &&
                   !existing.isFirstLogin));
+            const candHashIsSeed =
+              !candidate.passwordHash || isSeededDefaultPasswordHash(candidate.passwordHash);
             const candIsStaleSeed =
-              isSeededDefaultPasswordHash(candidate.passwordHash) ||
-              ((candidate.mustChangePassword ||
+              candHashIsSeed ||
+              (((candidate.mustChangePassword ||
                 candidate.passwordMigrationRequired ||
                 candidate.isFirstLogin) &&
-                candidate.passwordChanged !== true);
-            const candHasRealChange =
-              !isSeededDefaultPasswordHash(candidate.passwordHash) ||
-              candidate.passwordChanged === true;
+                candidate.passwordChanged !== true) &&
+                !(existingChanged && candIsStrictlyNewer));
+            const candHasRealChange = !candHashIsSeed || candidate.passwordChanged === true;
 
             const keepExistingPassword = existingChanged
               ? candIsStaleSeed ||
                 (Number.isFinite(curPwdTime) &&
                   (!Number.isFinite(candPwdTime) || curPwdTime > candPwdTime))
-              : !candHasRealChange &&
-                Number.isFinite(curPwdTime) &&
-                (!Number.isFinite(candPwdTime) || curPwdTime > candPwdTime);
+              : (!existingIsSeed && candHashIsSeed) ||
+                (!candHasRealChange &&
+                  Number.isFinite(curPwdTime) &&
+                  (!Number.isFinite(candPwdTime) || curPwdTime > candPwdTime));
 
             if (keepExistingPassword) {
               candidate.passwordHash = existing.passwordHash;

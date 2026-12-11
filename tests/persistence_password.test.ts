@@ -22,6 +22,14 @@ import { Phase08Store } from '../server/phase08/phase08Store.js';
 import { QaStore } from '../server/phase09/qaStore.js';
 import { ReportStore } from '../server/reports/reportStore.js';
 import { SecurityStore } from '../server/securityStore.js';
+import type { Firestore } from 'firebase-admin/firestore';
+import { hashPassword } from '../server/crypto.js';
+import {
+  findAndRefreshUserByIdentifierFromFirebase,
+  resetFirebaseAdminInitStateForTests,
+  setFirestoreTestAdapter,
+  syncUserRecordToFirebase,
+} from '../server/firebaseAdminDb.js';
 import { createTestUser, issueTestCaptcha, performFourLayerLogin } from './testAuthHelper.js';
 
 function requestJson(
@@ -815,5 +823,312 @@ test('Consecutive password changes (P1 -> P2 -> P3), whitespace trimming, and fo
     if (prevSec === undefined) delete process.env.MUN_SECURITY_PERSISTENCE_PATH;
     else process.env.MUN_SECURITY_PERSISTENCE_PATH = prevSec;
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function createQueryAwareMemoryFirestore(
+  initialDocs?: Record<string, Record<string, Record<string, unknown>>>
+) {
+  const docsByCol: Record<string, Map<string, Record<string, unknown>>> = {};
+  if (initialDocs) {
+    for (const [col, entries] of Object.entries(initialDocs)) {
+      const m = new Map<string, Record<string, unknown>>();
+      for (const [id, data] of Object.entries(entries)) {
+        m.set(id, { ...data });
+      }
+      docsByCol[col] = m;
+    }
+  }
+  const makeSnap = (entries: Array<[string, Record<string, unknown>]>) => ({
+    empty: entries.length === 0,
+    size: entries.length,
+    docs: entries.map(([id, data]) => ({ id, data: () => ({ ...data }) })),
+    forEach: (cb: (d: { id: string; data: () => Record<string, unknown> }) => void) => {
+      for (const [id, data] of entries) cb({ id, data: () => ({ ...data }) });
+    },
+  });
+  let fullScanCount = 0;
+  const db = {
+    collection: (name: string) => {
+      const colMap = docsByCol[name] ?? new Map<string, Record<string, unknown>>();
+      docsByCol[name] = colMap;
+      return {
+        doc: (id: string) => ({
+          id,
+          path: `${name}/${id}`,
+          get: async () => {
+            const val = colMap.get(id);
+            return { exists: val !== undefined, id, data: () => (val ? { ...val } : undefined) };
+          },
+          set: async (data: Record<string, unknown>) => {
+            colMap.set(id, { ...data });
+          },
+          delete: async () => {
+            colMap.delete(id);
+          },
+        }),
+          where: (field: string, op: string, val: unknown) => {
+            assert.equal(op, '==');
+            const matches = Array.from(colMap.entries()).filter(
+              ([, docData]) => docData[field] === val
+            );
+            return {
+              limit: (n: number) => ({
+                get: async () => makeSnap(matches.slice(0, n)),
+              }),
+              get: async () => makeSnap(matches),
+            };
+          },
+          limit: () => ({ get: async () => makeSnap(Array.from(colMap.entries())) }),
+          orderBy: () => ({
+            limit: () => ({ get: async () => makeSnap(Array.from(colMap.entries())) }),
+            get: async () => makeSnap(Array.from(colMap.entries())),
+          }),
+          get: async () => {
+            if (name === 'auth_users') fullScanCount += 1;
+            return makeSnap(Array.from(colMap.entries()));
+          },
+        };
+      },
+      batch: () => {
+        const ops: Array<() => void> = [];
+        return {
+          set: (ref: { path?: string; id: string }, data: Record<string, unknown>) => {
+            ops.push(() => {
+              const col = (ref.path || '').split('/')[0];
+              if (col) {
+                const colMap = docsByCol[col] ?? new Map<string, Record<string, unknown>>();
+                docsByCol[col] = colMap;
+                colMap.set(ref.id, { ...data });
+              }
+            });
+          },
+          delete: (ref: { path?: string; id: string }) => {
+            ops.push(() => {
+              const col = (ref.path || '').split('/')[0];
+              if (col) docsByCol[col]?.delete(ref.id);
+            });
+          },
+          commit: async () => {
+            for (const op of ops) op();
+          },
+        };
+      },
+      runTransaction: async <T>(
+        fn: (tx: {
+          get: (ref: { path?: string; id: string }) => Promise<{ exists: boolean; data: () => Record<string, unknown> | undefined }>;
+          set: (ref: { path?: string; id: string }, data: Record<string, unknown>) => void;
+        }) => Promise<T>
+      ): Promise<T> => {
+        const writes: Array<() => void> = [];
+        const out = await fn({
+          get: async (ref) => {
+            const col = (ref.path || '').split('/')[0];
+            const val = col ? docsByCol[col]?.get(ref.id) : undefined;
+            return { exists: val !== undefined, data: () => (val ? { ...val } : undefined) };
+          },
+          set: (ref, data) => {
+            writes.push(() => {
+              const col = (ref.path || '').split('/')[0];
+              if (col) {
+                const colMap = docsByCol[col] ?? new Map<string, Record<string, unknown>>();
+                docsByCol[col] = colMap;
+                colMap.set(ref.id, { ...data });
+              }
+            });
+          },
+        });
+        for (const w of writes) w();
+        return out;
+      },
+    } as unknown as Firestore;
+
+  return {
+    db,
+    docsByCol,
+    getFullScanCount: () => fullScanCount,
+  };
+}
+
+test('Regression: Admin set-password with requireChangeOnNextLogin syncs to warm instances, expired locks sync back, case-insensitive emails resolve via index, and Admin unlock clears lockouts', async () => {
+  const mem = createQueryAwareMemoryFirestore();
+  setFirestoreTestAdapter(mem.db);
+
+  const storeA = new SecurityStore();
+  const phase03A = new Phase03Store();
+  const erpA = new ErpStore(storeA, phase03A);
+  const financeA = new FinanceStore(storeA, phase03A, erpA);
+  const reportA = new ReportStore();
+  const cscA = new CscStore();
+  const annA = new AnnapurnaStore();
+  const phase08A = new Phase08Store(storeA, phase03A, erpA, financeA, reportA);
+  const qaA = new QaStore();
+  const appA = createApp(storeA, {
+    phase03Store: phase03A,
+    erpStore: erpA,
+    financeStore: financeA,
+    reportStore: reportA,
+    cscStore: cscA,
+    annapurnaStore: annA,
+    phase08Store: phase08A,
+    qaStore: qaA,
+    enableRateLimit: false,
+    enableBackupScheduler: false,
+    enableReportScheduler: false,
+  });
+
+  const storeB = new SecurityStore();
+  const phase03B = new Phase03Store();
+  const erpB = new ErpStore(storeB, phase03B);
+  const financeB = new FinanceStore(storeB, phase03B, erpB);
+  const reportB = new ReportStore();
+  const cscB = new CscStore();
+  const annB = new AnnapurnaStore();
+  const phase08B = new Phase08Store(storeB, phase03B, erpB, financeB, reportB);
+  const qaB = new QaStore();
+  const appB = createApp(storeB, {
+    phase03Store: phase03B,
+    erpStore: erpB,
+    financeStore: financeB,
+    reportStore: reportB,
+    cscStore: cscB,
+    annapurnaStore: annB,
+    phase08Store: phase08B,
+    qaStore: qaB,
+    enableRateLimit: false,
+    enableBackupScheduler: false,
+    enableReportScheduler: false,
+  });
+
+  const serverA = http.createServer(appA);
+  const serverB = http.createServer(appB);
+  await new Promise<void>((resolve) => serverA.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => serverB.listen(0, '127.0.0.1', resolve));
+  const baseA = `http://127.0.0.1:${(serverA.address() as any).port}`;
+  const baseB = `http://127.0.0.1:${(serverB.address() as any).port}`;
+
+  try {
+    for (const u of storeA.users) {
+      await syncUserRecordToFirebase(u);
+    }
+
+    // 1. Seed Manager on warm Instance B and Instance A with an earlier changed password
+    const oldPwdHash = hashPassword('OldChangedMgr#2026');
+    for (const mgr of [storeA.findUserByUserId('MC2627110002')!, storeB.findUserByUserId('MC2627110002')!]) {
+      mgr.passwordHash = oldPwdHash;
+      mgr.mustChangePassword = false;
+      mgr.passwordMigrationRequired = false;
+      mgr.isFirstLogin = false;
+      mgr.passwordChanged = true;
+      mgr.passwordChangedAt = '2026-01-01T00:00:00.000Z';
+    }
+    await syncUserRecordToFirebase(storeA.findUserByUserId('MC2627110002')!);
+
+    // 2. Admin logs into Instance A and resets Manager password with requireChangeOnNextLogin=true
+    const adminSession = await performFourLayerLogin(baseA, storeA, 'MC2627110001', '8101352105');
+    const resetRes = await requestJson(
+      baseA,
+      'POST',
+      '/api/users/MC2627110002/set-password',
+      {
+        newPassword: 'AdminForcedTemp#2026',
+        confirmPassword: 'AdminForcedTemp#2026',
+        requireChangeOnNextLogin: true,
+      },
+      adminSession.cookies
+    );
+    assert.equal(resetRes.status, 200);
+
+    // Also verify hydrateAuthSnapshot preserves newer non-seed mustChangePassword=true password
+    const snapshotStore = new SecurityStore();
+    const snapMgr = snapshotStore.findUserByUserId('MC2627110002')!;
+    snapMgr.passwordHash = oldPwdHash;
+    snapMgr.mustChangePassword = false;
+    snapMgr.isFirstLogin = false;
+    snapMgr.passwordChanged = true;
+    snapMgr.passwordChangedAt = '2026-01-01T00:00:00.000Z';
+    snapshotStore.hydrateAuthSnapshot(storeA.exportAuthSnapshot());
+    assert.notEqual(snapshotStore.findUserByUserId('MC2627110002')!.passwordHash, oldPwdHash);
+    assert.equal(snapshotStore.findUserByUserId('MC2627110002')!.mustChangePassword, true);
+
+    // 3. Manager signs into warm Instance B with newly set password -> must return 200 (not 401/423)
+    const mgrCredsB = await requestJson(baseB, 'POST', '/api/auth/login-credentials', {
+      userId: 'MC2627110002',
+      password: 'AdminForcedTemp#2026',
+    });
+    assert.equal(
+      mgrCredsB.status,
+      200,
+      `Warm Instance B must accept Admin set-password with requireChangeOnNextLogin=true, got: ${mgrCredsB.body?.message}`
+    );
+
+    // 4. Case-insensitive indexed email lookup (no full collection scans)
+    const staffCreated = await createTestUser(baseA, adminSession.cookies, {
+      role: 'STAFF',
+      fullName: 'Case Lookup Staff',
+      email: 'UPPER.CASE.STAFF@GMAIL.COM',
+      password: 'StaffCasePass#2026',
+    });
+    const coldStore = new SecurityStore();
+    const scansBeforeLookup = mem.getFullScanCount();
+    const matchedByLower = await findAndRefreshUserByIdentifierFromFirebase(
+      coldStore,
+      'upper.case.staff@gmail.com'
+    );
+    assert.ok(matchedByLower);
+    assert.equal(matchedByLower!.userId, staffCreated.userId);
+    const mgrByLower = await findAndRefreshUserByIdentifierFromFirebase(
+      coldStore,
+      'mamunreja482@gmail.com'
+    );
+    assert.ok(mgrByLower);
+    assert.equal(mgrByLower!.userId, 'MC2627110002');
+    assert.equal(mem.getFullScanCount() - scansBeforeLookup, 0, 'Email lookups must stay strictly indexed');
+
+    // 5. Expired lockout in Firestore clears and persists reset attempt count back to Firestore
+    const mgrDoc = mem.docsByCol.auth_users.get('MC2627110002')!;
+    mgrDoc.failedLoginAttempts = 5;
+    mgrDoc.lockedUntil = Date.now() - 5_000;
+    const wrongOnceAfterExpiry = await requestJson(baseB, 'POST', '/api/auth/login-credentials', {
+      userId: 'MC2627110002',
+      password: 'WrongPassword#9999',
+    });
+    assert.equal(wrongOnceAfterExpiry.status, 401);
+    assert.equal(mem.docsByCol.auth_users.get('MC2627110002')!.failedLoginAttempts, 1);
+
+    // 6. Active lock + Admin Unlock via PATCH /api/users/:id/status clears isLocked & failedLoginAttempts
+    for (let i = 0; i < 4; i += 1) {
+      await requestJson(baseB, 'POST', '/api/auth/login-credentials', {
+        userId: 'MC2627110002',
+        password: 'WrongPassword#9999',
+      });
+    }
+    const lockedRes = await requestJson(baseB, 'POST', '/api/auth/login-credentials', {
+      userId: 'MC2627110002',
+      password: 'AdminForcedTemp#2026',
+    });
+    assert.equal(lockedRes.status, 423);
+
+    const unlockRes = await requestJson(
+      baseA,
+      'PATCH',
+      '/api/users/MC2627110002/status',
+      { status: 'ACTIVE' },
+      adminSession.cookies
+    );
+    assert.equal(unlockRes.status, 200);
+    assert.equal(unlockRes.body.data.isLocked, false);
+    assert.equal(unlockRes.body.data.failedLoginAttempts, 0);
+
+    const afterUnlockLogin = await requestJson(baseB, 'POST', '/api/auth/login-credentials', {
+      userId: 'MC2627110002',
+      password: 'AdminForcedTemp#2026',
+    });
+    assert.equal(afterUnlockLogin.status, 200);
+  } finally {
+    await new Promise<void>((resolve) => serverA.close(() => resolve()));
+    await new Promise<void>((resolve) => serverB.close(() => resolve()));
+    setFirestoreTestAdapter(null);
+    resetFirebaseAdminInitStateForTests();
   }
 });

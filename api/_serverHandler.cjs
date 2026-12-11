@@ -40470,6 +40470,7 @@ async function syncUserRecordToFirebase(user, opts) {
     role: user.role,
     mobile: user.mobile,
     email: user.email || "",
+    emailLower: (user.email || "").trim().toLowerCase(),
     address: user.address,
     designation: user.designation || "",
     departmentCode: user.departmentCode || "DEPT-CSC",
@@ -40949,12 +40950,15 @@ function applyFirestoreUserRecord(target, rec) {
     ]);
     const existingIsSeed = seededHashes.has(existing.passwordHash);
     const existingChanged = !existingIsSeed && (existing.passwordChanged === true || !existing.mustChangePassword && !existing.passwordMigrationRequired && !existing.isFirstLogin);
-    const recIsSeed = typeof rec.passwordHash === "string" && seededHashes.has(rec.passwordHash) || (Boolean(rec.mustChangePassword) || Boolean(rec.passwordMigrationRequired) || Boolean(rec.isFirstLogin)) && rec.passwordChanged !== true;
-    const recHasChangedPwd = typeof rec.passwordHash === "string" && rec.passwordHash.length > 0 && !seededHashes.has(rec.passwordHash) || rec.passwordChanged === true || rec.mustChangePassword === false && rec.isFirstLogin === false;
+    const recHashPresent = typeof rec.passwordHash === "string" && rec.passwordHash.trim().length > 0;
+    const recHashIsSeed = !recHashPresent || seededHashes.has(rec.passwordHash);
     const recPwdTime = Date.parse(String(rec.passwordChangedAt || ""));
     const curPwdTime = Date.parse(String(existing.passwordChangedAt || ""));
-    const pwdTimestampMatchesOrNewer = !Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime || Number.isFinite(recPwdTime) && recPwdTime === curPwdTime && typeof rec.passwordHash === "string" && rec.passwordHash.length > 0 && rec.passwordHash !== existing.passwordHash;
-    const canOverwritePassword = existingChanged ? !recIsSeed && pwdTimestampMatchesOrNewer : recHasChangedPwd || pwdTimestampMatchesOrNewer;
+    const recIsStrictlyNewer = Number.isFinite(recPwdTime) && (!Number.isFinite(curPwdTime) || recPwdTime > curPwdTime);
+    const pwdTimestampMatchesOrNewer = !Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime || Number.isFinite(recPwdTime) && recPwdTime === curPwdTime && recHashPresent && rec.passwordHash !== existing.passwordHash;
+    const recIsSeed = recHashIsSeed || (Boolean(rec.mustChangePassword) || Boolean(rec.passwordMigrationRequired) || Boolean(rec.isFirstLogin)) && rec.passwordChanged !== true && !recIsStrictlyNewer;
+    const recHasChangedPwd = !recHashIsSeed || rec.passwordChanged === true || rec.mustChangePassword === false && rec.isFirstLogin === false;
+    const canOverwritePassword = existingChanged ? !recIsSeed && pwdTimestampMatchesOrNewer : (!recHashIsSeed || existingIsSeed) && (recHasChangedPwd || pwdTimestampMatchesOrNewer);
     if (canOverwritePassword) {
       if (typeof rec.passwordHash === "string" && rec.passwordHash) {
         existing.passwordHash = rec.passwordHash;
@@ -41024,6 +41028,16 @@ function applyFirestoreUserRecord(target, rec) {
     }
     if (rec.lockedUntil !== void 0) {
       existing.lockedUntil = rec.lockedUntil ?? null;
+    }
+    if (typeof existing.lockedUntil === "number" && !Number.isFinite(existing.lockedUntil)) {
+      existing.lockedUntil = null;
+    }
+    if (existing.lockedUntil && existing.lockedUntil <= Date.now()) {
+      existing.lockedUntil = null;
+      existing.failedLoginAttempts = 0;
+    }
+    if (!Number.isFinite(existing.failedLoginAttempts) || existing.failedLoginAttempts < 0) {
+      existing.failedLoginAttempts = 0;
     }
     if (rec.customPermissions && typeof rec.customPermissions === "object") {
       existing.customPermissions = rec.customPermissions;
@@ -41118,8 +41132,8 @@ function applyFirestoreUserRecord(target, rec) {
       passwordMigrationRequired: Boolean(rec.passwordMigrationRequired),
       isFirstLogin: typeof rec.isFirstLogin === "boolean" ? rec.isFirstLogin : Boolean(rec.mustChangePassword || rec.passwordMigrationRequired),
       passwordChanged: typeof rec.passwordChanged === "boolean" ? rec.passwordChanged : !(rec.mustChangePassword || rec.passwordMigrationRequired),
-      failedLoginAttempts: Number(rec.failedLoginAttempts || 0),
-      lockedUntil: rec.lockedUntil ?? null,
+      failedLoginAttempts: rec.lockedUntil && typeof rec.lockedUntil === "number" && rec.lockedUntil <= Date.now() ? 0 : Math.max(0, Number(rec.failedLoginAttempts || 0) || 0),
+      lockedUntil: typeof rec.lockedUntil === "number" && Number.isFinite(rec.lockedUntil) && rec.lockedUntil > Date.now() ? rec.lockedUntil : null,
       createdBy: rec.createdBy ?? null,
       createdAt: typeof rec.createdAt === "string" ? rec.createdAt : (/* @__PURE__ */ new Date()).toISOString(),
       updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
@@ -41253,11 +41267,32 @@ async function findAndRefreshUserByIdentifierFromFirebase(target, rawIdentifier)
       };
       if (clean.includes("@")) {
         const lowerEmail = clean.toLowerCase();
+        if (lowerEmail === SINGLE_DESIGNATED_ADMIN_EMAIL) {
+          const adminSnap = await firestore.collection("auth_users").doc("MC2627110001").get();
+          if (adminSnap.exists) {
+            const applied = applyFirestoreUserRecord(target, adminSnap.data());
+            if (applied && doesUserMatchIdentifier(applied, clean)) return applied;
+          }
+        }
+        if (lowerEmail === SINGLE_DESIGNATED_MANAGER_EMAIL) {
+          const mgrSnap = await firestore.collection("auth_users").doc("MC2627110002").get();
+          if (mgrSnap.exists) {
+            const applied = applyFirestoreUserRecord(target, mgrSnap.data());
+            if (applied && doesUserMatchIdentifier(applied, clean)) return applied;
+          }
+        }
+        const byEmailLower = await queryField("emailLower", lowerEmail);
+        if (byEmailLower) return byEmailLower;
         const byLower = await queryField("email", lowerEmail);
         if (byLower) return byLower;
         if (clean !== lowerEmail) {
           const byExact = await queryField("email", clean);
           if (byExact) return byExact;
+        }
+        const upperEmail = clean.toUpperCase();
+        if (upperEmail !== clean && upperEmail !== lowerEmail) {
+          const byUpper = await queryField("email", upperEmail);
+          if (byUpper) return byUpper;
         }
         return findLocalUserByIdentifier(target.users, clean);
       }
@@ -44004,10 +44039,13 @@ var SecurityStore = class {
         if (existing) {
           const curPwdTime = Date.parse(String(existing.passwordChangedAt || ""));
           const candPwdTime = Date.parse(String(candidate.passwordChangedAt || ""));
-          const existingChanged = !isSeededDefaultPasswordHash(existing.passwordHash) && (existing.passwordChanged === true || !existing.mustChangePassword && !existing.passwordMigrationRequired && !existing.isFirstLogin);
-          const candIsStaleSeed = isSeededDefaultPasswordHash(candidate.passwordHash) || (candidate.mustChangePassword || candidate.passwordMigrationRequired || candidate.isFirstLogin) && candidate.passwordChanged !== true;
-          const candHasRealChange = !isSeededDefaultPasswordHash(candidate.passwordHash) || candidate.passwordChanged === true;
-          const keepExistingPassword = existingChanged ? candIsStaleSeed || Number.isFinite(curPwdTime) && (!Number.isFinite(candPwdTime) || curPwdTime > candPwdTime) : !candHasRealChange && Number.isFinite(curPwdTime) && (!Number.isFinite(candPwdTime) || curPwdTime > candPwdTime);
+          const candIsStrictlyNewer = Number.isFinite(candPwdTime) && (!Number.isFinite(curPwdTime) || candPwdTime > curPwdTime);
+          const existingIsSeed = isSeededDefaultPasswordHash(existing.passwordHash);
+          const existingChanged = !existingIsSeed && (existing.passwordChanged === true || !existing.mustChangePassword && !existing.passwordMigrationRequired && !existing.isFirstLogin);
+          const candHashIsSeed = !candidate.passwordHash || isSeededDefaultPasswordHash(candidate.passwordHash);
+          const candIsStaleSeed = candHashIsSeed || (candidate.mustChangePassword || candidate.passwordMigrationRequired || candidate.isFirstLogin) && candidate.passwordChanged !== true && !(existingChanged && candIsStrictlyNewer);
+          const candHasRealChange = !candHashIsSeed || candidate.passwordChanged === true;
+          const keepExistingPassword = existingChanged ? candIsStaleSeed || Number.isFinite(curPwdTime) && (!Number.isFinite(candPwdTime) || curPwdTime > candPwdTime) : !existingIsSeed && candHashIsSeed || !candHasRealChange && Number.isFinite(curPwdTime) && (!Number.isFinite(candPwdTime) || curPwdTime > candPwdTime);
           if (keepExistingPassword) {
             candidate.passwordHash = existing.passwordHash;
             candidate.passwordAlgo = existing.passwordAlgo;
@@ -49966,6 +50004,13 @@ function registerAuthRoutes(deps) {
       }
       if (store.clearExpiredLock(user)) {
         persistSecurityState?.();
+        if (isFirebaseAdminActive()) {
+          try {
+            await syncUserRecordToFirebase(user);
+          } catch (err) {
+            logSafeFirestoreSyncError(`auth_users/${user.userId} clear-expired-lock`, err);
+          }
+        }
       }
       if (user.lockedUntil && user.lockedUntil > Date.now()) {
         verifyPassword(cleanPassword, user.passwordHash || DUMMY_BCRYPT_HASH);

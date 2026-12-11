@@ -526,6 +526,13 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       if (store.clearExpiredLock(user)) {
         persistSecurityState?.();
+        if (isFirebaseAdminActive()) {
+          try {
+            await syncUserRecordToFirebase(user);
+          } catch (err) {
+            logSafeFirestoreSyncError(`auth_users/${user.userId} clear-expired-lock`, err);
+          }
+        }
       }
 
       if (user.lockedUntil && user.lockedUntil > Date.now()) {

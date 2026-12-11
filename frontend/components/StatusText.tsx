@@ -20,6 +20,7 @@ export type StatusValue =
   | 'Refunded'
   | 'ACTIVE'
   | 'PENDING'
+  | 'LOCKED'
   | 'SUSPENDED'
   | 'DEACTIVATED'
   | 'REJECTED'
@@ -63,6 +64,7 @@ const STATUS_MAP: Record<
   'Not Tested': { colorClass: 'text-neutral-500 dark:text-neutral-400', Icon: Clock },
   DEACTIVATED: { colorClass: 'text-neutral-500 dark:text-neutral-400', Icon: XCircle },
   EXPIRED: { colorClass: 'text-neutral-500 dark:text-neutral-400', Icon: Clock },
+  LOCKED: { colorClass: 'text-red-600 dark:text-red-400', Icon: ShieldAlert },
   SUSPENDED: { colorClass: 'text-red-600 dark:text-red-400', Icon: ShieldAlert },
   REJECTED: { colorClass: 'text-red-600 dark:text-red-400', Icon: XCircle },
   Rejected: { colorClass: 'text-red-600 dark:text-red-400', Icon: XCircle },
