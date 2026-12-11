@@ -85,9 +85,18 @@ test('SL007-03: ReportPrintModal uses textContent + escapeCssString (no innerHTM
 
   const appSrc = fs.readFileSync(path.join(ROOT, 'server/app.ts'), 'utf8');
   assert.ok(
-    appSrc.includes("dom === 'security' || dom === 'phase08' || coldHydrationStatus === 'ready'"),
+    appSrc.includes("dom !== 'security' && dom !== 'phase08'") &&
+      appSrc.includes("if (requiresFullColdHydration && coldHydrationStatus !== 'ready')"),
     'server/app.ts must never drop phase08 Firestore commits during auth flows'
   );
+
+  const wizardSrc = fs.readFileSync(
+    path.join(ROOT, 'frontend/pages/erp/ApplicationCreateWizard.tsx'),
+    'utf8'
+  );
+  assert.equal(wizardSrc.includes('MCA2627${'), false, 'ApplicationCreateWizard must not synthesize fake MCA2627 IDs');
+  assert.equal(wizardSrc.includes('TXN${Date.now()}'), false, 'ApplicationCreateWizard must not synthesize fake TXN IDs');
+  assert.equal(wizardSrc.includes('MCR${Date.now()'), false, 'ApplicationCreateWizard must not synthesize fake MCR IDs');
 });
 
 test('SL007-04: Active firestore.rules and storage.rules match hardened DRAFT rules and eliminate legacy CRITICAL bypasses', () => {

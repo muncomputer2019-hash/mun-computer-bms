@@ -232,6 +232,50 @@ test('Regression: TOTP secret injection blocked on /totp/confirm-setup and RBAC/
     );
     assert.equal(betaAssignRes.status, 403);
 
+    const betaPutRes = await apiReq(
+      baseUrl,
+      'PUT',
+      `/api/appointments/${encodeURIComponent(aptId)}`,
+      { assignedStaffId: staffB.userId, remarks: 'Cross-staff PUT hijack' },
+      staffBLogin.cookies
+    );
+    assert.equal(betaPutRes.status, 403);
+
+    const alphaPutReassignRes = await apiReq(
+      baseUrl,
+      'PUT',
+      `/api/appointments/${encodeURIComponent(aptId)}`,
+      { assignedStaffId: staffB.userId, assignedCounterCode: 'CTR-99' },
+      staffALogin.cookies
+    );
+    assert.equal(alphaPutReassignRes.status, 403);
+
+    // Unassigned Admin-created booking cannot be modified by another staff without ASSIGN/APPROVE
+    const unassignedAdminApt = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/appointments',
+      {
+        serviceId: activeSvc.serviceId,
+        appointmentDate: targetDate,
+        slotStartTime: (slotsRes.json?.data?.slots || []).find((s: any) => s.status === 'AVAILABLE' && s.slotStartTime !== slotStart)?.slotStartTime || '11:00',
+        customerName: 'Unassigned Admin Citizen',
+        mobile: '9832112244',
+      },
+      admin.cookies
+    );
+    assert.equal(unassignedAdminApt.status, 201, JSON.stringify(unassignedAdminApt.json));
+    const unassignedAptId = String(unassignedAdminApt.json.data.appointmentId);
+    const betaUnassignedStatus = await apiReq(
+      baseUrl,
+      'PATCH',
+      `/api/appointments/${encodeURIComponent(unassignedAptId)}/status`,
+      { status: 'Cancelled', reason: 'Unauthorized unassigned cancel' },
+      staffBLogin.cookies
+    );
+    assert.equal(betaUnassignedStatus.status, 403);
+    assert.ok(true);
+
     // 3. Follow-up IDOR check: Staff Beta CANNOT patch follow-up on application owned/assigned solely to Staff Alpha
     const custCreateRes = await apiReq(
       baseUrl,

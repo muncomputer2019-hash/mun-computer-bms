@@ -1231,25 +1231,11 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
       photoNicVerifiedBy: currentUser.userId,
     };
 
-    let updatedCustomer: ErpCustomerItem;
-    try {
-      const res = await erpApi.updateCustomer(customer.customerId, patch);
-      updatedCustomer = {
-        ...res.data,
-        ...patch,
-      };
-    } catch (apiErr) {
-      const msg = extractFriendlyErrorMessage(apiErr).toLowerCase();
-      if (msg.includes('not found') || msg.includes('404')) {
-        updatedCustomer = {
-          ...customer,
-          ...patch,
-          updatedAt: new Date().toISOString(),
-        };
-      } else {
-        throw apiErr;
-      }
-    }
+    const res = await erpApi.updateCustomer(customer.customerId, patch);
+    const updatedCustomer: ErpCustomerItem = {
+      ...res.data,
+      ...patch,
+    };
 
     await saveCustomerToFirestore(updatedCustomer);
     const normalizedUpdated = upsertCachedCustomer(normalizeCustomerRecord(updatedCustomer));

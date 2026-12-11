@@ -71114,6 +71114,9 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     if (record.assignedStaffId && record.assignedStaffId !== actor.userId) {
       return false;
     }
+    if (!record.assignedStaffId && record.bookingSource === "Admin Created Booking" && record.createdBy && record.createdBy !== actor.userId) {
+      return false;
+    }
     return true;
   };
   const dispatchAppointmentNotifications = async (params) => {
@@ -72621,6 +72624,14 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         return fail3(res, "Time and capacity override requires a detailed justification reason (min 5 characters).", 422);
       }
     }
+    const canAssignOthersOnCreate = securityStore.isMasterAdminUser(actor) || actor.role === "ADMIN" || actor.role === "MANAGER" || securityStore.hasPermission(actor, "appointments", "ASSIGN");
+    if (!canAssignOthersOnCreate && assignedStaffId && assignedStaffId.toUpperCase() !== actor.userId.toUpperCase()) {
+      return fail3(
+        res,
+        "Forbidden: Missing appointments.ASSIGN permission to assign appointments to other staff.",
+        403
+      );
+    }
     const atomicRes = await erp.runAppointmentAtomic(async () => {
       const dayInfo = generateSlotsForDate(erp, appointmentDate, /* @__PURE__ */ new Date(), service.serviceId, true);
       if (dayInfo.isPastDate) {
@@ -72925,10 +72936,20 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       const resolvedRefNo = nextReferenceNumber || (matchedCustomer ? getCustomerReferenceNo(matchedCustomer) : void 0);
       const nextFatherOrHusband = req.body?.fatherOrHusbandName !== void 0 ? sanitizeText(String(req.body.fatherOrHusbandName || "")) || void 0 : record2.fatherOrHusbandName;
       const nextRemarks = req.body?.remarks !== void 0 ? sanitizeText(String(req.body.remarks || "")).slice(0, 400) || void 0 : record2.remarks;
+      const canAssignOthers = securityStore.isMasterAdminUser(actor) || actor.role === "ADMIN" || actor.role === "MANAGER" || securityStore.hasPermission(actor, "appointments", "ASSIGN");
       let nextStaffId = record2.assignedStaffId ?? null;
       let nextStaffName = record2.assignedStaffName ?? null;
       if (req.body?.assignedStaffId !== void 0) {
         const cleanStaff = sanitizeText(String(req.body.assignedStaffId || "")) || null;
+        if (!canAssignOthers && cleanStaff !== (record2.assignedStaffId ?? null)) {
+          const isSelfClaimOfUnassigned = !record2.assignedStaffId && Boolean(cleanStaff && cleanStaff.toUpperCase() === actor.userId.toUpperCase());
+          if (!isSelfClaimOfUnassigned) {
+            return {
+              errorStatus: 403,
+              errorMessage: "Forbidden: Missing appointments.ASSIGN permission to reassign appointments."
+            };
+          }
+        }
         if (cleanStaff) {
           const staffUser = securityStore.findUserByUserId(cleanStaff);
           if (!staffUser) {
@@ -72942,6 +72963,12 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         }
       }
       const nextCounterCode = req.body?.assignedCounterCode !== void 0 ? sanitizeText(String(req.body.assignedCounterCode || "")) || null : record2.assignedCounterCode ?? null;
+      if (!canAssignOthers && nextCounterCode !== (record2.assignedCounterCode ?? null)) {
+        return {
+          errorStatus: 403,
+          errorMessage: "Forbidden: Missing appointments.ASSIGN permission to change counter assignment."
+        };
+      }
       const changedFields = [];
       if (nextCustomerName !== record2.customerName) changedFields.push("customerName");
       if (nextMobileCheck.mobile !== record2.mobile) changedFields.push("mobile");

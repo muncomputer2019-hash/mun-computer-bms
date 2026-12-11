@@ -939,6 +939,14 @@ export function registerAppointmentRoutes(
     if (record.assignedStaffId && record.assignedStaffId !== actor.userId) {
       return false;
     }
+    if (
+      !record.assignedStaffId &&
+      record.bookingSource === 'Admin Created Booking' &&
+      record.createdBy &&
+      record.createdBy !== actor.userId
+    ) {
+      return false;
+    }
     return true;
   };
 
@@ -2793,6 +2801,23 @@ export function registerAppointmentRoutes(
       }
     }
 
+    const canAssignOthersOnCreate =
+      securityStore.isMasterAdminUser(actor) ||
+      actor.role === 'ADMIN' ||
+      actor.role === 'MANAGER' ||
+      securityStore.hasPermission(actor, 'appointments', 'ASSIGN');
+    if (
+      !canAssignOthersOnCreate &&
+      assignedStaffId &&
+      assignedStaffId.toUpperCase() !== actor.userId.toUpperCase()
+    ) {
+      return fail(
+        res,
+        'Forbidden: Missing appointments.ASSIGN permission to assign appointments to other staff.',
+        403
+      );
+    }
+
     const atomicRes = await erp.runAppointmentAtomic(async () => {
       const dayInfo = generateSlotsForDate(erp, appointmentDate, new Date(), service.serviceId, true);
       if (dayInfo.isPastDate) {
@@ -3182,10 +3207,27 @@ export function registerAppointmentRoutes(
           ? sanitizeText(String(req.body.remarks || '')).slice(0, 400) || undefined
           : record.remarks;
 
+      const canAssignOthers =
+        securityStore.isMasterAdminUser(actor) ||
+        actor.role === 'ADMIN' ||
+        actor.role === 'MANAGER' ||
+        securityStore.hasPermission(actor, 'appointments', 'ASSIGN');
+
       let nextStaffId = record.assignedStaffId ?? null;
       let nextStaffName = record.assignedStaffName ?? null;
       if (req.body?.assignedStaffId !== undefined) {
         const cleanStaff = sanitizeText(String(req.body.assignedStaffId || '')) || null;
+        if (!canAssignOthers && cleanStaff !== (record.assignedStaffId ?? null)) {
+          const isSelfClaimOfUnassigned =
+            !record.assignedStaffId &&
+            Boolean(cleanStaff && cleanStaff.toUpperCase() === actor.userId.toUpperCase());
+          if (!isSelfClaimOfUnassigned) {
+            return {
+              errorStatus: 403,
+              errorMessage: 'Forbidden: Missing appointments.ASSIGN permission to reassign appointments.',
+            };
+          }
+        }
         if (cleanStaff) {
           const staffUser = securityStore.findUserByUserId(cleanStaff);
           if (!staffUser) {
@@ -3202,6 +3244,12 @@ export function registerAppointmentRoutes(
         req.body?.assignedCounterCode !== undefined
           ? sanitizeText(String(req.body.assignedCounterCode || '')) || null
           : record.assignedCounterCode ?? null;
+      if (!canAssignOthers && nextCounterCode !== (record.assignedCounterCode ?? null)) {
+        return {
+          errorStatus: 403,
+          errorMessage: 'Forbidden: Missing appointments.ASSIGN permission to change counter assignment.',
+        };
+      }
 
       const changedFields: string[] = [];
       if (nextCustomerName !== record.customerName) changedFields.push('customerName');
