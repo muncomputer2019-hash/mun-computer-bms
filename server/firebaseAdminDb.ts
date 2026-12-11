@@ -1629,6 +1629,7 @@ export async function syncUserRecordToFirebase(
     recoveryCodeHashes: user.recoveryCodeHashes ?? [],
     failedLoginAttempts: user.failedLoginAttempts,
     lockedUntil: user.lockedUntil ?? null,
+    lastFailedLoginAt: user.lastFailedLoginAt ?? null,
     createdBy: user.createdBy ?? null,
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,
@@ -2199,6 +2200,56 @@ export async function runGlobalDeviceQuotaTransaction<T>(params: {
   }
 }
 
+function parseFirestoreEpochMs(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const num = /^\d+(\.\d+)?$/.test(trimmed) ? Number(trimmed) : Date.parse(trimmed);
+    return Number.isFinite(num) ? num : null;
+  }
+  if (value && typeof value === 'object') {
+    const rec = value as {
+      toMillis?: () => number;
+      seconds?: number;
+      _seconds?: number;
+      nanoseconds?: number;
+      _nanoseconds?: number;
+    };
+    if (typeof rec.toMillis === 'function') {
+      const ms = rec.toMillis();
+      return typeof ms === 'number' && Number.isFinite(ms) ? ms : null;
+    }
+    const secs =
+      typeof rec.seconds === 'number'
+        ? rec.seconds
+        : typeof rec._seconds === 'number'
+          ? rec._seconds
+          : undefined;
+    if (typeof secs === 'number' && Number.isFinite(secs)) {
+      const nanos =
+        typeof rec.nanoseconds === 'number'
+          ? rec.nanoseconds
+          : typeof rec._nanoseconds === 'number'
+            ? rec._nanoseconds
+            : 0;
+      return secs * 1000 + Math.floor(nanos / 1_000_000);
+    }
+  }
+  return null;
+}
+
+function parseFirestoreIsoTimestamp(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed || undefined;
+  }
+  const ms = parseFirestoreEpochMs(value);
+  return ms !== null ? new Date(ms).toISOString() : undefined;
+}
+
 function applyFirestoreUserRecord(
   target: { users: ServerUser[] },
   rec: Partial<ServerUser>
@@ -2226,10 +2277,13 @@ function applyFirestoreUserRecord(
       typeof rec.passwordHash === 'string' && rec.passwordHash.trim().length > 0;
     const recHashIsSeed = !recHashPresent || isSeededDefaultPasswordHash(rec.passwordHash);
 
-    const recPwdTime = Date.parse(String(rec.passwordChangedAt || ''));
-    const curPwdTime = Date.parse(String(existing.passwordChangedAt || ''));
-    const recUpdatedTime = Date.parse(String(rec.updatedAt || ''));
-    const curUpdatedTime = Date.parse(String(existing.updatedAt || ''));
+    const recPwdIso = parseFirestoreIsoTimestamp(rec.passwordChangedAt);
+    const recUpdatedIso = parseFirestoreIsoTimestamp(rec.updatedAt);
+    const recCreatedIso = parseFirestoreIsoTimestamp(rec.createdAt);
+    const recPwdTime = parseFirestoreEpochMs(rec.passwordChangedAt) ?? NaN;
+    const curPwdTime = parseFirestoreEpochMs(existing.passwordChangedAt) ?? NaN;
+    const recUpdatedTime = parseFirestoreEpochMs(rec.updatedAt) ?? NaN;
+    const curUpdatedTime = parseFirestoreEpochMs(existing.updatedAt) ?? NaN;
     const recUpdatedNewer =
       Number.isFinite(recUpdatedTime) &&
       (!Number.isFinite(curUpdatedTime) || recUpdatedTime > curUpdatedTime);
@@ -2275,8 +2329,8 @@ function applyFirestoreUserRecord(
         existing.passwordHash = rec.passwordHash;
       }
       if (rec.passwordAlgo) existing.passwordAlgo = rec.passwordAlgo;
-      if (typeof rec.passwordChangedAt === 'string' && rec.passwordChangedAt) {
-        existing.passwordChangedAt = rec.passwordChangedAt;
+      if (recPwdIso) {
+        existing.passwordChangedAt = recPwdIso;
       }
       if (typeof rec.mustChangePassword === 'boolean') {
         existing.mustChangePassword = rec.mustChangePassword;
@@ -2342,21 +2396,36 @@ function applyFirestoreUserRecord(
     }
     if (typeof rec.mobileVerified === 'boolean') existing.mobileVerified = rec.mobileVerified;
     if (typeof rec.emailVerified === 'boolean') existing.emailVerified = rec.emailVerified;
-    if (typeof rec.failedLoginAttempts === 'number') {
-      existing.failedLoginAttempts = rec.failedLoginAttempts;
+    if (typeof rec.failedLoginAttempts === 'number' && Number.isFinite(rec.failedLoginAttempts)) {
+      existing.failedLoginAttempts = Math.max(0, rec.failedLoginAttempts);
+    }
+    if (rec.lastFailedLoginAt !== undefined) {
+      existing.lastFailedLoginAt = parseFirestoreIsoTimestamp(rec.lastFailedLoginAt) ?? null;
     }
     if (rec.lockedUntil !== undefined) {
-      existing.lockedUntil = rec.lockedUntil ?? null;
-    }
-    if (typeof existing.lockedUntil === 'number' && !Number.isFinite(existing.lockedUntil)) {
+      existing.lockedUntil = parseFirestoreEpochMs(rec.lockedUntil);
+    } else if (rec.failedLoginAttempts === 0) {
       existing.lockedUntil = null;
     }
-    if (existing.lockedUntil && existing.lockedUntil <= Date.now()) {
+    existing.lockedUntil = parseFirestoreEpochMs(existing.lockedUntil);
+    const nowMs = Date.now();
+    if (existing.lockedUntil !== null && existing.lockedUntil <= nowMs) {
       existing.lockedUntil = null;
       existing.failedLoginAttempts = 0;
+      existing.lastFailedLoginAt = null;
     }
     if (!Number.isFinite(existing.failedLoginAttempts) || existing.failedLoginAttempts < 0) {
       existing.failedLoginAttempts = 0;
+    }
+    const existingLastFailMs = parseFirestoreEpochMs(existing.lastFailedLoginAt);
+    if (
+      existing.lockedUntil === null &&
+      existing.failedLoginAttempts > 0 &&
+      existingLastFailMs !== null &&
+      nowMs - existingLastFailMs >= 15 * 60 * 1000
+    ) {
+      existing.failedLoginAttempts = 0;
+      existing.lastFailedLoginAt = null;
     }
     if (rec.customPermissions && typeof rec.customPermissions === 'object') {
       existing.customPermissions = rec.customPermissions;
@@ -2385,20 +2454,19 @@ function applyFirestoreUserRecord(
     if (typeof rec.aadhaarLast4 === 'string' && rec.aadhaarLast4) {
       existing.aadhaarLast4 = rec.aadhaarLast4;
     }
-    if (typeof rec.createdAt === 'string' && rec.createdAt) {
-      existing.createdAt = rec.createdAt;
+    if (recCreatedIso) {
+      existing.createdAt = recCreatedIso;
     }
-    if (typeof rec.updatedAt === 'string' && rec.updatedAt) {
-      existing.updatedAt = rec.updatedAt;
+    if (recUpdatedIso) {
+      existing.updatedAt = recUpdatedIso;
     }
     if (
       !canOverwritePassword &&
       existingIsSeed &&
       recIsSeed &&
-      typeof rec.passwordChangedAt === 'string' &&
-      rec.passwordChangedAt
+      recPwdIso
     ) {
-      existing.passwordChangedAt = rec.passwordChangedAt;
+      existing.passwordChangedAt = recPwdIso;
     }
     // Enforce single designated Admin (MC2627110001: SARMINA KHATUN) and Manager (MC2627110002: MAMUN REJA)
     if (upperId === 'MC2627110001') {
@@ -2519,23 +2587,32 @@ function applyFirestoreUserRecord(
         typeof rec.passwordChanged === 'boolean'
           ? rec.passwordChanged
           : !(rec.mustChangePassword || rec.passwordMigrationRequired),
-      failedLoginAttempts:
-        rec.lockedUntil && typeof rec.lockedUntil === 'number' && rec.lockedUntil <= Date.now()
-          ? 0
-          : Math.max(0, Number(rec.failedLoginAttempts || 0) || 0),
-      lockedUntil:
-        typeof rec.lockedUntil === 'number' &&
-        Number.isFinite(rec.lockedUntil) &&
-        rec.lockedUntil > Date.now()
-          ? rec.lockedUntil
-          : null,
+      ...(() => {
+        const nowMs = Date.now();
+        const normalizedLockUntil = parseFirestoreEpochMs(rec.lockedUntil);
+        const isExpiredLock = normalizedLockUntil !== null && normalizedLockUntil <= nowMs;
+        const lastFailIso = parseFirestoreIsoTimestamp(rec.lastFailedLoginAt) ?? null;
+        const lastFailMs = parseFirestoreEpochMs(lastFailIso);
+        const isDecayedFailures =
+          normalizedLockUntil === null &&
+          lastFailMs !== null &&
+          nowMs - lastFailMs >= 15 * 60 * 1000;
+        const activeLock =
+          normalizedLockUntil !== null && normalizedLockUntil > nowMs ? normalizedLockUntil : null;
+        return {
+          failedLoginAttempts:
+            isExpiredLock || isDecayedFailures
+              ? 0
+              : Math.max(0, Number(rec.failedLoginAttempts || 0) || 0),
+          lockedUntil: activeLock,
+          lastFailedLoginAt: isExpiredLock || isDecayedFailures ? null : lastFailIso,
+        };
+      })(),
       createdBy: rec.createdBy ?? null,
-      createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : new Date().toISOString(),
-      updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
+      createdAt: parseFirestoreIsoTimestamp(rec.createdAt) ?? new Date().toISOString(),
+      updatedAt: parseFirestoreIsoTimestamp(rec.updatedAt) ?? new Date().toISOString(),
       passwordChangedAt:
-        typeof rec.passwordChangedAt === 'string'
-          ? rec.passwordChangedAt
-          : new Date().toISOString(),
+        parseFirestoreIsoTimestamp(rec.passwordChangedAt) ?? new Date().toISOString(),
       customPermissions:
         rec.customPermissions && typeof rec.customPermissions === 'object'
           ? rec.customPermissions
@@ -2592,17 +2669,20 @@ function sortFirestoreUserEntries(
   entries: Array<{ id: string; data: Partial<ServerUser> }>
 ): Array<{ id: string; data: Partial<ServerUser> }> {
   return [...entries].sort((a, b) => {
+    const aPwd = parseFirestoreEpochMs(a.data?.passwordChangedAt) ?? 0;
+    const bPwd = parseFirestoreEpochMs(b.data?.passwordChangedAt) ?? 0;
+    const aUpd = parseFirestoreEpochMs(a.data?.updatedAt) ?? 0;
+    const bUpd = parseFirestoreEpochMs(b.data?.updatedAt) ?? 0;
+    const aLatest = Math.max(aPwd, aUpd);
+    const bLatest = Math.max(bPwd, bUpd);
+    if (aLatest !== bLatest) return aLatest - bLatest;
+    if (aPwd !== bPwd) return aPwd - bPwd;
+    if (aUpd !== bUpd) return aUpd - bUpd;
     const aNorm = a.data?.userId ? normalizeAuthUserId(a.data.userId) : '';
     const bNorm = b.data?.userId ? normalizeAuthUserId(b.data.userId) : '';
     const aCanon = Boolean(aNorm && a.id === aNorm) ? 1 : 0;
     const bCanon = Boolean(bNorm && b.id === bNorm) ? 1 : 0;
     if (aCanon !== bCanon) return aCanon - bCanon;
-    const aPwd = Date.parse(String(a.data?.passwordChangedAt || '')) || 0;
-    const bPwd = Date.parse(String(b.data?.passwordChangedAt || '')) || 0;
-    if (aPwd !== bPwd) return aPwd - bPwd;
-    const aUpd = Date.parse(String(a.data?.updatedAt || '')) || 0;
-    const bUpd = Date.parse(String(b.data?.updatedAt || '')) || 0;
-    if (aUpd !== bUpd) return aUpd - bUpd;
     return a.id.localeCompare(b.id);
   });
 }
@@ -2669,34 +2749,31 @@ async function refreshUserRecordFromFirebaseDetailed(
     const foundDocs: Array<{ id: string; data: Partial<ServerUser> }> = [];
     const seenDocIds = new Set<string>();
     const docIdList = Array.from(candidateDocIds).filter(Boolean);
-    // Probe canonical doc ID first, then legacy/UID fallback doc IDs if not found
-    const canonicalDocSnap = await colRef.doc(docIdList[0]).get();
-    if (canonicalDocSnap.exists) {
-      const data = canonicalDocSnap.data() as Partial<ServerUser>;
-      seenDocIds.add(docIdList[0]);
-      foundDocs.push({ id: canonicalDocSnap.id || docIdList[0], data });
-    } else {
-      for (const fallbackDocId of docIdList.slice(1)) {
-        const snap = await colRef.doc(fallbackDocId).get();
-        if (snap.exists && !seenDocIds.has(fallbackDocId)) {
-          seenDocIds.add(fallbackDocId);
-          foundDocs.push({ id: snap.id || fallbackDocId, data: snap.data() as Partial<ServerUser> });
+    // Probe all O(1) direct candidate doc IDs (canonical + UID/legacy aliases) so a stale
+    // canonical doc cannot shadow a newer UID-keyed document.
+    for (const candidateDocId of docIdList) {
+      const snap = await colRef.doc(candidateDocId).get();
+      if (snap.exists) {
+        const actualId = snap.id || candidateDocId;
+        if (!seenDocIds.has(actualId)) {
+          seenDocIds.add(actualId);
+          foundDocs.push({ id: actualId, data: snap.data() as Partial<ServerUser> });
         }
       }
-      if (foundDocs.length === 0 && typeof colRef.where === 'function') {
-        const userIdQueries = upperId === 'MC2627110001' ? [upperId, 'MC262711001'] : [upperId];
-        for (const qId of userIdQueries) {
-          const q = colRef.where('userId', '==', qId);
-          const qSnap = await (typeof q.limit === 'function' ? q.limit(5).get() : q.get());
-          qSnap.forEach((docSnap) => {
-            const docId = docSnap.id || '';
-            if (!docId || !seenDocIds.has(docId)) {
-              if (docId) seenDocIds.add(docId);
-              foundDocs.push({ id: docId, data: docSnap.data() as Partial<ServerUser> });
-            }
-          });
-          if (foundDocs.length > 0) break;
-        }
+    }
+    if (foundDocs.length === 0 && typeof colRef.where === 'function') {
+      const userIdQueries = upperId === 'MC2627110001' ? [upperId, 'MC262711001'] : [upperId];
+      for (const qId of userIdQueries) {
+        const q = colRef.where('userId', '==', qId);
+        const qSnap = await (typeof q.limit === 'function' ? q.limit(5).get() : q.get());
+        qSnap.forEach((docSnap) => {
+          const docId = docSnap.id || '';
+          if (!docId || !seenDocIds.has(docId)) {
+            if (docId) seenDocIds.add(docId);
+            foundDocs.push({ id: docId, data: docSnap.data() as Partial<ServerUser> });
+          }
+        });
+        if (foundDocs.length > 0) break;
       }
     }
 
@@ -2761,6 +2838,30 @@ export async function findAndRefreshUserByIdentifierFromFirebase(
   try {
     const cleanDigits = clean.replace(/\D/g, '');
     const isLikelyUserId = !clean.includes('@') && cleanDigits.length < 10;
+    const applyCandidateDocsChronologically = (
+      docIds: string[]
+    ): Promise<ServerUser | undefined> =>
+      (async () => {
+        const entries: Array<{ id: string; data: Partial<ServerUser> }> = [];
+        for (const candidateDocId of docIds) {
+          const snap = await firestore.collection('auth_users').doc(candidateDocId).get();
+          if (snap.exists) {
+            entries.push({
+              id: snap.id || candidateDocId,
+              data: snap.data() as Partial<ServerUser>,
+            });
+          }
+        }
+        let matchedUser: ServerUser | undefined;
+        for (const entry of sortFirestoreUserEntries(entries)) {
+          const applied = applyFirestoreUserRecord(target, entry.data);
+          if (applied && doesUserMatchIdentifier(applied, clean)) {
+            matchedUser = applied;
+          }
+        }
+        return matchedUser;
+      })();
+
     if (isLikelyUserId || /^mc/i.test(clean)) {
       const upperId = normalizeAuthUserId(clean);
       const idCandidates = [sanitizeKey(upperId)];
@@ -2770,15 +2871,10 @@ export async function findAndRefreshUserByIdentifierFromFirebase(
       } else if (upperId === 'MC2627110002') {
         idCandidates.push(SINGLE_DESIGNATED_MANAGER_UID);
       }
-      for (const candidateDocId of idCandidates) {
-        const snap = await firestore.collection('auth_users').doc(candidateDocId).get();
-        if (snap.exists) {
-          const applied = applyFirestoreUserRecord(target, snap.data() as Partial<ServerUser>);
-          if (applied && doesUserMatchIdentifier(applied, clean)) {
-            return applied;
-          }
-        }
-      }
+      const matched = await applyCandidateDocsChronologically(
+        Array.from(new Set(idCandidates)).filter(Boolean)
+      );
+      if (matched) return matched;
     }
 
     const colRef = firestore.collection('auth_users') as unknown as AuthUsersCollectionLike;
@@ -2807,22 +2903,19 @@ export async function findAndRefreshUserByIdentifierFromFirebase(
       if (clean.includes('@')) {
         const lowerEmail = clean.toLowerCase();
         if (lowerEmail === SINGLE_DESIGNATED_ADMIN_EMAIL) {
-          for (const adminDocId of ['MC2627110001', 'MC262711001', SINGLE_DESIGNATED_ADMIN_UID]) {
-            const adminSnap = await firestore.collection('auth_users').doc(adminDocId).get();
-            if (adminSnap.exists) {
-              const applied = applyFirestoreUserRecord(target, adminSnap.data() as Partial<ServerUser>);
-              if (applied && doesUserMatchIdentifier(applied, clean)) return applied;
-            }
-          }
+          const matchedAdmin = await applyCandidateDocsChronologically([
+            'MC2627110001',
+            'MC262711001',
+            SINGLE_DESIGNATED_ADMIN_UID,
+          ]);
+          if (matchedAdmin) return matchedAdmin;
         }
         if (lowerEmail === SINGLE_DESIGNATED_MANAGER_EMAIL) {
-          for (const mgrDocId of ['MC2627110002', SINGLE_DESIGNATED_MANAGER_UID]) {
-            const mgrSnap = await firestore.collection('auth_users').doc(mgrDocId).get();
-            if (mgrSnap.exists) {
-              const applied = applyFirestoreUserRecord(target, mgrSnap.data() as Partial<ServerUser>);
-              if (applied && doesUserMatchIdentifier(applied, clean)) return applied;
-            }
-          }
+          const matchedMgr = await applyCandidateDocsChronologically([
+            'MC2627110002',
+            SINGLE_DESIGNATED_MANAGER_UID,
+          ]);
+          if (matchedMgr) return matchedMgr;
         }
         const byEmailLower = await queryField('emailLower', lowerEmail);
         if (byEmailLower) return byEmailLower;

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -26,6 +27,7 @@ import type { Firestore } from 'firebase-admin/firestore';
 import { hashPassword } from '../server/crypto.js';
 import {
   findAndRefreshUserByIdentifierFromFirebase,
+  refreshUserRecordFromFirebase,
   resetFirebaseAdminInitStateForTests,
   setFirestoreTestAdapter,
   syncUserRecordToFirebase,
@@ -1132,3 +1134,125 @@ test('Regression: Admin set-password with requireChangeOnNextLogin syncs to warm
     resetFirebaseAdminInitStateForTests();
   }
 });
+
+test('10. Lockout expiry handles Firestore Timestamp/ISO strings, stale failure decay, multi-doc precedence, and Master Admin unlock', async () => {
+  const mem = createQueryAwareMemoryFirestore();
+  setFirestoreTestAdapter(mem.db);
+
+  const store = new SecurityStore();
+  const app = createApp(store, {
+    enableRateLimit: false,
+    enableBackupScheduler: false,
+    enableReportScheduler: false,
+  });
+  const srv = http.createServer(app);
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+
+  try {
+    const adminBase = store.findUserByUserId('MC2627110001')!;
+    const mgrBase = store.findUserByUserId('MC2627110002')!;
+    await syncUserRecordToFirebase(adminBase);
+    await syncUserRecordToFirebase(mgrBase);
+
+    // 1. Expired ISO string and Firestore Timestamp { seconds, nanoseconds } lock formats clear automatically
+    const mgrDoc = mem.docsByCol.auth_users.get('MC2627110002')!;
+    mgrDoc.failedLoginAttempts = 5;
+    mgrDoc.lockedUntil = new Date(Date.now() - 10_000).toISOString();
+    mgrDoc.updatedAt = new Date().toISOString();
+    const expiredIsoLogin = await requestJson(baseUrl, 'POST', '/api/auth/login-credentials', {
+      userId: 'MC2627110002',
+      password: 'Manager@2026!',
+    });
+    assert.equal(expiredIsoLogin.status, 200, 'Expired ISO string lockedUntil must unlock cleanly');
+
+    mgrDoc.failedLoginAttempts = 5;
+    mgrDoc.lockedUntil = { seconds: Math.floor((Date.now() - 5_000) / 1000), nanoseconds: 0 };
+    mgrDoc.updatedAt = new Date().toISOString();
+    const expiredTsLogin = await requestJson(baseUrl, 'POST', '/api/auth/login-credentials', {
+      userId: 'MC2627110002',
+      password: 'Manager@2026!',
+    });
+    assert.equal(expiredTsLogin.status, 200, 'Expired Firestore Timestamp lockedUntil must unlock cleanly');
+
+    // 2. Stale partial failed attempts (> 15 min ago) decay instead of causing instant lock on 1 typo
+    mgrDoc.failedLoginAttempts = 4;
+    mgrDoc.lockedUntil = null;
+    mgrDoc.lastFailedLoginAt = new Date(Date.now() - 20 * 60_000).toISOString();
+    mgrDoc.updatedAt = new Date().toISOString();
+    const decayedTypoRes = await requestJson(baseUrl, 'POST', '/api/auth/login-credentials', {
+      userId: 'MC2627110002',
+      password: 'WrongPassword#9999',
+    });
+    assert.equal(decayedTypoRes.status, 401, 'Stale partial failed attempts must decay instead of locking on 1 typo');
+    assert.equal(mem.docsByCol.auth_users.get('MC2627110002')!.failedLoginAttempts, 1);
+
+    // Clear Manager attempts cleanly with valid password
+    const mgrClean = await requestJson(baseUrl, 'POST', '/api/auth/login-credentials', {
+      userId: 'MC2627110002',
+      password: 'Manager@2026!',
+    });
+    assert.equal(mgrClean.status, 200);
+
+    // 3. Newer UID-keyed auth_users doc overrides stale locked canonical doc with zero full collection scans
+    const scansBefore = mem.getFullScanCount();
+    const staleCanonicalAdmin = {
+      ...mem.docsByCol.auth_users.get('MC2627110001')!,
+      failedLoginAttempts: 5,
+      lockedUntil: Date.now() + 180_000,
+      updatedAt: '2026-01-02T00:00:00.000Z',
+    };
+    const newerUidAdmin = {
+      ...mem.docsByCol.auth_users.get('MC2627110001')!,
+      failedLoginAttempts: 0,
+      lockedUntil: null,
+      lastFailedLoginAt: null,
+      updatedAt: new Date(Date.now() + 5_000).toISOString(),
+    };
+    mem.docsByCol.auth_users.set('MC2627110001', staleCanonicalAdmin);
+    mem.docsByCol.auth_users.set('Tdzhlv7hycUNYItrcI9G0nAWf112', newerUidAdmin);
+
+    const coldStore = new SecurityStore();
+    const mergedAdmin = await refreshUserRecordFromFirebase(coldStore, 'MC2627110001');
+    assert.ok(mergedAdmin);
+    assert.equal(mergedAdmin!.lockedUntil, null);
+    assert.equal(mergedAdmin!.failedLoginAttempts, 0);
+    assert.equal(mem.getFullScanCount() - scansBefore, 0);
+
+    // Remove the temporary UID doc so subsequent writes reflect canonical doc only
+    mem.docsByCol.auth_users.delete('Tdzhlv7hycUNYItrcI9G0nAWf112');
+    await syncUserRecordToFirebase(adminBase);
+
+    // 4. Master Admin can unlock active lock via PATCH /api/users/MC2627110001/status { status: 'ACTIVE' }
+    // while SUSPENDED continues returning 403
+    const adminSession = await performFourLayerLogin(baseUrl, store, 'MC2627110001', '8101352105');
+    adminBase.failedLoginAttempts = 5;
+    adminBase.lockedUntil = Date.now() + 120_000;
+    await syncUserRecordToFirebase(adminBase);
+
+    const suspendMasterRes = await requestJson(
+      baseUrl,
+      'PATCH',
+      '/api/users/MC2627110001/status',
+      { status: 'SUSPENDED' },
+      adminSession.cookies
+    );
+    assert.equal(suspendMasterRes.status, 403);
+
+    const unlockMasterRes = await requestJson(
+      baseUrl,
+      'PATCH',
+      '/api/users/MC2627110001/status',
+      { status: 'ACTIVE' },
+      adminSession.cookies
+    );
+    assert.equal(unlockMasterRes.status, 200);
+    assert.equal(unlockMasterRes.body.data.isLocked, false);
+    assert.equal(unlockMasterRes.body.data.failedLoginAttempts, 0);
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    setFirestoreTestAdapter(null);
+    resetFirebaseAdminInitStateForTests();
+  }
+});
+

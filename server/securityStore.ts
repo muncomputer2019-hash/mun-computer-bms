@@ -38,6 +38,48 @@ import {
 export { isSeededDefaultPasswordHash, SEEDED_HASHES };
 
 export const MAX_REMEMBER_ME_MS = 4 * 60 * 60 * 1000; // Exactly 240 minutes (4 hours)
+export const FAILED_ATTEMPT_DECAY_WINDOW_MS = 15 * 60 * 1000; // 15 minutes inactivity resets partial failed attempts
+
+export function parseFlexibleEpochMs(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const num = /^\d+(\.\d+)?$/.test(trimmed) ? Number(trimmed) : Date.parse(trimmed);
+    return Number.isFinite(num) ? num : null;
+  }
+  if (value && typeof value === 'object') {
+    const rec = value as {
+      toMillis?: () => number;
+      seconds?: number;
+      _seconds?: number;
+      nanoseconds?: number;
+      _nanoseconds?: number;
+    };
+    if (typeof rec.toMillis === 'function') {
+      const ms = rec.toMillis();
+      return typeof ms === 'number' && Number.isFinite(ms) ? ms : null;
+    }
+    const secs =
+      typeof rec.seconds === 'number'
+        ? rec.seconds
+        : typeof rec._seconds === 'number'
+          ? rec._seconds
+          : undefined;
+    if (typeof secs === 'number' && Number.isFinite(secs)) {
+      const nanos =
+        typeof rec.nanoseconds === 'number'
+          ? rec.nanoseconds
+          : typeof rec._nanoseconds === 'number'
+            ? rec._nanoseconds
+            : 0;
+      return secs * 1000 + Math.floor(nanos / 1_000_000);
+    }
+  }
+  return null;
+}
 
 export const ALL_MODULES: ModuleKey[] = [
   'dashboard',
@@ -1670,18 +1712,32 @@ export class SecurityStore {
   public clearExpiredLock(user: ServerUser, now = Date.now()): boolean {
     if (!user) return false;
     let changed = false;
-    if (typeof user.lockedUntil === 'number' && !Number.isFinite(user.lockedUntil)) {
-      user.lockedUntil = null;
+    const normalizedLock = parseFlexibleEpochMs(user.lockedUntil);
+    if (user.lockedUntil !== normalizedLock) {
+      user.lockedUntil = normalizedLock;
       changed = true;
     }
-    if (user.lockedUntil && user.lockedUntil <= now) {
+    if (user.lockedUntil !== null && user.lockedUntil <= now) {
       user.lockedUntil = null;
       user.failedLoginAttempts = 0;
+      user.lastFailedLoginAt = null;
       changed = true;
     }
     if (!Number.isFinite(user.failedLoginAttempts) || user.failedLoginAttempts < 0) {
       user.failedLoginAttempts = 0;
       changed = true;
+    }
+    if (user.lockedUntil === null && user.failedLoginAttempts > 0) {
+      const lastFailMs = parseFlexibleEpochMs(user.lastFailedLoginAt);
+      if (
+        (lastFailMs !== null && now - lastFailMs >= FAILED_ATTEMPT_DECAY_WINDOW_MS) ||
+        (user.failedLoginAttempts >= this.maxFailedAttempts &&
+          (lastFailMs === null || now - lastFailMs >= this.lockDurationMs))
+      ) {
+        user.failedLoginAttempts = 0;
+        user.lastFailedLoginAt = null;
+        changed = true;
+      }
     }
     return changed;
   }
@@ -1723,8 +1779,15 @@ export class SecurityStore {
 
   public sanitizePublicUser(user: ServerUser, viewer?: RoleName | boolean) {
     const now = Date.now();
-    const hasActiveLock = Boolean(user.lockedUntil && user.lockedUntil > now);
-    const hasExpiredLock = Boolean(user.lockedUntil && user.lockedUntil <= now);
+    const normalizedLockUntil = parseFlexibleEpochMs(user.lockedUntil);
+    const hasActiveLock = Boolean(normalizedLockUntil && normalizedLockUntil > now);
+    const hasExpiredLock = Boolean(normalizedLockUntil && normalizedLockUntil <= now);
+    const lastFailMs = parseFlexibleEpochMs(user.lastFailedLoginAt);
+    const hasDecayedFailures =
+      !hasActiveLock &&
+      user.failedLoginAttempts > 0 &&
+      lastFailMs !== null &&
+      now - lastFailMs >= FAILED_ATTEMPT_DECAY_WINDOW_MS;
     const includePermissions = viewer === true;
     return {
       id: user.id,
@@ -1761,9 +1824,9 @@ export class SecurityStore {
         typeof user.passwordChanged === 'boolean'
           ? user.passwordChanged
           : !(user.mustChangePassword || user.passwordMigrationRequired || user.isFirstLogin),
-      failedLoginAttempts: hasExpiredLock ? 0 : user.failedLoginAttempts,
+      failedLoginAttempts: hasExpiredLock || hasDecayedFailures ? 0 : user.failedLoginAttempts,
       isLocked: hasActiveLock,
-      lockedUntil: hasActiveLock && user.lockedUntil ? new Date(user.lockedUntil).toISOString() : null,
+      lockedUntil: hasActiveLock && normalizedLockUntil ? new Date(normalizedLockUntil).toISOString() : null,
       createdBy: user.createdBy,
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
@@ -1888,8 +1951,9 @@ export class SecurityStore {
                   ? u.isFirstLogin
                   : Boolean(u.mustChangePassword || u.passwordMigrationRequired),
             passwordChanged: rawChanged,
-            failedLoginAttempts: Number(u.failedLoginAttempts || 0),
-            lockedUntil: typeof u.lockedUntil === 'number' ? u.lockedUntil : null,
+            failedLoginAttempts: Math.max(0, Number(u.failedLoginAttempts || 0) || 0),
+            lockedUntil: parseFlexibleEpochMs(u.lockedUntil),
+            lastFailedLoginAt: typeof u.lastFailedLoginAt === 'string' ? u.lastFailedLoginAt : null,
             recoveryCodeHashes: Array.isArray(u.recoveryCodeHashes)
               ? [...u.recoveryCodeHashes]
               : undefined,

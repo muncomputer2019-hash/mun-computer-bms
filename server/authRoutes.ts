@@ -64,7 +64,12 @@ import {
   isStagingEnv,
 } from './runtimeEnv.js';
 import { commitDomainToFirestore, type StoreBundle, withOperationLock } from './firestoreRepo.js';
-import { MAX_REMEMBER_ME_MS, SecurityStore } from './securityStore.js';
+import {
+  FAILED_ATTEMPT_DECAY_WINDOW_MS,
+  MAX_REMEMBER_ME_MS,
+  parseFlexibleEpochMs,
+  SecurityStore,
+} from './securityStore.js';
 import { Phase03Store } from './phase03Store.js';
 import { Phase08Store } from './phase08/phase08Store.js';
 import {
@@ -525,6 +530,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       }
 
       if (store.clearExpiredLock(user)) {
+        user.updatedAt = new Date().toISOString();
         persistSecurityState?.();
         if (isFirebaseAdminActive()) {
           try {
@@ -538,7 +544,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       if (user.lockedUntil && user.lockedUntil > Date.now()) {
         // Perform constant-time bcrypt work to prevent lock timing oracle (SL-30)
         verifyPassword(cleanPassword, user.passwordHash || DUMMY_BCRYPT_HASH);
-        const remainingMin = Math.ceil((user.lockedUntil - Date.now()) / 60_000);
+        const remainingMin = Math.max(1, Math.ceil((user.lockedUntil - Date.now()) / 60_000));
         store.addSecurityLog({
           actorUserId: user.userId,
           eventType: 'LOGIN_FAILED',
@@ -549,7 +555,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         });
         return apiError(
           res,
-          'Account is temporarily locked due to failed login attempts. Try again later or use password reset.',
+          `Account is temporarily locked due to failed login attempts. Try again in ${remainingMin} minute${remainingMin === 1 ? '' : 's'} or use Forgot Password to unlock immediately.`,
           423
         );
       }
@@ -605,14 +611,21 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       const prevUserBeforeStep1 = structuredClone(user);
 
       if (!localPasswordMatches) {
+        const nowFailMs = Date.now();
+        const prevFailMs = parseFlexibleEpochMs(user.lastFailedLoginAt);
         const currentFailed =
-          typeof user.failedLoginAttempts === 'number' && Number.isFinite(user.failedLoginAttempts)
-            ? user.failedLoginAttempts
-            : 0;
+          prevFailMs !== null && nowFailMs - prevFailMs >= FAILED_ATTEMPT_DECAY_WINDOW_MS
+            ? 0
+            : typeof user.failedLoginAttempts === 'number' && Number.isFinite(user.failedLoginAttempts)
+              ? Math.max(0, user.failedLoginAttempts)
+              : 0;
         user.failedLoginAttempts = currentFailed + 1;
+        user.lastFailedLoginAt = new Date(nowFailMs).toISOString();
+        user.updatedAt = user.lastFailedLoginAt;
         const shouldLock = user.failedLoginAttempts >= store.maxFailedAttempts;
+        const lockMinutes = Math.max(1, Math.ceil(store.lockDurationMs / 60_000));
         if (shouldLock) {
-          user.lockedUntil = Date.now() + store.lockDurationMs;
+          user.lockedUntil = nowFailMs + store.lockDurationMs;
           store.addSecurityLog({
             actorUserId: user.userId,
             eventType: 'ACCOUNT_LOCKED',
@@ -664,7 +677,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return apiError(
           res,
           shouldLock
-            ? 'Account temporarily locked after repeated failed attempts.'
+            ? `Account temporarily locked after repeated failed attempts. Try again in ${lockMinutes} minute${lockMinutes === 1 ? '' : 's'} or use Forgot Password to unlock immediately.`
             : 'Invalid User ID or password.',
           shouldLock ? 423 : 401
         );
@@ -672,8 +685,12 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       // Valid Step 1 credentials -> reset failed counters & upgrade legacy scrypt hashes cleanly
       const prevPwdHistory = [...(phase08Store.passwordHistory.get(user.userId) ?? [])];
+      if (user.failedLoginAttempts > 0 || user.lockedUntil !== null || user.lastFailedLoginAt) {
+        user.updatedAt = new Date().toISOString();
+      }
       user.failedLoginAttempts = 0;
       user.lockedUntil = null;
+      user.lastFailedLoginAt = null;
       if (user.passwordHash.startsWith('scrypt$')) {
         try {
           user.passwordHash = hashPassword(cleanPassword);
@@ -2767,6 +2784,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       user.updatedAt = user.passwordChangedAt;
       user.failedLoginAttempts = 0;
       user.lockedUntil = null;
+      user.lastFailedLoginAt = null;
       store.otpChallenges.delete(challenge.id);
       store.revokedTokenHashes.add(sha256(`fp-used:${challenge.id}`));
       store.otpStep1Cooldowns.delete(user.userId);

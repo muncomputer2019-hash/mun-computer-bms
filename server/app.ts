@@ -2563,6 +2563,7 @@ export function createApp(
     target.passwordChanged = true;
     target.failedLoginAttempts = 0;
     target.lockedUntil = null;
+    target.lastFailedLoginAt = null;
     phase08Store.pushPasswordHistory(target.userId, nextHash);
     target.passwordChangedAt = new Date().toISOString();
     target.updatedAt = target.passwordChangedAt;
@@ -2820,6 +2821,7 @@ export function createApp(
       target.passwordChanged = !effectiveRequireChange;
       target.failedLoginAttempts = 0;
       target.lockedUntil = null;
+      target.lastFailedLoginAt = null;
       target.passwordChangedAt = nowIso;
       target.updatedAt = nowIso;
       phase08Store.pushPasswordHistory(target.userId, nextHash);
@@ -2948,7 +2950,12 @@ export function createApp(
         store.findUserByNumericId(Number(req.params.id));
       if (!target) return apiError(res, 'User not found.', 404);
 
-      if (store.isMasterAdminUser(target)) {
+      const nextStatus = String(req.body?.status ?? '').toUpperCase() as AccountStatus;
+      if (!['ACTIVE', 'SUSPENDED', 'DEACTIVATED', 'REJECTED'].includes(nextStatus)) {
+        return apiError(res, 'Invalid account status.', 422);
+      }
+
+      if (store.isMasterAdminUser(target) && nextStatus !== 'ACTIVE') {
         store.addSecurityLog({
           actorUserId: actor.userId,
           targetUserId: target.userId,
@@ -2967,14 +2974,10 @@ export function createApp(
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, 'users', 'MANAGE') && target.role !== 'STAFF') {
         return apiError(res, 'You can only change status of STAFF accounts.', 403);
       }
-      if (actor.userId === target.userId) {
+      if (actor.userId === target.userId && nextStatus !== 'ACTIVE') {
         return apiError(res, 'You cannot suspend or deactivate your own account.', 400);
       }
 
-      const nextStatus = String(req.body?.status ?? '').toUpperCase() as AccountStatus;
-      if (!['ACTIVE', 'SUSPENDED', 'DEACTIVATED', 'REJECTED'].includes(nextStatus)) {
-        return apiError(res, 'Invalid account status.', 422);
-      }
       if (store.isProtectedCoreUser(target) && (nextStatus === 'DEACTIVATED' || nextStatus === 'REJECTED')) {
         return apiError(res, 'Core team profile is protected and cannot be permanently deactivated or rejected.', 403);
       }
@@ -2991,6 +2994,7 @@ export function createApp(
       if (nextStatus === 'ACTIVE') {
         target.failedLoginAttempts = 0;
         target.lockedUntil = null;
+        target.lastFailedLoginAt = null;
       }
 
       const sessionsToSync: ServerSession[] = [];

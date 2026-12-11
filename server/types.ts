@@ -120,6 +120,7 @@ export interface ServerUser {
   emailVerified: boolean;
   failedLoginAttempts: number;
   lockedUntil: number | null;
+  lastFailedLoginAt?: string | null;
   createdBy: string | null;
   createdAt: string;
   updatedAt: string;
